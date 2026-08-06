@@ -1,5 +1,6 @@
 import http.client
 import json
+import os
 import time
 
 import pytest
@@ -720,6 +721,13 @@ def test_main_errors_helpfully_when_offers_file_is_malformed(monkeypatch, capsys
 def test_main_errors_helpfully_when_offers_file_is_unreadable(monkeypatch, capsys):
     # F2: a permission-denied offers cache must likewise produce an actionable
     # message, not a raw OSError traceback.
+    if os.name != "posix":
+        # chmod(0o000) only toggles the read-only bit on Windows and cannot revoke
+        # the owner's read access, so the premise of this test is unreachable there:
+        # the cache stays readable, deploy proceeds, and main() runs the full
+        # post-creation wait against a stub that never reports running - 1800s of
+        # real time.sleep before the assertion below finally fails.
+        pytest.skip("POSIX mode bits")
     paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
     write_offers_cache()
     offers_file = paths.offers_path("llama31-8b-fp8")
