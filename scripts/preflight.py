@@ -83,12 +83,14 @@ def check_auth(client):
             "Check network connectivity. If you are behind a proxy, set HTTPS_PROXY:\n"
             + env_set_command("HTTPS_PROXY", "http://proxy:8080"),
         )
-    return _result(
+    result = _result(
         "auth", True,
         "authenticated as {}, balance ${}".format(
             user.get("email", "unknown"), user.get("balance", "?")
         ),
     )
+    result["user"] = user
+    return result
 
 
 def check_balance(user, projected_usd):
@@ -118,8 +120,7 @@ def run_all(projected_usd=0.0, client=None):
     if not auth["ok"]:
         return {"ok": False, "checks": checks}
 
-    user = live_client.current_user()
-    balance = check_balance(user, projected_usd)
+    balance = check_balance(auth["user"], projected_usd)
     checks.append(balance)
     return {"ok": balance["ok"], "checks": checks}
 

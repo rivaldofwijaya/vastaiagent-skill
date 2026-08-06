@@ -101,6 +101,15 @@ def test_run_all_passes_with_stub_client(monkeypatch):
     ]
 
 
+def test_run_all_surfaces_api_failure_instead_of_crashing(monkeypatch):
+    monkeypatch.setenv("VASTAI_API_KEY", "k")
+    result = preflight.run_all(client=StubClient(error=api.ApiError("boom")))
+    assert result is not None
+    assert result["ok"] is False
+    auth = next(check for check in result["checks"] if check["name"] == "auth")
+    assert "boom" in auth["detail"]
+
+
 def test_main_returns_nonzero_on_failure(monkeypatch, tmp_path, capsys):
     monkeypatch.delenv("VASTAI_API_KEY", raising=False)
     monkeypatch.setattr(api.Path, "home", classmethod(lambda cls: tmp_path))
