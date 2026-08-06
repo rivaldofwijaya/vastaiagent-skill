@@ -136,13 +136,8 @@ The deliberate duplicate-label override is:
 
 ## Destroy
 
-Show the summary first. Without `--yes`, no teardown request is sent and the command exits 2:
-
-```
-<PY> <BUNDLE>/scripts/destroy.py --instance <instance-id>
-```
-
-After the user explicitly confirms, destroy one instance:
+Show the summary first. After the user explicitly confirms, destroy one instance. The
+`--yes` command still prints the full teardown summary before acting:
 
 ```
 <PY> <BUNDLE>/scripts/destroy.py --instance <instance-id> --yes

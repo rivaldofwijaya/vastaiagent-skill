@@ -99,7 +99,7 @@ that registry write succeeds. A failed or uncertain create response retains the 
 At startup, leftover breadcrumbs produce a warning because an instance may exist and still be
 billing. Do not retry blindly: check the retained attempt with `status.py` or in the vast.ai
 console, and destroy any instance you find before retrying. The output also names the cleanup
-recipe `destroy.py --instance <id>` when an instance id is known.
+recipe `destroy.py --instance <id> --yes` when an instance id is known.
 
 After the registry row is committed, the script polls `actual_status` until it is `running`.
 It then reconciles the mapped host port, waits for `/v1/models`, and uses the verification
@@ -109,7 +109,7 @@ answers, the script fetches container logs from the API. Match what they say aga
 `references/troubleshooting.md` and propose a specific fix. Do not guess.
 
 If verification fails, the instance is not destroyed: it keeps running and keeps billing. Run
-the `destroy.py --instance <id>` command shown in the output to stop the billing.
+the `destroy.py --instance <id> --yes` command shown in the output to stop the billing.
 
 The verify context probe confirms that a real completion request with the requested
 `max_tokens` is accepted. `accepted_tokens` is taken from the server's `usage` when the
