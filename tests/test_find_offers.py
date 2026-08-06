@@ -1,0 +1,106 @@
+import json
+
+import pytest
+
+import find_offers
+from fixtures import load
+from vastlib import paths
+
+
+@pytest.fixture(autouse=True)
+def isolated_state(tmp_path, monkeypatch):
+    monkeypatch.setenv("VASTAI_LLM_HOME", str(tmp_path / "state"))
+
+
+def plan(**overrides):
+    base = {
+        "label": "llama31-8b-fp8", "model": "meta-llama/Llama-3.1-8B-Instruct",
+        "quantization": "fp8", "stack": "vllm", "disk_gb": 60,
+        "gpu": {"min_vram_gb": 24, "tensor_parallel": 1, "candidates": ["RTX_4090"]},
+        "requirements": {"max_context": 32768, "concurrency": 8, "budget_usd_hr": 0.60},
+    }
+    base.update(overrides)
+    return base
+
+
+class StubClient:
+    """Returns a canned offer list per call, recording the queries it was given."""
+
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.queries = []
+
+    def search_offers(self, query, order="dph_total", limit=20):
+        self.queries.append(query)
+        return self.responses.pop(0)
+
+
+def offers():
+    return load("offers_search.json")["offers"]
+
+
+def test_rank_adds_daily_and_monthly_cost():
+    ranked = find_offers.rank(offers(), plan())
+    cheapest = ranked[0]
+    assert cheapest["dph_total"] == 0.34
+    assert cheapest["daily_usd"] == pytest.approx(0.34 * 24, rel=1e-6)
+    assert cheapest["monthly_usd"] == pytest.approx(0.34 * 24 * 30, rel=1e-6)
+
+
+def test_rank_sorts_cheapest_first():
+    assert [o["id"] for o in find_offers.rank(offers(), plan())] == [111, 222]
+
+
+def test_rank_flags_over_budget_without_dropping():
+    ranked = find_offers.rank(offers(), plan())
+    assert ranked[0]["over_budget"] is False
+    assert ranked[1]["over_budget"] is True  # 0.85 > 0.60 budget
+    assert len(ranked) == 2
+
+
+def test_strict_query_is_used_first_and_relaxation_skipped_on_success():
+    client = StubClient([offers()])
+    result = find_offers.search_with_relaxations(client, plan())
+    assert result["used_relaxation"] is None
+    assert len(client.queries) == 1
+    assert client.queries[0]["gpu_ram"] == {"gte": 24 * 1024}
+
+
+def test_relaxations_are_tried_in_order_when_nothing_matches():
+    client = StubClient([[], [], offers()])
+    result = find_offers.search_with_relaxations(client, plan())
+    assert result["used_relaxation"]["name"] == "quantize_fp8"
+    assert [entry["name"] for entry in result["tried"]] == [
+        "strict", "halve_context", "quantize_fp8",
+    ]
+
+
+def test_no_offers_at_all_reports_the_binding_constraint():
+    client = StubClient([[], [], [], []])
+    result = find_offers.search_with_relaxations(client, plan())
+    assert result["offers"] == []
+    text = find_offers.render(result, plan())
+    assert "no rentable offers" in text.lower()
+    assert "24" in text  # names the VRAM floor that bound the search
+
+
+def test_render_shows_live_prices_and_says_they_are_live():
+    client = StubClient([offers()])
+    text = find_offers.render(find_offers.search_with_relaxations(client, plan()), plan())
+    assert "0.34" in text
+    assert "live" in text.lower()
+    assert "RTX 4090" in text
+
+
+def test_main_reads_plan_by_label(monkeypatch, capsys):
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    monkeypatch.setattr(find_offers.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(find_offers.api, "VastClient",
+                        lambda *a, **k: StubClient([offers()]))
+    assert find_offers.main(["--plan", "llama31-8b-fp8"]) == 0
+    assert "0.34" in capsys.readouterr().out
+
+
+def test_main_fails_clearly_when_plan_missing(capsys):
+    assert find_offers.main(["--plan", "nonexistent"]) == 1
+    assert "size_model.py" in capsys.readouterr().err
