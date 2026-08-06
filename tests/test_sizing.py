@@ -152,3 +152,53 @@ def test_gpu_catalog_carries_no_prices():
     for gpu in sizing.GPU_CATALOG.values():
         assert not hasattr(gpu, "price")
         assert not hasattr(gpu, "dph")
+
+
+def test_bf16_plan_rejects_tesla_v100():
+    # V100 is Volta (SM 7.0); bf16 tensor-core execution needs Ampere (SM 8.0+).
+    assert sizing.gpu_supports_quant("Tesla V100", "bf16") is False
+
+
+def test_bf16_plan_keeps_rtx_3090():
+    assert sizing.gpu_supports_quant("RTX 3090", "bf16") is True
+
+
+def test_fp8_capability_matches_catalog_supports_fp8_field():
+    for gpu in sizing.GPU_CATALOG.values():
+        assert sizing.gpu_supports_quant(gpu.name, "fp8") == gpu.supports_fp8
+
+
+def test_unrecognised_gpu_name_is_kept_not_dropped():
+    assert sizing.gpu_supports_quant("Made Up Future Card 9000", "bf16") is True
+    assert sizing.gpu_supports_quant("Made Up Future Card 9000", "fp8") is True
+
+
+def test_bf16_plan_rejects_tesla_p100():
+    # P100 is Pascal (SM 6.0); no tensor cores at all.
+    assert sizing.gpu_supports_quant("Tesla P100", "bf16") is False
+    assert sizing.gpu_supports_quant("Tesla P100", "fp8") is False
+
+
+def test_bf16_plan_rejects_turing_quadro_and_titan_cards():
+    # Quadro RTX 6000, Quadro RTX 8000 and Titan RTX are all Turing (SM 7.5):
+    # no bf16 (needs Ampere/SM 8.0+) and no fp8 (needs Ada or Hopper).
+    for name in ("Q RTX 6000", "Quadro RTX 6000", "Q RTX 8000", "Titan RTX"):
+        assert sizing.gpu_supports_quant(name, "bf16") is False, name
+        assert sizing.gpu_supports_quant(name, "fp8") is False, name
+
+
+def test_turing_quadro_pattern_does_not_swallow_ampere_rtx_a6000():
+    # RTX A6000 (Ampere) must not be caught by the "RTX 6000" Turing pattern -
+    # the names are visually close ("RTX A6000" vs "Q RTX 6000") but different
+    # generations.
+    assert sizing.gpu_supports_quant("RTX A6000", "bf16") is True
+    assert sizing.gpu_supports_quant("RTX A6000", "fp8") is False
+
+
+def test_turing_quadro_pattern_does_not_swallow_ada_rtx_6000():
+    # RTX 6000 Ada (Ada Generation) must not be caught by the "RTX 6000"
+    # Turing pattern - it is bf16 and fp8 capable.
+    assert sizing.gpu_supports_quant("RTX 6000 Ada", "bf16") is True
+    assert sizing.gpu_supports_quant("RTX 6000 Ada", "fp8") is True
+    assert sizing.gpu_supports_quant("RTX 6000 Ada Generation", "bf16") is True
+    assert sizing.gpu_supports_quant("RTX 6000 Ada Generation", "fp8") is True

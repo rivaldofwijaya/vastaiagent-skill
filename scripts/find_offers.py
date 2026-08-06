@@ -11,7 +11,7 @@ import sys
 import time
 from pathlib import Path
 
-from vastlib import api, console, paths
+from vastlib import api, console, paths, sizing
 from vastlib.redaction import redact
 
 HOURS_PER_DAY = 24
@@ -32,25 +32,54 @@ def rank(offers, plan):
     return ranked
 
 
+def _drop_incapable_offers(offers, plan):
+    """Post-filter offers to GPUs hardware-capable of the plan's quantization.
+
+    The vast.ai search API has no compute-capability field, so this cannot be
+    expressed in the query itself; it is applied after the fact here.
+    """
+    quant = plan.get("quantization", "bf16")
+    capable = []
+    dropped = 0
+    for offer in offers:
+        if sizing.gpu_supports_quant(offer.get("gpu_name"), quant):
+            capable.append(offer)
+        else:
+            dropped += 1
+    return capable, dropped
+
+
 def search_with_relaxations(client, plan, limit=20, allow_relaxations=True):
     tried = []
+    dropped_incapable = 0
     query = api.build_offer_query(plan)
     offers = client.search_offers(query, limit=limit)
+    offers, dropped = _drop_incapable_offers(offers, plan)
+    dropped_incapable += dropped
     tried.append({"name": "strict", "count": len(offers)})
     if offers or not allow_relaxations:
-        return {"offers": rank(offers, plan), "used_relaxation": None, "tried": tried}
+        return {
+            "offers": rank(offers, plan), "used_relaxation": None, "tried": tried,
+            "dropped_incapable": dropped_incapable,
+        }
 
     for option in api.relaxations(plan):
         relaxed_query = api.build_offer_query(option["plan"])
         offers = client.search_offers(relaxed_query, limit=limit)
+        offers, dropped = _drop_incapable_offers(offers, option["plan"])
+        dropped_incapable += dropped
         tried.append({"name": option["name"], "count": len(offers)})
         if offers:
             return {
                 "offers": rank(offers, option["plan"]),
                 "used_relaxation": option,
                 "tried": tried,
+                "dropped_incapable": dropped_incapable,
             }
-    return {"offers": [], "used_relaxation": None, "tried": tried}
+    return {
+        "offers": [], "used_relaxation": None, "tried": tried,
+        "dropped_incapable": dropped_incapable,
+    }
 
 
 def render(result, plan):
@@ -62,6 +91,11 @@ def render(result, plan):
         lines.append(
             "No offer met the original requirements. Relaxation applied: {}".format(
                 result["used_relaxation"]["description"]))
+
+    if result.get("dropped_incapable"):
+        lines.append(
+            "{} offer(s) dropped: GPU not capable of {} (older architecture).".format(
+                result["dropped_incapable"], plan.get("quantization", "?")))
 
     if not result["offers"]:
         lines.append(

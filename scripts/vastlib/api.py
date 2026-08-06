@@ -12,6 +12,7 @@ import json
 import math
 import ssl
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -24,6 +25,15 @@ DEFAULT_BASE_URL = "https://console.vast.ai"
 API_KEY_ENV = "VASTAI_API_KEY"
 API_KEY_FILE = ".vast_api_key"
 DEFAULT_TIMEOUT = 60
+
+# vast.ai's request_logs endpoint triggers an ASYNCHRONOUS upload of the container
+# log to a presigned result_url; fetching it immediately races the upload. The
+# object store returns 403 (not 404 - listing is denied) for an object that has
+# not been written yet, so 403 and 404 both mean "not ready", not "forbidden".
+# Bounded to keep an interactive CLI responsive: ~6 attempts with 1s growing to
+# 6s backoff sums to a little under 30s total wait.
+LOG_FETCH_MAX_ATTEMPTS = 6
+LOG_FETCH_BACKOFF_SECONDS = 1.0
 
 
 class ApiError(Exception):
@@ -273,12 +283,36 @@ class VastClient:
         url = payload.get("result_url")
         if not url:
             return json.dumps(payload)
-        request = urllib.request.Request(url, method="GET")
-        try:
-            with self._opener.open(request, timeout=self.timeout) as response:
-                return response.read().decode("utf-8", errors="replace")
-        except urllib.error.URLError as exc:
-            raise ApiError("could not fetch container logs: {}".format(exc.reason))
+
+        attempts = 0
+        while True:
+            attempts += 1
+            request = urllib.request.Request(url, method="GET")
+            try:
+                with self._opener.open(request, timeout=self.timeout) as response:
+                    return response.read().decode("utf-8", errors="replace")
+            except urllib.error.HTTPError as exc:
+                if exc.code in (403, 404) and attempts < LOG_FETCH_MAX_ATTEMPTS:
+                    time.sleep(LOG_FETCH_BACKOFF_SECONDS * attempts)
+                    continue
+                if exc.code in (403, 404):
+                    raise ApiError(
+                        "container log was requested but had not been published yet after "
+                        "{} attempts (~{:.0f}s waited). This is not a permissions problem - "
+                        "vast.ai uploads the log asynchronously after it is requested. Retry "
+                        "shortly with: status.py logs {}".format(
+                            attempts,
+                            sum(
+                                LOG_FETCH_BACKOFF_SECONDS * n
+                                for n in range(1, attempts)
+                            ),
+                            instance_id,
+                        )
+                    )
+                raise ApiError("could not fetch container logs: HTTP {}: {}".format(
+                    exc.code, exc.reason))
+            except urllib.error.URLError as exc:
+                raise ApiError("could not fetch container logs: {}".format(exc.reason))
 
     def destroy_instance(self, instance_id):
         self._request("DELETE", "/api/v0/instances/{}/".format(instance_id), body={})

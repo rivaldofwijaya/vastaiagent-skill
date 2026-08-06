@@ -233,3 +233,63 @@ def test_load_api_key_returns_none_when_absent(monkeypatch, tmp_path):
     monkeypatch.delenv("VASTAI_API_KEY", raising=False)
     monkeypatch.setattr(api.Path, "home", classmethod(lambda cls: tmp_path))
     assert api.load_api_key() is None
+
+
+def _log_url_error(status, reason="Not ready"):
+    return urllib.error.HTTPError(
+        "https://bucket.example/logs/xyz", status, reason, {}, io.BytesIO(b""))
+
+
+def test_instance_logs_retries_on_403_then_succeeds(monkeypatch):
+    monkeypatch.setattr(api.time, "sleep", lambda seconds: None)
+    opener = FakeOpener([
+        {"result_url": "https://bucket.example/logs/xyz"},
+        _log_url_error(403),
+        "container started and listening on 8000",
+    ])
+    result = api.VastClient("KEY", opener=opener).instance_logs(999)
+    assert "container started" in result
+    # one PUT to request_logs, then two GET attempts against result_url
+    assert len(opener.requests) == 3
+
+
+def test_instance_logs_retries_on_404_then_succeeds(monkeypatch):
+    monkeypatch.setattr(api.time, "sleep", lambda seconds: None)
+    opener = FakeOpener([
+        {"result_url": "https://bucket.example/logs/xyz"},
+        _log_url_error(404),
+        "container started and listening on 8000",
+    ])
+    result = api.VastClient("KEY", opener=opener).instance_logs(999)
+    assert "container started" in result
+    assert len(opener.requests) == 3
+
+
+def test_instance_logs_raises_after_bound_with_honest_not_yet_published_message(monkeypatch):
+    monkeypatch.setattr(api.time, "sleep", lambda seconds: None)
+    responses = [{"result_url": "https://bucket.example/logs/xyz"}]
+    responses += [_log_url_error(403) for _ in range(api.LOG_FETCH_MAX_ATTEMPTS)]
+    opener = FakeOpener(responses)
+    with pytest.raises(api.ApiError) as excinfo:
+        api.VastClient("KEY", opener=opener).instance_logs(999)
+    message = str(excinfo.value).lower()
+    assert "not been published yet" in message or "had not been published" in message
+    assert "forbidden" not in message
+    assert "status.py logs" in str(excinfo.value)
+    # exactly the bounded number of GET attempts were made, not unbounded retries
+    assert len(opener.requests) == 1 + api.LOG_FETCH_MAX_ATTEMPTS
+
+
+def test_instance_logs_does_not_retry_a_genuine_http_error(monkeypatch):
+    slept = []
+    monkeypatch.setattr(api.time, "sleep", lambda seconds: slept.append(seconds))
+    opener = FakeOpener([
+        {"result_url": "https://bucket.example/logs/xyz"},
+        _log_url_error(500, "Internal Server Error"),
+    ])
+    with pytest.raises(api.ApiError) as excinfo:
+        api.VastClient("KEY", opener=opener).instance_logs(999)
+    assert "500" in str(excinfo.value)
+    assert slept == []
+    # exactly one GET attempt: 500 is a real failure, not "not ready yet"
+    assert len(opener.requests) == 2

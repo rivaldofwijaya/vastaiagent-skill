@@ -128,6 +128,34 @@ def test_main_fails_clearly_when_plan_missing(capsys):
     assert "size_model.py" in capsys.readouterr().err
 
 
+def bf16_offers():
+    return [
+        {"id": 333, "gpu_name": "Tesla V100", "num_gpus": 1, "gpu_ram": 32768,
+         "dph_total": 0.20, "dlperf_per_dphtotal": 40.0, "reliability2": 0.99,
+         "disk_space": 200.0, "inet_down": 500.0, "direct_port_count": 4,
+         "geolocation": "US", "rentable": True, "verified": True},
+        {"id": 111, "gpu_name": "RTX 3090", "num_gpus": 1, "gpu_ram": 24576,
+         "dph_total": 0.34, "dlperf_per_dphtotal": 42.5, "reliability2": 0.995,
+         "disk_space": 200.0, "inet_down": 850.0, "direct_port_count": 8,
+         "geolocation": "Poland, PL", "rentable": True, "verified": True},
+    ]
+
+
+def test_bf16_plan_drops_tesla_v100_offer_as_incapable():
+    client = StubClient([bf16_offers()])
+    result = find_offers.search_with_relaxations(client, plan(quantization="bf16"))
+    assert [o["id"] for o in result["offers"]] == [111]
+    assert result["dropped_incapable"] == 1
+
+
+def test_find_offers_reports_how_many_offers_were_dropped():
+    client = StubClient([bf16_offers()])
+    result = find_offers.search_with_relaxations(client, plan(quantization="bf16"))
+    text = find_offers.render(result, plan(quantization="bf16"))
+    assert "1 offer" in text
+    assert "dropped" in text.lower()
+
+
 def test_main_writes_offers_cache_with_displayed_records_and_fetched_at(monkeypatch, capsys):
     paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
     monkeypatch.setattr(find_offers.api, "load_api_key", lambda: "k")

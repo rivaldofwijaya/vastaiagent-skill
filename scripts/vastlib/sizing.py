@@ -8,6 +8,7 @@ The GPU catalog holds slow-moving hardware facts only. Prices never appear here;
 they come from a live offer search.
 """
 
+import re
 from dataclasses import dataclass
 
 BYTES_PER_GB = 1_000_000_000
@@ -42,6 +43,7 @@ class Gpu:
     bandwidth_bytes_s: int
     supports_fp8: bool
     arch: str
+    supports_bf16: bool = True
 
 
 def _gib(count):
@@ -65,6 +67,76 @@ GPU_CATALOG = {
 }
 
 MAX_TENSOR_PARALLEL = 8
+
+# Architecture generations older than Ampere/Turing's tensor-core successors do
+# not execute bf16 or fp8 matmuls on tensor cores at all. These commodity cards
+# show up as vast.ai offers but are deliberately not carried as GPU_CATALOG
+# entries (we do not recommend renting them), so a plain catalog lookup would
+# never see them. Recognise them by name substring so the offer filter can still
+# rule them out, rather than only ruling in what happens to be in the catalog.
+LEGACY_ARCH_PATTERNS = (
+    "V100", "P100", "P40", "P4", "K80", "K40", "M60", "M40",
+    "TITAN V", "TITAN XP", "TITAN X", "GTX", "T4", "RTX 20",
+    "TITAN RTX",
+)
+
+# Turing-era professional cards (Quadro RTX 6000 / Quadro RTX 8000) use the
+# bare "RTX 6000" / "RTX 8000" naming vast.ai reports (after _normalize_gpu_name
+# strips "QUADRO" and any leading "Q"). That bare form collides textually with
+# two newer cards that ARE bf16/fp8 capable: Ampere's "RTX A6000" (no space
+# before the digits - "RTX 6000" is never a substring of "RTX A6000") and Ada's
+# "RTX 6000 Ada"/"RTX 6000 Ada Generation". The negative lookahead excludes the
+# Ada name explicitly so only the bare Turing card is caught.
+LEGACY_ARCH_REGEXES = (
+    re.compile(r"\bRTX 6000\b(?! ADA)"),
+    re.compile(r"\bRTX 8000\b(?! ADA)"),
+)
+
+
+def _normalize_gpu_name(name):
+    """Fold vendor-prefix and punctuation noise out of a vast.ai gpu_name string."""
+    text = re.sub(r"[^A-Z0-9]+", " ", (name or "").upper())
+    text = re.sub(r"\bTESLA\b", "", text)
+    text = re.sub(r"\bQUADRO\b", "", text)
+    return " ".join(text.split())
+
+
+def _match_catalog_entry(gpu_name):
+    """Fuzzy-match a vast.ai gpu_name against GPU_CATALOG; None if unrecognised."""
+    normalized = _normalize_gpu_name(gpu_name)
+    if not normalized:
+        return None
+    for gpu in GPU_CATALOG.values():
+        catalog_norm = _normalize_gpu_name(gpu.name)
+        if catalog_norm == normalized or catalog_norm in normalized or normalized in catalog_norm:
+            return gpu
+    return None
+
+
+def gpu_supports_quant(gpu_name, quant):
+    """Whether a vast.ai `gpu_name` string is hardware-capable of `quant`.
+
+    Matches fuzzily against GPU_CATALOG first, since that carries the truthful,
+    per-card facts. A name not in the catalog but recognisable as a known legacy
+    architecture (Volta/Pascal/Kepler/Turing) is still correctly ruled incapable
+    of bf16/fp8 via LEGACY_ARCH_PATTERNS, even though we do not catalog it. Any
+    other UNRECOGNISED name is treated as capable: silently hiding an offer we
+    cannot classify would make the tool look like it found nothing, which is
+    worse than showing a card we are unsure about.
+    """
+    if quant not in ("bf16", "fp8"):
+        return True
+    entry = _match_catalog_entry(gpu_name)
+    if entry is not None:
+        return entry.supports_bf16 if quant == "bf16" else entry.supports_fp8
+    normalized = _normalize_gpu_name(gpu_name)
+    for pattern in LEGACY_ARCH_PATTERNS:
+        if pattern in normalized:
+            return False
+    for regex in LEGACY_ARCH_REGEXES:
+        if regex.search(normalized):
+            return False
+    return True
 
 
 def gb(byte_count):
