@@ -73,6 +73,7 @@ def render(result, plan):
             "instances, or wait - vast.ai inventory changes hourly.")
         return "\n".join(lines)
 
+    lines.append("Ranked cheapest first ($/hr, live prices from vast.ai).")
     rows = []
     for offer in result["offers"][:10]:
         rows.append([
@@ -139,7 +140,7 @@ def main(argv=None):
         console.emit(json.dumps(result, indent=2, ensure_ascii=False))
     else:
         console.emit(render(result, plan))
-    return 0
+    return 0 if result["offers"] else 1
 
 
 if __name__ == "__main__":

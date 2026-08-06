@@ -101,6 +101,19 @@ def test_main_reads_plan_by_label(monkeypatch, capsys):
     assert "0.34" in capsys.readouterr().out
 
 
+def test_main_exits_non_zero_when_no_offers_are_found(monkeypatch, capsys):
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    monkeypatch.setattr(find_offers.api, "load_api_key", lambda: "k")
+
+    class EmptyClient:
+        def search_offers(self, query, order="dph_total", limit=20):
+            return []
+
+    monkeypatch.setattr(find_offers.api, "VastClient", lambda *a, **k: EmptyClient())
+    assert find_offers.main(["--plan", "llama31-8b-fp8"]) == 1
+    assert "binding constraints" in capsys.readouterr().out.lower()
+
+
 def test_main_fails_clearly_when_plan_missing(capsys):
     assert find_offers.main(["--plan", "nonexistent"]) == 1
     assert "size_model.py" in capsys.readouterr().err
