@@ -73,7 +73,7 @@ def harden(path):
                 raise OSError(completed.stderr.strip() or "icacls exited {}".format(completed.returncode))
         else:
             path.chmod(0o600)
-    except (OSError, ValueError) as exc:
+    except Exception as exc:
         console.warn(
             "could not restrict permissions on {}: {}. This file contains an endpoint "
             "bearer token and may be readable by other users on this machine.".format(path, exc)

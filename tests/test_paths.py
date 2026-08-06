@@ -104,3 +104,17 @@ def test_harden_failure_warns_and_returns_false(tmp_path, monkeypatch, capsys):
     captured = capsys.readouterr()
     assert "secret.json" in captured.err
     assert "readable" in captured.err.lower()
+
+
+def test_harden_never_raises_when_user_lookup_fails(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(paths, "_is_windows", lambda: True)
+
+    def failing_user_lookup():
+        raise ModuleNotFoundError("No module named 'pwd'")
+
+    monkeypatch.setattr(paths, "_current_windows_user", failing_user_lookup)
+    target = tmp_path / "secret.json"
+    target.write_text("{}", encoding="utf-8")
+
+    assert paths.harden(target) is False
+    assert target.name in capsys.readouterr().err
