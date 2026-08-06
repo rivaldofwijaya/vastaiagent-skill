@@ -697,6 +697,89 @@ def test_main_errors_helpfully_when_offer_id_not_cached(monkeypatch, capsys):
     assert "find_offers.py" in output
 
 
+def test_main_errors_helpfully_when_offers_file_is_malformed(monkeypatch, capsys):
+    # F2: a corrupt/truncated/hand-edited offers-<label>.json must not crash deploy
+    # with a raw json.JSONDecodeError traceback.
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    offers_file = paths.offers_path("llama31-8b-fp8")
+    offers_file.parent.mkdir(parents=True, exist_ok=True)
+    offers_file.write_text("{not valid json", encoding="utf-8")
+    client = StubClient()
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+    exit_code = deploy.main(["--plan", "llama31-8b-fp8", "--offer", "111", "--yes"])
+    assert exit_code == 1
+    assert client.created == []
+    output = capsys.readouterr().err
+    assert "find_offers.py" in output
+    assert "llama31-8b-fp8" in output
+    assert "Traceback" not in output
+    assert "JSONDecodeError" not in output
+
+
+def test_main_errors_helpfully_when_offers_file_is_unreadable(monkeypatch, capsys):
+    # F2: a permission-denied offers cache must likewise produce an actionable
+    # message, not a raw OSError traceback.
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    write_offers_cache()
+    offers_file = paths.offers_path("llama31-8b-fp8")
+    offers_file.chmod(0o000)
+    client = StubClient()
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+    try:
+        exit_code = deploy.main(["--plan", "llama31-8b-fp8", "--offer", "111", "--yes"])
+        assert exit_code == 1
+        assert client.created == []
+        output = capsys.readouterr().err
+        assert "find_offers.py" in output
+        assert "llama31-8b-fp8" in output
+        assert "Traceback" not in output
+    finally:
+        offers_file.chmod(0o644)
+
+
+def test_main_treats_under_provisioned_context_as_verification_failure(monkeypatch, capsys):
+    # F1: the plan requested more context than the server ends up advertising (e.g.
+    # vLLM silently reduced max_model_len for lack of KV-cache memory). This must
+    # route through the standard post-creation verification failure: non-zero exit,
+    # still-billing warning, and the --yes destroy command — not a silent "ok".
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    write_offers_cache()
+    running = {"id": 12345678, "actual_status": "running",
+               "ports": {"8000/tcp": [{"HostPort": "41234"}]},
+               "public_ipaddr": "1.2.3.4"}
+    client = StubClient(instance_states=[running])
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "vast-key")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+    monkeypatch.setattr(deploy, "wait_for_running",
+                        lambda *a, **k: {"ok": True, "instance": running})
+    monkeypatch.setattr(deploy, "wait_for_server",
+                        lambda *a, **k: {"ok": True, "detail": "serving"})
+    monkeypatch.setattr(deploy.verify_endpoint, "verify",
+                        lambda *a, **k: {
+                            "ok": False,
+                            "checks": [{"name": "context", "ok": False,
+                                       "detail": "server advertises a 4096-token context "
+                                                 "window; the plan requested 32768 tokens "
+                                                 "for this deployment, but the server only "
+                                                 "advertises 4096. The deployment cannot "
+                                                 "serve the requested context."}],
+                            "measured": {}, "estimate_delta": None})
+
+    exit_code = deploy.main([
+        "--plan", "llama31-8b-fp8", "--offer", "111", "--yes"
+    ])
+
+    assert exit_code == 1
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "DEPLOYMENT VERIFICATION FAILED" in output
+    assert "cannot serve the requested context" in output
+    assert "still running and still billing" in output
+    assert "destroy.py --instance 12345678 --yes" in output
+
+
 def test_main_warns_but_proceeds_when_cached_offer_is_stale(monkeypatch, capsys):
     paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
     stale_fetched_at = int(time.time()) - (31 * 60)

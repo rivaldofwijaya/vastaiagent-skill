@@ -292,6 +292,14 @@ class VastClient:
                 with self._opener.open(request, timeout=self.timeout) as response:
                     return response.read().decode("utf-8", errors="replace")
             except urllib.error.HTTPError as exc:
+                # NOTE: a genuine 403 permissions error on this GET is indistinguishable
+                # from "log not yet published" (vast.ai also returns 403, not 404, for a
+                # not-yet-present object). We deliberately treat both the same and retry:
+                # a real permissions failure will burn the whole retry budget before
+                # being reported as the async-publish message below. This is a known
+                # trade-off, not an oversight — a permissions failure is rare and the
+                # message it produces (below) is still actionable, just misleadingly
+                # worded in that case.
                 if exc.code in (403, 404) and attempts < LOG_FETCH_MAX_ATTEMPTS:
                     time.sleep(LOG_FETCH_BACKOFF_SECONDS * attempts)
                     continue

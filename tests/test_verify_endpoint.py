@@ -295,6 +295,69 @@ def test_probe_context_limit_reports_no_mismatch_when_windows_agree():
     assert "mismatch" not in result["detail"].lower()
 
 
+def test_probe_context_limit_fails_when_advertised_window_is_smaller_than_requested():
+    # F1: vLLM silently reduces max_model_len when there is not enough KV-cache memory
+    # for the requested window. Verification must catch this, not just narrate it.
+    models_body = {"object": "list", "data": [
+        {"id": MODEL_ID, "object": "model", "max_model_len": 4096},
+    ]}
+    opener = ScriptedOpener([FakeResponse(models_body)])
+    result = verify_endpoint.probe_context_limit(
+        "http://stub", API_KEY, MODEL_ID, requested_context=8192, opener=opener)
+    assert result["ok"] is False
+    assert result["accepted_tokens"] == 4096
+    assert "8192" in result["detail"]
+    assert "4096" in result["detail"]
+    assert "cannot serve the requested context" in result["detail"].lower()
+    assert "kv-cache" in result["detail"].lower()
+
+
+def test_probe_context_limit_ok_when_advertised_window_is_larger_than_requested():
+    models_body = {"object": "list", "data": [
+        {"id": MODEL_ID, "object": "model", "max_model_len": 32768},
+    ]}
+    opener = ScriptedOpener([FakeResponse(models_body)])
+    result = verify_endpoint.probe_context_limit(
+        "http://stub", API_KEY, MODEL_ID, requested_context=8192, opener=opener)
+    assert result["ok"] is True
+    assert result["accepted_tokens"] == 32768
+
+
+def test_probe_context_limit_ok_when_advertised_window_equals_requested():
+    models_body = {"object": "list", "data": [
+        {"id": MODEL_ID, "object": "model", "max_model_len": 8192},
+    ]}
+    opener = ScriptedOpener([FakeResponse(models_body)])
+    result = verify_endpoint.probe_context_limit(
+        "http://stub", API_KEY, MODEL_ID, requested_context=8192, opener=opener)
+    assert result["ok"] is True
+    assert result["accepted_tokens"] == 8192
+
+
+def test_probe_context_limit_never_echoes_requested_context_as_accepted_tokens():
+    # C3 invariant: accepted_tokens must be the server's advertised number or None,
+    # never an echo of requested_context — checked across all three comparison cases
+    # plus the unknown-window fallback.
+    for advertised, requested in ((4096, 8192), (32768, 8192), (8192, 8192)):
+        models_body = {"object": "list", "data": [
+            {"id": MODEL_ID, "object": "model", "max_model_len": advertised},
+        ]}
+        opener = ScriptedOpener([FakeResponse(models_body)])
+        result = verify_endpoint.probe_context_limit(
+            "http://stub", API_KEY, MODEL_ID, requested_context=requested, opener=opener)
+        assert result["accepted_tokens"] == advertised
+        assert result["accepted_tokens"] != requested or advertised == requested
+
+    # unknown window: falls back to the small probe, accepted_tokens stays None
+    models_body = {"object": "list", "data": [{"id": MODEL_ID, "object": "model"}]}
+    completion_body = {"choices": [{"message": {"content": "ready"}}]}
+    opener = ScriptedOpener([FakeResponse(models_body), FakeResponse(completion_body)])
+    result = verify_endpoint.probe_context_limit(
+        "http://stub", API_KEY, MODEL_ID, requested_context=8192, opener=opener)
+    assert result["accepted_tokens"] is None
+    assert "mismatch" not in result["detail"].lower()
+
+
 def test_context_probe_passes_within_the_limit(server):
     result = verify_endpoint.probe_context_limit(
         server.base_url, API_KEY, MODEL_ID, requested_context=1024)
@@ -511,6 +574,9 @@ def test_main_instance_mode_reports_no_mismatch_when_plan_is_missing(isolated_st
 
 
 def test_main_instance_mode_reports_a_real_mismatch_against_the_plan(isolated_state, capsys):
+    # F1: the server advertises a SMALLER window than the plan requested (a real
+    # under-provisioned deployment, e.g. vLLM silently reduced max_model_len for
+    # lack of KV-cache memory). This must fail verification, not just narrate it.
     with MockServer(context_length=4096) as running:
         host, port = running.httpd.server_address[:2]
         registry.add(_tracked_row(12345678, host, port))
@@ -519,7 +585,8 @@ def test_main_instance_mode_reports_a_real_mismatch_against_the_plan(isolated_st
             {"requirements": {"max_context": 8192}})
         exit_code = verify_endpoint.main(["--instance", "12345678"])
     out = capsys.readouterr().out
-    assert exit_code == 0
-    assert "mismatch" in out.lower()
+    assert exit_code == 1
     assert "8192" in out
     assert "4096" in out
+    assert "cannot serve the requested context" in out.lower()
+    assert "kv-cache" in out.lower()

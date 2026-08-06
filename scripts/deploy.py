@@ -449,7 +449,16 @@ def _load_cached_offer(label, offer_id):
                 "first, then deploy with an offer id from its output."
             ).format(label, label),
         }
-    data = paths.read_json(offers_file) or {}
+    try:
+        data = paths.read_json(offers_file) or {}
+    except (OSError, ValueError) as exc:
+        return {
+            "ok": False,
+            "error": (
+                "the offers cache for label {!r} ({}) could not be read: {}. Re-run "
+                "find_offers.py --plan {} to regenerate it."
+            ).format(label, offers_file, exc, label),
+        }
     offer = None
     for candidate in data.get("offers", []):
         try:

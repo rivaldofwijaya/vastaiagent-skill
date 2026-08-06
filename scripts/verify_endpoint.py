@@ -372,9 +372,25 @@ def probe_context_limit(base_url, api_key, model, requested_context, opener=None
             advertised)
         if requested_context is None:
             detail += ("; the plan's requested context was unavailable for comparison")
-        elif int(requested_context) != advertised:
-            detail += "; the plan requested {} tokens for this deployment — mismatch".format(
-                requested_context)
+            return {"ok": True, "accepted_tokens": advertised,
+                    "detail": _redact(detail, api_key)}
+        requested_context = int(requested_context)
+        if requested_context > advertised:
+            detail += (
+                "; the plan requested {} tokens for this deployment, but the server "
+                "only advertises {}. The deployment cannot serve the requested context. "
+                "This usually means vLLM silently reduced max_model_len because there "
+                "was not enough KV-cache memory for the requested window — re-run with "
+                "a smaller context or a larger/more-VRAM card."
+            ).format(requested_context, advertised)
+            return {"ok": False, "accepted_tokens": advertised,
+                    "detail": _redact(detail, api_key)}
+        if requested_context < advertised:
+            detail += (
+                "; the plan requested {} tokens for this deployment — mismatch, but the "
+                "server is configured more generously than requested, which is not a "
+                "failure".format(requested_context)
+            )
         return {"ok": True, "accepted_tokens": advertised, "detail": _redact(detail, api_key)}
 
     return _context_probe_completion(base_url, api_key, model, opener=opener)
