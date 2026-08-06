@@ -49,6 +49,18 @@ def test_plan_memory_numbers_are_gb_and_consistent():
     ) < 0.05
 
 
+def test_plan_memory_numbers_reconcile_for_a_multi_gpu_plan():
+    plan = size_model.build_plan(
+        geometry(), requirements(quantization="bf16", max_context=8192, concurrency=32)
+    )
+    assert plan["gpu"]["tensor_parallel"] == 2
+    memory = plan["memory"]
+    assert abs(
+        memory["weights_gb"] + memory["kv_cache_gb"] + memory["overhead_gb"]
+        - memory["total_required_gb"]
+    ) < 0.05
+
+
 def test_plan_context_setting_reaches_the_launch_command_exactly_once():
     from vastlib import stacks
 
@@ -68,10 +80,16 @@ def test_plan_context_setting_reaches_the_launch_command_exactly_once():
 def test_three_options_are_distinct_and_labelled():
     options = size_model.three_options(geometry(), requirements())
     kinds = [option["kind"] for option in options]
-    assert kinds == ["cheapest", "best-value", "headroom"]
+    expected_kinds = ["cheapest", "best-value", "headroom"]
+    assert kinds == expected_kinds[:len(kinds)]
     for option in options:
         assert option["tradeoff"]
         assert option["config"]["required_bytes"] <= option["config"]["vram_bytes_total"]
+    identities = [
+        (option["config"]["gpu_name"], option["config"]["num_gpus"])
+        for option in options
+    ]
+    assert len(identities) == len(set(identities))
 
 
 def test_headroom_option_has_the_most_spare_vram():

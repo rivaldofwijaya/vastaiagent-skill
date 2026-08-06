@@ -70,7 +70,9 @@ def build_plan(geometry, requirements):
         "memory": {
             "weights_gb": round(sizing.gb(breakdown["weights"]), 2),
             "kv_cache_gb": round(sizing.gb(breakdown["kv_cache"]), 2),
-            "overhead_gb": round(sizing.gb(breakdown["overhead"]), 2),
+            "overhead_gb": round(
+                sizing.gb(breakdown["overhead"] * chosen["num_gpus"]), 2
+            ),
             "total_required_gb": round(sizing.gb(breakdown["total"]), 2),
         },
         "gpu": {
@@ -115,14 +117,26 @@ def three_options(geometry, requirements):
     if not configs:
         return []
 
-    cheapest = configs[0]
-    headroom = max(configs, key=lambda config: config["headroom_bytes"])
-    best_value = min(
-        configs,
-        key=lambda config: abs(config["utilization"] - 0.80),
-    )
+    def identity(config):
+        return config["gpu_name"], config["num_gpus"]
 
-    picks = [("cheapest", cheapest), ("best-value", best_value), ("headroom", headroom)]
+    cheapest = configs[0]
+    selected = {identity(cheapest)}
+    picks = [("cheapest", cheapest)]
+
+    remaining = [config for config in configs if identity(config) not in selected]
+    if remaining:
+        best_value = min(
+            remaining,
+            key=lambda config: abs(config["utilization"] - 0.80),
+        )
+        selected.add(identity(best_value))
+        picks.append(("best-value", best_value))
+
+    remaining = [config for config in configs if identity(config) not in selected]
+    if remaining:
+        headroom = max(remaining, key=lambda config: config["headroom_bytes"])
+        picks.append(("headroom", headroom))
     options = []
     for kind, config in picks:
         gpu = sizing.GPU_CATALOG[config["gpu_key"]]
@@ -168,8 +182,9 @@ def render_report(geometry, options):
     lines.append("  kv_cache  = 2 x layers x kv_heads x head_dim x {:.0f}B x ctx x conc "
                  "= {:.2f} GB".format(breakdown["kv_dtype_bytes"],
                                       sizing.gb(breakdown["kv_cache"])))
-    lines.append("  overhead  = activations + cuda graphs + framework = {:.2f} GB".format(
-        sizing.gb(breakdown["overhead"])))
+    lines.append("  overhead  = per-GPU allowance x {} GPUs          = {:.2f} GB".format(
+        options[0]["config"]["num_gpus"],
+        sizing.gb(breakdown["overhead"] * options[0]["config"]["num_gpus"])))
     lines.append("  total required                              = {:.2f} GB".format(
         sizing.gb(breakdown["total"])))
 
