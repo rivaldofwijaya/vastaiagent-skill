@@ -131,6 +131,35 @@ def test_relaxations_are_ordered_and_change_the_plan():
     assert plan["requirements"]["max_context"] == 32768  # original untouched
 
 
+def test_relaxations_tolerate_a_partial_memory_block():
+    plan = {"model": "m", "quantization": "bf16", "disk_gb": 40,
+            "memory": {"weights_gb": 16.06},
+            "gpu": {"min_vram_gb": 48, "tensor_parallel": 1},
+            "requirements": {"max_context": 32768, "concurrency": 8}}
+    original_min_vram = plan["gpu"]["min_vram_gb"]
+
+    options = api.relaxations(plan)
+
+    assert options
+    assert all(option["plan"]["gpu"]["min_vram_gb"] == original_min_vram
+               for option in options)
+
+
+def test_relaxations_tolerate_a_non_numeric_memory_value():
+    plan = {"model": "m", "quantization": "bf16", "disk_gb": 40,
+            "memory": {"weights_gb": 16.06, "kv_cache_gb": "16.0",
+                        "overhead_gb": 4.0},
+            "gpu": {"min_vram_gb": 48, "tensor_parallel": 1},
+            "requirements": {"max_context": 32768, "concurrency": 8}}
+    original_min_vram = plan["gpu"]["min_vram_gb"]
+
+    options = api.relaxations(plan)
+
+    assert options
+    assert all(option["plan"]["gpu"]["min_vram_gb"] == original_min_vram
+               for option in options)
+
+
 def test_halve_context_relaxation_actually_lowers_the_vram_requirement():
     plan = {"model": "m", "quantization": "bf16", "disk_gb": 40,
             "memory": {"weights_gb": 16.0, "kv_cache_gb": 16.0,

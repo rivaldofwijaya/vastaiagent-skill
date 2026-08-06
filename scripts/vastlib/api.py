@@ -100,10 +100,21 @@ def build_offer_query(plan):
     }
 
 
+def _has_complete_numeric_memory(memory):
+    return isinstance(memory, dict) and all(
+        field in memory
+        and isinstance(memory[field], (int, float))
+        and not isinstance(memory[field], bool)
+        for field in ("weights_gb", "kv_cache_gb", "overhead_gb")
+    )
+
+
+# This value is a requirement floor for a search, deliberately not the selected-card
+# size that size_model records; the two must not be reconciled.
 def _recompute_memory_requirement(plan):
     """Recompute display memory and the per-GPU VRAM floor for a relaxed plan."""
     memory = plan.get("memory")
-    if not memory:
+    if not _has_complete_numeric_memory(memory):
         return
     memory["total_required_gb"] = round(sum(
         memory[field] for field in ("weights_gb", "kv_cache_gb", "overhead_gb")
@@ -124,9 +135,10 @@ def relaxations(plan):
     current_context = int(halved.get("requirements", {}).get("max_context", 8192))
     new_context = max(2048, current_context // 2)
     halved.setdefault("requirements", {})["max_context"] = new_context
-    if halved.get("memory") and current_context:
-        halved["memory"]["kv_cache_gb"] = round(
-            halved["memory"]["kv_cache_gb"] * new_context / current_context, 2
+    halved_memory = halved.get("memory")
+    if _has_complete_numeric_memory(halved_memory) and current_context:
+        halved_memory["kv_cache_gb"] = round(
+            halved_memory["kv_cache_gb"] * new_context / current_context, 2
         )
         _recompute_memory_requirement(halved)
     options.append({
@@ -143,9 +155,10 @@ def relaxations(plan):
     if old_bytes_per_param is not None and old_bytes_per_param > fp8_bytes_per_param:
         quantized = copy.deepcopy(plan)
         quantized["quantization"] = "fp8"
-        if quantized.get("memory"):
-            quantized["memory"]["weights_gb"] = round(
-                quantized["memory"]["weights_gb"]
+        quantized_memory = quantized.get("memory")
+        if _has_complete_numeric_memory(quantized_memory):
+            quantized_memory["weights_gb"] = round(
+                quantized_memory["weights_gb"]
                 * fp8_bytes_per_param / old_bytes_per_param,
                 2,
             )
