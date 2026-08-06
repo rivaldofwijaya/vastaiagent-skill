@@ -6,6 +6,7 @@ leave a billing instance untracked; drift against live state is reported on ever
 reconcile rather than silently overwritten.
 """
 
+import math
 import time
 
 from vastlib import api, paths
@@ -18,6 +19,8 @@ REGISTRY_FIELDS = (
     "status", "last_verified_at", "last_seen_at", "destroyed_at", "final_cost_usd",
     "plan_ref",
 )
+
+TERMINATED_STATES = ("destroyed", "gone")
 
 
 def load():
@@ -84,22 +87,130 @@ def remove(instance_id):
     return True
 
 
+def _coerce_float(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _coerce_epoch(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if isinstance(value, float) and (not math.isfinite(value) or value != number):
+        return None
+    return number
+
+
+def hourly_rate_usd(row):
+    """Return a stored hourly rate, or None when the rate is unknown."""
+    if "dph_total" not in row:
+        return None
+    return _coerce_float(row.get("dph_total"))
+
+
+def created_at_epoch(row):
+    """Return the stored creation epoch, or None when it is unknown."""
+    if "created_at" not in row:
+        return None
+    return _coerce_epoch(row.get("created_at"))
+
+
+def unknown_cost_fields(row):
+    """Name cost inputs that cannot support a trustworthy calculation."""
+    missing = []
+    if hourly_rate_usd(row) is None:
+        missing.append("dph_total")
+    if created_at_epoch(row) is None:
+        missing.append("created_at")
+    return missing
+
+
+def is_billable(row):
+    """Return whether the registry has confirmed that this row is still billable.
+
+    Unknown, new, and otherwise unexpected statuses are deliberately treated as
+    billable. Only an explicit terminal state or destruction timestamp stops the
+    current-cost calculation.
+    """
+    status = str(row.get("status") or "").strip().lower()
+    destroyed_at = row.get("destroyed_at")
+    if destroyed_at is not None and destroyed_at != "":
+        return False
+    return status not in TERMINATED_STATES
+
+
 def accrued_cost_usd(row, now):
-    """Dollars billed since creation. Clock skew yields 0, never a negative."""
-    elapsed = max(0, int(now) - int(row.get("created_at") or now))
-    return round(float(row.get("dph_total") or 0.0) * elapsed / 3600.0, 4)
+    """Dollars billed since creation, or None when rate/time data is unknown."""
+    rate = hourly_rate_usd(row)
+    created_at = created_at_epoch(row)
+    if rate is None or created_at is None:
+        return None
+    elapsed = max(0, int(now) - created_at)
+    return round(rate * elapsed / 3600.0, 4)
+
+
+def _instance_id(value):
+    """Coerce an API instance id without allowing malformed live data to raise."""
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _live_identity(live):
+    if not isinstance(live, dict):
+        return "raw={}".format(live)
+    gpu_name = live.get("gpu_name") or live.get("gpu") or "unknown"
+    rate = live.get("dph_total") if "dph_total" in live else live.get("dph")
+    rate = "unknown" if rate is None else rate
+    ip = (live.get("public_ipaddr") or live.get("public_ip") or
+          live.get("ip") or "unknown")
+    return "gpu_name={}, rate={}/hr, ip={}".format(gpu_name, rate, ip)
+
+
+def _unidentifiable_live_drift(live):
+    return {
+        "instance_id": None,
+        "kind": "unidentifiable_live",
+        "detail": "live instance was returned that could not be matched to a registry "
+                   "row ({})".format(_live_identity(live)),
+        "live": live,
+    }
 
 
 def reconcile(live_instances, now):
     """Join the registry against live API state, reporting every discrepancy."""
     data = load()
-    live_by_id = {int(item["id"]): item for item in live_instances if "id" in item}
     drift = []
     changed = False
+    live_by_id = {}
+
+    for item in live_instances or []:
+        if not isinstance(item, dict):
+            drift.append(_unidentifiable_live_drift(item))
+            continue
+        instance_id = _instance_id(item.get("id"))
+        if instance_id is None:
+            drift.append(_unidentifiable_live_drift(item))
+            continue
+        live_by_id.setdefault(instance_id, []).append(item)
 
     for row in data["deployments"]:
         instance_id = int(row["instance_id"])
-        live = live_by_id.pop(instance_id, None)
+        candidates = live_by_id.get(instance_id, [])
+        live = candidates.pop(0) if candidates else None
+        if not candidates:
+            live_by_id.pop(instance_id, None)
         if live is None:
             if row.get("status") != "gone":
                 drift.append({
@@ -123,7 +234,10 @@ def reconcile(live_instances, now):
             row["status"] = live_status
             changed = True
 
-        live_port = api.external_port(live, int(row.get("container_port") or 8000))
+        try:
+            live_port = api.external_port(live, int(row.get("container_port") or 8000))
+        except (TypeError, ValueError, OverflowError):
+            live_port = None
         if live_port and live_port != row.get("external_port"):
             drift.append({
                 "instance_id": instance_id,
@@ -137,14 +251,17 @@ def reconcile(live_instances, now):
             row["public_ipaddr"] = live["public_ipaddr"]
             changed = True
 
-    for instance_id, live in sorted(live_by_id.items()):
-        drift.append({
-            "instance_id": instance_id,
-            "kind": "missing_locally",
-            "detail": "running on vast.ai at ${}/hr but not tracked here; it was created "
-                      "outside this tool and is not adopted automatically".format(
-                          live.get("dph_total")),
-        })
+    for instance_id, candidates in sorted(live_by_id.items()):
+        for live in candidates:
+            drift.append({
+                "instance_id": instance_id,
+                "kind": "missing_locally",
+                "detail": "running on vast.ai at ${}/hr but not tracked here; it was "
+                          "created outside this tool and is not adopted automatically "
+                          "({})".format(live.get("dph_total", "unknown"),
+                                           _live_identity(live)),
+                "live": live,
+            })
 
     if changed:
         save(data)

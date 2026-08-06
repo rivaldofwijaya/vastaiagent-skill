@@ -1,7 +1,7 @@
 import pytest
 
 import status
-from vastlib import registry
+from vastlib import api, paths, registry
 
 
 @pytest.fixture(autouse=True)
@@ -80,6 +80,58 @@ def test_cost_rollup_excludes_instances_that_are_gone():
     assert rollup["hourly"] == 0.0
 
 
+def test_unrecognised_status_still_counts_toward_cost_and_warnings():
+    registry.add(row(status="mystery", dph_total=0.9, last_verified_at=NOW - 7200))
+    rows = registry.load()["deployments"]
+
+    rollup = status.cost_rollup(rows, NOW)
+    warnings = status.warnings_for(rows, NOW, budget_usd_hr=0.6, idle_seconds=3600)
+
+    assert rollup["hourly"] == pytest.approx(0.9)
+    assert rollup["per_deployment"][0]["billing_basis"] == "assumed_billable"
+    assert {warning["kind"] for warning in warnings} == {"over_budget", "idle"}
+
+
+def test_missing_rate_renders_unknown_and_warns_instead_of_zero():
+    missing_rate = row(dph_total=None)
+    warnings = status.warnings_for([missing_rate], NOW)
+    text = status.render_list(
+        {"rows": [missing_rate], "drift": []},
+        status.cost_rollup([missing_rate], NOW),
+        warnings,
+        NOW,
+    )
+
+    assert "unknown" in text
+    assert "$0.00" not in text
+    assert any("12345678" in warning["message"] and "dph_total" in warning["message"]
+               for warning in warnings)
+
+
+def test_missing_creation_time_renders_unknown_elapsed_cost_and_warns():
+    missing_creation_time = row(created_at=None)
+    warnings = status.warnings_for([missing_creation_time], NOW)
+    text = status.render_list(
+        {"rows": [missing_creation_time], "drift": []},
+        status.cost_rollup([missing_creation_time], NOW),
+        warnings,
+        NOW,
+    )
+
+    assert "unknown" in text
+    assert any("12345678" in warning["message"] and "created_at" in warning["message"]
+               for warning in warnings)
+
+
+def test_untracked_live_instance_is_in_cost_rollup_and_labelled():
+    result = status.list_deployments(StubClient([live(instance_id=777)]), NOW)
+    rollup = status.cost_rollup(result["rows"], NOW, drift=result["drift"])
+
+    assert rollup["hourly"] == pytest.approx(0.34)
+    assert rollup["per_deployment"][0]["untracked"] is True
+    assert rollup["per_deployment"][0]["label"] == "untracked"
+
+
 def test_budget_warning_when_hourly_rate_exceeds_the_ceiling():
     registry.add(row(dph_total=0.9))
     warnings = status.warnings_for(registry.load()["deployments"], NOW, budget_usd_hr=0.60)
@@ -148,3 +200,63 @@ def test_main_list_runs_without_network(monkeypatch, capsys):
     monkeypatch.setattr(status.api, "VastClient", lambda *a, **k: StubClient([live()]))
     assert status.main(["list"]) == 0
     assert "llama31-8b-fp8" in capsys.readouterr().out
+
+
+def test_missing_locally_drift_makes_list_exit_nonzero(monkeypatch, capsys):
+    monkeypatch.setattr(status.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(status.api, "VastClient", lambda *a, **k: StubClient([live(777)]))
+
+    assert status.main(["list"]) != 0
+    output = capsys.readouterr().out
+    assert "missing_locally" in output
+    assert "WARNING" in output
+
+
+def test_leftover_breadcrumb_makes_cost_exit_nonzero(monkeypatch, capsys):
+    paths.write_json_atomic(
+        paths.state_dir() / "deploy-attempt-leftover.json", {"label": "leftover"},
+        restrict=False,
+    )
+    monkeypatch.setattr(status.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(status.api, "VastClient", lambda *a, **k: StubClient([]))
+
+    assert status.main(["cost"]) != 0
+    output = capsys.readouterr().err
+    assert "deploy-attempt-leftover.json" in output
+
+
+def test_budget_warning_alone_still_exits_zero(monkeypatch, capsys):
+    registry.add(row(dph_total=0.9))
+    monkeypatch.setattr(status.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(status.api, "VastClient", lambda *a, **k: StubClient([live()]))
+
+    assert status.main(["list", "--budget-usd-hr", "0.1"]) == 0
+    assert "above the $0.1/hr budget" in capsys.readouterr().out
+
+
+def test_api_failure_still_renders_registry_snapshot_and_exits_nonzero(
+        monkeypatch, capsys):
+    registry.add(row())
+
+    class FailingClient:
+        def list_instances(self):
+            raise api.ApiError("network unavailable")
+
+    monkeypatch.setattr(status.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(status.api, "VastClient", lambda *a, **k: FailingClient())
+
+    assert status.main(["list"]) != 0
+    output = capsys.readouterr()
+    text = output.out + output.err
+    assert "LIVE STATE UNAVAILABLE" in text
+    assert "llama31-8b-fp8" in text
+    assert "12345678" in text
+    assert "unknown" in text
+
+
+def test_redaction_leaves_short_strings_alone():
+    message = "network error while handling sk-realistic-secret"
+
+    redacted = status._redact(message, "k", "sk-realistic-secret")
+
+    assert redacted == "network error while handling ***redacted***"

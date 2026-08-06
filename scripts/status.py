@@ -17,13 +17,18 @@ from vastlib import paths
 HOURS_PER_DAY = 24
 DAYS_PER_MONTH = 30
 LIVE_STATES = ("running", "loading", "creating", "starting")
+INTEGRITY_DRIFT_KINDS = ("missing_locally", "unidentifiable_live")
 
 
 def _redact(text, *secrets_to_hide):
     redacted = str(text)
     for secret in secrets_to_hide:
         if secret:
-            redacted = verify_endpoint._redact(redacted, str(secret))
+            secret = str(secret)
+            # Very short values are too common in ordinary text to replace safely.
+            if len(secret) < 8:
+                continue
+            redacted = verify_endpoint._redact(redacted, secret)
     return redacted
 
 
@@ -38,6 +43,14 @@ def _public_row(row):
     return safe
 
 
+def _public_drift(entry):
+    safe = dict(entry)
+    # The live API object is retained internally for the cost rollup, but the
+    # public result only needs the classified discrepancy and its safe detail.
+    safe.pop("live", None)
+    return safe
+
+
 def _row_secrets(rows):
     return tuple(row.get("api_key") for row in rows if row.get("api_key"))
 
@@ -47,8 +60,9 @@ def _leftover_attempts():
         paths.state_dir().glob("deploy-attempt-*.json")) if breadcrumb.is_file()]
 
 
-def _warn_leftover_attempts(secrets_to_hide=()):
-    for breadcrumb in _leftover_attempts():
+def _warn_leftover_attempts(secrets_to_hide=(), breadcrumbs=None):
+    breadcrumbs = _leftover_attempts() if breadcrumbs is None else breadcrumbs
+    for breadcrumb in breadcrumbs:
         console.warn(_redact(
             "leftover deployment breadcrumb {} means an instance may exist and still be "
             "billing. Check it with status.py or in the vast.ai console before retrying."
@@ -65,6 +79,12 @@ def _drift_warnings(drift):
                 "kind": "untracked",
                 "message": entry["detail"],
             })
+        elif entry["kind"] == "unidentifiable_live":
+            warnings.append({
+                "instance_id": entry.get("instance_id"),
+                "kind": "unidentifiable_live",
+                "message": entry["detail"],
+            })
     return warnings
 
 
@@ -78,17 +98,25 @@ def _warnings_for_result(result, now, budget_usd_hr=None, idle_seconds=None):
 
 def _warn_drift(drift, secrets_to_hide=()):
     for entry in drift:
+        instance_id = entry.get("instance_id")
+        instance_id = "unknown" if instance_id is None else instance_id
         console.warn(_redact(
             "live state drift for instance {} [{}]: {}".format(
-                entry["instance_id"], entry["kind"], entry["detail"]),
+                instance_id, entry["kind"], entry["detail"]),
             *secrets_to_hide))
 
 
 def format_utc(epoch):
     """Stored times are UTC epoch integers; formatting happens only here."""
+    if epoch is None:
+        return "unknown"
+    try:
+        epoch = int(epoch)
+    except (TypeError, ValueError, OverflowError):
+        return "unknown"
     if not epoch:
         return "never"
-    moment = datetime.datetime.utcfromtimestamp(int(epoch))
+    moment = datetime.datetime.utcfromtimestamp(epoch)
     return moment.strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
@@ -96,27 +124,136 @@ def list_deployments(client, now):
     return registry.reconcile(client.list_instances(), now=now)
 
 
-def cost_rollup(rows, now):
+def _status_for_billing(row):
+    if "live_status" in row:
+        return row.get("live_status")
+    return row.get("status")
+
+
+def _billing_basis(row):
+    if not registry.is_billable(row):
+        return "confirmed_not_billing"
+    status = str(_status_for_billing(row) or "").strip().lower()
+    if status in LIVE_STATES and not row.get("untracked"):
+        return "confirmed_billable"
+    if row.get("untracked"):
+        return "untracked_assumed"
+    return "assumed_billable"
+
+
+def _status_label(row, billing_basis):
+    status = _status_for_billing(row)
+    status = "unknown" if status is None or str(status).strip() == "" else str(status)
+    if billing_basis == "assumed_billable":
+        return "{} [billing assumed]".format(status)
+    if billing_basis == "untracked_assumed":
+        return "{} [untracked; billing assumed]".format(status)
+    return status
+
+
+def _format_money(value, decimals=2):
+    if value is None:
+        return "unknown"
+    return "${:.{}f}".format(value, decimals)
+
+
+def _format_rate(row):
+    rate = registry.hourly_rate_usd(row)
+    return "unknown" if rate is None else "${:.3f}/hr".format(rate)
+
+
+def _epoch_value(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if isinstance(value, float) and value != parsed:
+        return None
+    return parsed
+
+
+def _unknown_cost_warnings(row):
+    warnings = []
+    for field in registry.unknown_cost_fields(row):
+        warnings.append({
+            "instance_id": row.get("instance_id"),
+            "kind": "unknown_cost",
+            "message": "instance {} has unknown cost because {} is missing or "
+                       "non-numeric; billing totals are not shown as zero".format(
+                           row.get("instance_id", "unknown"), field),
+        })
+    return warnings
+
+
+def _untracked_cost_row(entry):
+    live = entry.get("live") if isinstance(entry.get("live"), dict) else {}
+    live_status = live.get("actual_status") or live.get("cur_state") or "unknown"
+    unidentifiable = entry.get("kind") == "unidentifiable_live"
+    return {
+        "instance_id": entry.get("instance_id"),
+        "label": "untracked (unidentifiable live)" if unidentifiable else "untracked",
+        "model": live.get("model"),
+        "stack": live.get("stack"),
+        "gpu_name": live.get("gpu_name") or live.get("gpu"),
+        "num_gpus": live.get("num_gpus"),
+        "dph_total": live.get("dph_total", live.get("dph")),
+        "public_ipaddr": live.get("public_ipaddr") or live.get("public_ip"),
+        "created_at": live.get("created_at"),
+        "status": live_status,
+        "live_status": live_status,
+        "untracked": True,
+    }
+
+
+def _rows_for_cost(rows, drift):
+    cost_rows = list(rows)
+    for entry in drift or ():
+        if entry.get("kind") in INTEGRITY_DRIFT_KINDS:
+            cost_rows.append(_untracked_cost_row(entry))
+    return cost_rows
+
+
+def cost_rollup(rows, now, drift=None):
     per_deployment = []
     hourly = 0.0
+    hourly_unknown = False
     accrued = 0.0
-    for row in rows:
+    accrued_unknown = False
+    for row in _rows_for_cost(rows, drift):
         row_accrued = registry.accrued_cost_usd(row, now)
-        accrued += row_accrued
-        if row.get("status") in LIVE_STATES:
-            hourly += float(row.get("dph_total") or 0.0)
+        if row_accrued is None:
+            accrued_unknown = True
+        else:
+            accrued += row_accrued
+        if registry.is_billable(row):
+            rate = registry.hourly_rate_usd(row)
+            if rate is None:
+                hourly_unknown = True
+            else:
+                hourly += rate
+        billing_basis = _billing_basis(row)
         per_deployment.append({
-            "instance_id": row["instance_id"],
+            "instance_id": row.get("instance_id"),
             "label": row.get("label"),
             "dph_total": row.get("dph_total"),
             "accrued_usd": row_accrued,
             "status": row.get("status"),
+            "live_status": _status_for_billing(row),
+            "billing_basis": billing_basis,
+            "untracked": bool(row.get("untracked")),
+            "unknown_cost_fields": registry.unknown_cost_fields(row),
         })
+    hourly = None if hourly_unknown else round(hourly, 4)
+    accrued = None if accrued_unknown else round(accrued, 4)
     return {
-        "hourly": round(hourly, 4),
-        "accrued": round(accrued, 4),
-        "daily_projection": round(hourly * HOURS_PER_DAY, 2),
-        "monthly_projection": round(hourly * HOURS_PER_DAY * DAYS_PER_MONTH, 2),
+        "hourly": hourly,
+        "accrued": accrued,
+        "daily_projection": (None if hourly is None else
+                             round(hourly * HOURS_PER_DAY, 2)),
+        "monthly_projection": (None if hourly is None else
+                               round(hourly * HOURS_PER_DAY * DAYS_PER_MONTH, 2)),
         "per_deployment": per_deployment,
     }
 
@@ -125,28 +262,28 @@ def warnings_for(rows, now, budget_usd_hr=None, idle_seconds=None):
     """Report budget and idle conditions. Never acts on them."""
     warnings = []
     for row in rows:
+        warnings.extend(_unknown_cost_warnings(row))
         if row.get("untracked") or row.get("status") == "untracked":
             warnings.append({
                 "instance_id": row.get("instance_id"),
                 "kind": "untracked",
                 "message": "instance {} is live on vast.ai but has no registry row; its "
-                           "billing is not managed by this tool".format(
+                               "billing is not managed by this tool".format(
                                row.get("instance_id")),
             })
-            continue
-        if row.get("status") in ("gone", "evicted"):
+        if not registry.is_billable(row):
+            if row.get("status") not in ("gone", "evicted"):
+                continue
             warnings.append({
                 "instance_id": row.get("instance_id"),
                 "kind": "evicted",
                 "message": "instance {} is no longer listed by vast.ai; it may have been "
                            "evicted or destroyed outside this tool. Confirm its billing "
-                           "state in the vast.ai console.".format(row.get("instance_id")),
+                               "state in the vast.ai console.".format(row.get("instance_id")),
             })
             continue
-        if row.get("status") not in LIVE_STATES:
-            continue
-        dph = float(row.get("dph_total") or 0.0)
-        if budget_usd_hr is not None and dph > float(budget_usd_hr):
+        dph = registry.hourly_rate_usd(row)
+        if budget_usd_hr is not None and dph is not None and dph > float(budget_usd_hr):
             warnings.append({
                 "instance_id": row["instance_id"],
                 "kind": "over_budget",
@@ -154,16 +291,22 @@ def warnings_for(rows, now, budget_usd_hr=None, idle_seconds=None):
                     row.get("label"), dph, budget_usd_hr),
             })
         if idle_seconds is not None:
-            last = int(row.get("last_verified_at") or row.get("created_at") or now)
+            last = _epoch_value(row.get("last_verified_at"))
+            if last is None:
+                last = registry.created_at_epoch(row)
+            if last is None:
+                continue
             idle = max(0, int(now) - last)
             if idle > int(idle_seconds):
+                accrued = registry.accrued_cost_usd(row, now)
+                cost_text = "unknown" if accrued is None else "${:.2f}".format(accrued)
                 warnings.append({
                     "instance_id": row["instance_id"],
                     "kind": "idle",
                     "message": "{} has served no verified request for {:.1f} hours "
-                               "({} seconds) and has cost ${:.2f} so far".format(
+                               "({} seconds) and has cost {} so far".format(
                                    row.get("label"), idle / 3600.0, idle,
-                                   registry.accrued_cost_usd(row, now)),
+                                   cost_text),
                 })
     return warnings
 
@@ -174,15 +317,20 @@ def status_one(client, instance_id, now):
         return {"ok": False, "detail": "instance {} is not tracked in the registry".format(
             instance_id)}
     live = client.get_instance(instance_id)
-    uptime = max(0, int(now) - int(row.get("created_at") or now))
+    created_at = registry.created_at_epoch(row)
+    uptime = None if created_at is None else max(0, int(now) - created_at)
+    if live is None:
+        live_status = "gone"
+    else:
+        live_status = live.get("actual_status") or live.get("cur_state") or "unknown"
     return {
         "ok": True,
         "row": row,
-        "live_status": (live or {}).get("actual_status") or
-                       (live or {}).get("cur_state", "gone"),
+        "live_status": live_status,
         "uptime_seconds": uptime,
         "accrued_usd": registry.accrued_cost_usd(row, now),
         "last_verified_at": row.get("last_verified_at"),
+        "warnings": warnings_for([row], now),
         "detail": "",
     }
 
@@ -216,32 +364,42 @@ def render_list(result, rollup, warnings, now):
         lines.append("Nothing tracked. Deploy something with deploy.py, or if you created an "
                      "instance outside this tool it will show as untracked drift below.")
     else:
+        rollup_by_id = {
+            item.get("instance_id"): item for item in rollup["per_deployment"]
+            if not item.get("untracked")
+        }
         rows = []
         for row in result["rows"]:
+            cost = rollup_by_id.get(row.get("instance_id"), {})
             rows.append([
-                row["instance_id"],
+                row.get("instance_id"),
                 row.get("label"),
                 row.get("model"),
                 "{} x{}".format(row.get("gpu_name"), row.get("num_gpus")),
-                row.get("status"),
-                "${:.3f}/hr".format(float(row.get("dph_total") or 0)),
-                "${:.2f}".format(registry.accrued_cost_usd(row, now)),
+                _status_label(row, cost.get("billing_basis", _billing_basis(row))),
+                _format_rate(row),
+                _format_money(cost.get("accrued_usd"), 2),
                 format_utc(row.get("created_at")),
             ])
         lines.append(console.table(
             ["id", "label", "model", "gpu", "status", "rate", "spent", "created"], rows))
 
-        lines.append("\nTracked totals: ${:.3f}/hr running now = ${:.2f}/day = ${:.2f}/month. "
-                     "Accrued to date: ${:.2f}.".format(
-                         rollup["hourly"], rollup["daily_projection"],
-                         rollup["monthly_projection"], rollup["accrued"]))
+    if rollup["per_deployment"]:
+        lines.append("\nBilling totals: {}/hr running now = {} /day = {} /month. "
+                     "Accrued to date: {}.".format(
+                         _format_money(rollup["hourly"], 3),
+                         _format_money(rollup["daily_projection"], 2),
+                         _format_money(rollup["monthly_projection"], 2),
+                         _format_money(rollup["accrued"], 2)))
 
     if result["drift"]:
         lines.append("\nDrift against live vast.ai state:")
         for entry in result["drift"]:
-            marker = "WARNING: " if entry["kind"] == "missing_locally" else ""
+            marker = "WARNING: " if entry["kind"] in INTEGRITY_DRIFT_KINDS else ""
+            instance_id = entry.get("instance_id")
+            instance_id = "unknown" if instance_id is None else instance_id
             lines.append("  {}{} [{}]: {}".format(
-                marker, entry["instance_id"], entry["kind"], entry["detail"]))
+                marker, instance_id, entry["kind"], entry["detail"]))
 
     if warnings:
         lines.append("\nWarnings (nothing was destroyed - these are informational):")
@@ -253,11 +411,59 @@ def render_list(result, rollup, warnings, now):
     return _redact("\n".join(lines), *_row_secrets(result["rows"]))
 
 
+def _has_integrity_warning(drift, breadcrumbs):
+    return bool(breadcrumbs) or any(
+        entry.get("kind") in INTEGRITY_DRIFT_KINDS for entry in drift
+    )
+
+
+def _registry_snapshot():
+    rows = []
+    for row in registry.load().get("deployments", []):
+        snapshot = dict(row)
+        snapshot["live_status"] = "unknown"
+        rows.append(snapshot)
+    return {"rows": rows, "drift": []}
+
+
+def _live_unavailable_banner(exc):
+    return ("LIVE STATE UNAVAILABLE: could not fetch live state; showing the registry "
+            "snapshot. {}".format(exc))
+
+
+def _emit_cost_text(rollup, warnings):
+    console.emit(console.heading("Cost rollup"))
+    console.emit("  billable now : {}/hr".format(_format_money(rollup["hourly"], 3)))
+    console.emit("  projected   : {}/day, {}/month".format(
+        _format_money(rollup["daily_projection"], 2),
+        _format_money(rollup["monthly_projection"], 2)))
+    console.emit("  spent total : {}".format(_format_money(rollup["accrued"], 2)))
+    for item in rollup["per_deployment"]:
+        label = item.get("label") or item.get("instance_id") or "unknown"
+        console.emit("  {} [{}; live status={}]: {}/hr, spent {}".format(
+            label, item.get("billing_basis"),
+            item.get("live_status") or "unknown",
+            _format_money(registry.hourly_rate_usd(item), 3)
+            if registry.hourly_rate_usd(item) is not None else "unknown",
+            _format_money(item.get("accrued_usd"), 2)))
+    for warning in warnings:
+        if warning.get("kind") == "unknown_cost":
+            console.warn(warning["message"])
+
+
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="Inspect and cost tracked deployments.")
+    parser = argparse.ArgumentParser(
+        description="Inspect and cost tracked deployments. Integrity warnings "
+                    "(missing_locally, unidentifiable_live, or leftover breadcrumbs) "
+                    "exit non-zero; budget and idle warnings are informational and exit 0."
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
-    list_parser = sub.add_parser("list", help="registry joined against live state")
+    list_parser = sub.add_parser(
+        "list",
+        help="registry joined against live state; integrity warnings exit non-zero, "
+             "budget/idle warnings exit 0",
+    )
     list_parser.add_argument("--budget-usd-hr", type=float, default=None)
     list_parser.add_argument("--idle-hours", type=float, default=None)
     list_parser.add_argument("--json", action="store_true")
@@ -266,7 +472,10 @@ def main(argv=None):
     status_parser.add_argument("instance", type=int)
     status_parser.add_argument("--json", action="store_true")
 
-    cost_parser = sub.add_parser("cost", help="cost rollup across all deployments")
+    cost_parser = sub.add_parser(
+        "cost",
+        help="cost rollup; integrity warnings exit non-zero, budget/idle warnings exit 0",
+    )
     cost_parser.add_argument("--json", action="store_true")
 
     logs_parser = sub.add_parser("logs", help="container logs for one deployment")
@@ -280,17 +489,19 @@ def main(argv=None):
 
     key = api.load_api_key()
     known_rows = registry.load().get("deployments", [])
-    _warn_leftover_attempts((key,) + _row_secrets(known_rows))
+    leftover_attempts = _leftover_attempts()
+    _warn_leftover_attempts((key,) + _row_secrets(known_rows),
+                            breadcrumbs=leftover_attempts)
     if not key:
         console.error("no vast.ai API key. Run preflight.py for setup instructions.")
         return 1
-    client = api.VastClient(key)
     now = int(time.time())
 
     try:
+        client = api.VastClient(key)
         if options.command == "list":
             result = list_deployments(client, now)
-            rollup = cost_rollup(result["rows"], now)
+            rollup = cost_rollup(result["rows"], now, drift=result["drift"])
             idle_seconds = int(options.idle_hours * 3600) if options.idle_hours else None
             warnings = _warnings_for_result(
                 result, now, budget_usd_hr=options.budget_usd_hr,
@@ -299,13 +510,14 @@ def main(argv=None):
             if options.json:
                 public_result = dict(result)
                 public_result["rows"] = [_public_row(row) for row in result["rows"]]
+                public_result["drift"] = [_public_drift(entry) for entry in result["drift"]]
                 console.emit(_redact(json.dumps(
                     {"result": public_result, "rollup": rollup, "warnings": warnings},
                     indent=2, ensure_ascii=False), *secrets_to_hide))
             else:
                 console.emit(_redact(render_list(result, rollup, warnings, now),
                                      *secrets_to_hide))
-            return 0
+            return 1 if _has_integrity_warning(result["drift"], leftover_attempts) else 0
 
         if options.command == "status":
             detail = status_one(client, options.instance, now)
@@ -325,33 +537,37 @@ def main(argv=None):
                 lines.append("  label       : {}".format(row.get("label")))
                 lines.append("  model       : {}".format(row.get("model")))
                 lines.append("  live status : {}".format(detail["live_status"]))
-                lines.append("  uptime      : {:.1f} hours".format(
-                    detail["uptime_seconds"] / 3600.0))
-                lines.append("  rate        : ${:.3f}/hr".format(
-                    float(row.get("dph_total") or 0)))
-                lines.append("  spent       : ${:.2f}".format(detail["accrued_usd"]))
+                uptime = ("unknown" if detail["uptime_seconds"] is None else
+                           "{:.1f} hours".format(detail["uptime_seconds"] / 3600.0))
+                lines.append("  uptime      : {}".format(uptime))
+                lines.append("  rate        : {}".format(_format_rate(row)))
+                lines.append("  spent       : {}".format(
+                    _format_money(detail["accrued_usd"], 2)))
                 lines.append("  last verified: {}".format(
                     format_utc(detail["last_verified_at"])))
+                if detail["warnings"]:
+                    lines.append("\nWarnings:")
+                    for warning in detail["warnings"]:
+                        lines.append("  ⚠ {}".format(warning["message"]))
                 console.emit(_redact("\n".join(lines), *secrets_to_hide))
-            return 0
+            return 1 if leftover_attempts else 0
 
         if options.command == "cost":
             result = list_deployments(client, now)
-            rollup = cost_rollup(result["rows"], now)
+            rollup = cost_rollup(result["rows"], now, drift=result["drift"])
+            warnings = _warnings_for_result(result, now)
             secrets_to_hide = (key,) + _row_secrets(result["rows"])
             if result["drift"]:
                 _warn_drift(result["drift"], secrets_to_hide)
             if options.json:
+                public_rollup = dict(rollup)
+                public_rollup["warnings"] = warnings
                 console.emit(_redact(
-                    json.dumps(rollup, indent=2, ensure_ascii=False),
+                    json.dumps(public_rollup, indent=2, ensure_ascii=False),
                     *secrets_to_hide))
             else:
-                console.emit(console.heading("Cost rollup"))
-                console.emit("  tracked now : ${:.3f}/hr".format(rollup["hourly"]))
-                console.emit("  projected   : ${:.2f}/day, ${:.2f}/month".format(
-                    rollup["daily_projection"], rollup["monthly_projection"]))
-                console.emit("  spent total : ${:.2f}".format(rollup["accrued"]))
-            return 0
+                _emit_cost_text(rollup, warnings)
+            return 1 if _has_integrity_warning(result["drift"], leftover_attempts) else 0
 
         if options.command == "connect":
             detail = connect_one(client, options.instance, consumer=options.consumer)
@@ -372,7 +588,7 @@ def main(argv=None):
             console.emit("  API key  : stored in the protected deployment registry")
             console.emit("  Supply that stored key through your consumer's secret mechanism; "
                          "it is never printed by this command.")
-            return 0
+            return 1 if leftover_attempts else 0
 
         if options.command == "logs":
             row = registry.get(options.instance)
@@ -383,8 +599,40 @@ def main(argv=None):
                 return 1
             logs = client.instance_logs(options.instance)
             console.emit(_redact(logs, key, row.get("api_key")))
-            return 0
+            return 1 if leftover_attempts else 0
     except api.ApiError as exc:
+        if options.command in ("list", "cost"):
+            snapshot = _registry_snapshot()
+            banner = _live_unavailable_banner(exc)
+            snapshot_rows = snapshot["rows"]
+            secrets_to_hide = (key,) + _row_secrets(snapshot_rows)
+            console.warn(_redact(banner, *secrets_to_hide))
+            rollup = cost_rollup(snapshot_rows, now)
+            warnings = warnings_for(snapshot_rows, now)
+            if options.command == "list":
+                if options.json:
+                    public_result = {
+                        "rows": [_public_row(row) for row in snapshot_rows],
+                        "drift": [],
+                    }
+                    console.emit(_redact(json.dumps(
+                        {"result": public_result, "rollup": rollup,
+                         "warnings": warnings, "banner": banner},
+                        indent=2, ensure_ascii=False), *secrets_to_hide))
+                else:
+                    console.emit(_redact(render_list(snapshot, rollup, warnings, now),
+                                         *secrets_to_hide))
+            else:
+                if options.json:
+                    public_rollup = dict(rollup)
+                    public_rollup["warnings"] = warnings
+                    public_rollup["banner"] = banner
+                    console.emit(_redact(json.dumps(
+                        public_rollup, indent=2, ensure_ascii=False), *secrets_to_hide))
+                else:
+                    console.emit(_redact(render_list(snapshot, rollup, warnings, now),
+                                         *secrets_to_hide))
+            return 1
         console.error(_redact(str(exc), key))
         return 1
 

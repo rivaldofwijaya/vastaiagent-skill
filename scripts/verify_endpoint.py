@@ -24,7 +24,8 @@ class VerificationError(Exception):
 
 def _redact(text, api_key):
     """Never echo a bearer token back to the user, even if the server does."""
-    if api_key and text:
+    # Very short values are too common in ordinary text to replace safely.
+    if api_key and len(api_key) >= 8 and text:
         text = text.replace(api_key, "***redacted***")
     return text
 

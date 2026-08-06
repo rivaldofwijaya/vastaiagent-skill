@@ -117,6 +117,30 @@ def test_reconcile_reports_untracked_live_instance_without_adopting_it():
     assert registry.get(777) is None
 
 
+def test_reconcile_reports_live_instance_without_id():
+    live = [{"actual_status": "running", "gpu_name": "RTX 4090", "dph_total": 0.5,
+             "public_ipaddr": "1.2.3.4", "ports": {}}]
+
+    result = registry.reconcile(live, now=1754500000)
+
+    assert [d["kind"] for d in result["drift"]] == ["unidentifiable_live"]
+    assert "RTX 4090" in result["drift"][0]["detail"]
+    assert "0.5" in result["drift"][0]["detail"]
+    assert "1.2.3.4" in result["drift"][0]["detail"]
+
+
+def test_reconcile_reports_live_instance_with_non_numeric_id_without_raising():
+    live = [{"id": "not-an-id", "actual_status": "running", "gpu_name": "A100",
+             "dph_total": 1.25, "public_ipaddr": "5.6.7.8", "ports": {}}]
+
+    result = registry.reconcile(live, now=1754500000)
+
+    assert [d["kind"] for d in result["drift"]] == ["unidentifiable_live"]
+    assert "A100" in result["drift"][0]["detail"]
+    assert "1.25" in result["drift"][0]["detail"]
+    assert "5.6.7.8" in result["drift"][0]["detail"]
+
+
 def test_reconcile_is_quiet_when_nothing_changed():
     registry.add(row())
     live = [{"id": 12345678, "actual_status": "running", "dph_total": 0.34,
