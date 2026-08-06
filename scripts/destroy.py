@@ -11,14 +11,23 @@ import time
 
 from status import format_utc
 from vastlib import api, console, paths, registry
+from vastlib.registry import TERMINATED_STATES
 from vastlib.redaction import redact
 
 CONFIRM_ATTEMPTS = 3
 CONFIRM_POLL_S = 1
-TEARDOWN_STATES = frozenset({
-    "deleted", "deleting", "destroyed", "destroying", "evicted", "exited",
-    "gone", "removed", "shutdown", "stopped", "stopping", "terminated",
-    "terminating",
+CONFIRMED_GONE = "confirmed_gone"
+TEARDOWN_IN_PROGRESS = "teardown_in_progress"
+UNCONFIRMED = "unconfirmed"
+
+CONFIRMED_GONE_STATES = frozenset(TERMINATED_STATES) | frozenset({
+    "deleted", "removed", "terminated",
+})
+TEARDOWN_IN_PROGRESS_STATES = frozenset({
+    "deleting", "destroying", "terminating",
+})
+STOPPED_FAMILY_STATES = frozenset({
+    "stopped", "stopping", "shutdown", "exited",
 })
 
 
@@ -142,30 +151,57 @@ def _failure_detail(row, instance_id, exc, secrets_to_hide):
         *secrets_to_hide)
 
 
-def _reconcile_gone(row, instance_id, now, secrets_to_hide):
+def _record_confirmed_gone(row, instance_id, now, secrets_to_hide):
     final_cost = registry.accrued_cost_usd(row, now)
-    fields = {"status": "gone", "last_seen_at": int(now)}
+    fields = {
+        "status": "destroyed",
+        "destroyed_at": int(now),
+        "last_seen_at": int(now),
+    }
     if final_cost is not None:
         fields["final_cost_usd"] = final_cost
     try:
         updated = registry.update(instance_id, **fields)
     except Exception as exc:
-        return {"ok": False, "destroyed": False,
+        return {"ok": False, "destroyed": True,
                 "detail": _redact(
-                    "instance {} was already gone remotely, but registry reconciliation "
+                    "instance {} was confirmed gone remotely, but registry reconciliation "
                     "failed: {}. Check status.py.".format(instance_id, exc),
                     *secrets_to_hide)}
     if updated is None:
-        return {"ok": False, "destroyed": False,
-                "detail": "instance {} was already gone remotely, but its registry row "
-                          "could not be reconciled. Check status.py.".format(instance_id)}
-    detail = "instance {} was already gone remotely; registry reconciled as gone".format(
+        return {"ok": False, "destroyed": True,
+                "detail": "instance {} was confirmed gone remotely, but its registry row "
+                          "could not be marked destroyed. Check status.py.".format(instance_id)}
+    detail = "instance {} was confirmed gone remotely; registry marked destroyed".format(
         instance_id)
     if final_cost is not None:
         detail += " after {} of billing".format(_format_cost(final_cost))
     detail += "." + _cleanup_breadcrumbs(instance_id, secrets_to_hide)
-    return {"ok": True, "destroyed": False, "detail": _redact(
+    return {"ok": True, "destroyed": True, "detail": _redact(
         detail, *secrets_to_hide)}
+
+
+def _record_teardown_in_progress(instance_id, state, secrets_to_hide):
+    try:
+        updated = registry.update(instance_id, status=state)
+    except Exception as exc:
+        return {"ok": False, "destroyed": False,
+                "detail": _redact(
+                    "instance {} teardown is underway in state {!r}, but its registry "
+                    "status could not be updated: {}. Check status.py.".format(
+                        instance_id, state, exc),
+                    *secrets_to_hide)}
+    if updated is None:
+        return {"ok": False, "destroyed": False,
+                "detail": "instance {} teardown is underway in state {!r}, but its "
+                          "registry status could not be updated. Check status.py.".format(
+                              instance_id, state)}
+    return {"ok": True, "destroyed": False,
+            "detail": _redact(
+                "instance {} teardown is underway in state {!r}; destruction is not yet "
+                "confirmed. No destroyed_at or final_cost_usd was recorded. Confirm with "
+                "status.py.".format(instance_id, state),
+                *secrets_to_hide)}
 
 
 def _remote_instance(client, instance_id, row, secrets_to_hide):
@@ -178,7 +214,9 @@ def _remote_instance(client, instance_id, row, secrets_to_hide):
         if _is_not_found(exc):
             return {"ok": True, "available": True, "instance": None}
         return {"ok": False, "available": True,
-                "detail": _failure_detail(row, instance_id, exc, secrets_to_hide)}
+                "detail": _unconfirmed_detail(
+                    row, instance_id, None, exc, secrets_to_hide,
+                    request_accepted=False)}
     return {"ok": True, "available": True, "instance": instance}
 
 
@@ -190,19 +228,42 @@ def _instance_state(instance):
     return str(state).strip().lower()
 
 
-def _unconfirmed_detail(row, instance_id, instance, error, secrets_to_hide):
+def _instance_outcome(instance):
+    if instance is None:
+        return CONFIRMED_GONE
+    state = _instance_state(instance)
+    if state in CONFIRMED_GONE_STATES:
+        return CONFIRMED_GONE
+    if state in TEARDOWN_IN_PROGRESS_STATES:
+        return TEARDOWN_IN_PROGRESS
+    return UNCONFIRMED
+
+
+def _unconfirmed_detail(row, instance_id, instance, error, secrets_to_hide,
+                        request_accepted=True):
     if error is not None:
         evidence = "confirmation API error: {}".format(str(error))
     elif instance is not None:
-        evidence = "the instance is still present in state {!r}".format(
-            _instance_state(instance))
+        state = _instance_state(instance)
+        if state in STOPPED_FAMILY_STATES:
+            evidence = (
+                "the instance is still present in state {!r}; a stopped instance is not "
+                "destroyed, it still exists, and it may still incur charges"
+            ).format(state)
+        else:
+            evidence = "the instance is still present in state {!r}".format(state)
     else:
         evidence = "the remote teardown state could not be verified"
     status = row.get("status") or "unknown"
+    if request_accepted:
+        opening = "destroy request for instance {} was accepted, but teardown is " \
+                  "unconfirmed".format(instance_id)
+    else:
+        opening = "destruction of instance {} is unconfirmed".format(instance_id)
     return _redact(
-        "destroy request for instance {} was accepted, but teardown is unconfirmed: {}. "
+        "{}: {}. "
         "The instance may still be billing and the registry row remains marked as {}. "
-        "Check status.py.".format(instance_id, evidence, status),
+        "Check status.py.".format(opening, evidence, status),
         *secrets_to_hide)
 
 
@@ -220,13 +281,14 @@ def _confirm_teardown(client, instance_id, row, secrets_to_hide):
             instance = checker(instance_id)
         except Exception as exc:
             if _is_not_found(exc):
-                return {"ok": True, "instance": None}
+                return {"ok": True, "outcome": CONFIRMED_GONE, "instance": None}
             last_error = exc
         else:
             last_error = None
             last_instance = instance
-            if instance is None or _instance_state(instance) in TEARDOWN_STATES:
-                return {"ok": True, "instance": instance}
+            outcome = _instance_outcome(instance)
+            if outcome != UNCONFIRMED:
+                return {"ok": True, "outcome": outcome, "instance": instance}
         if attempt + 1 < CONFIRM_ATTEMPTS:
             time.sleep(CONFIRM_POLL_S)
 
@@ -255,13 +317,20 @@ def destroy(client, instance_id: int, now: int, confirmed: bool) -> dict:
     if not remote["ok"]:
         return {"ok": False, "destroyed": False, "detail": remote["detail"]}
     if remote.get("available") and remote.get("instance") is None:
-        return _reconcile_gone(row, instance_id, now, secrets_to_hide)
+        return _record_confirmed_gone(row, instance_id, now, secrets_to_hide)
+    if remote.get("available"):
+        initial_outcome = _instance_outcome(remote.get("instance"))
+        if initial_outcome == CONFIRMED_GONE:
+            return _record_confirmed_gone(row, instance_id, now, secrets_to_hide)
+        if initial_outcome == TEARDOWN_IN_PROGRESS:
+            return _record_teardown_in_progress(
+                instance_id, _instance_state(remote["instance"]), secrets_to_hide)
 
     try:
         client.destroy_instance(instance_id)
     except Exception as exc:
         if _is_not_found(exc):
-            return _reconcile_gone(row, instance_id, now, secrets_to_hide)
+            return _record_confirmed_gone(row, instance_id, now, secrets_to_hide)
         return {"ok": False, "destroyed": False,
                 "detail": _failure_detail(row, instance_id, exc, secrets_to_hide)}
 
@@ -270,28 +339,14 @@ def destroy(client, instance_id: int, now: int, confirmed: bool) -> dict:
         return {"ok": False, "destroyed": False,
                 "detail": confirmation["detail"]}
 
-    final_cost = registry.accrued_cost_usd(row, now)
-    fields = {"status": "destroyed", "destroyed_at": int(now)}
-    if final_cost is not None:
-        fields["final_cost_usd"] = final_cost
-    try:
-        updated = registry.update(instance_id, **fields)
-    except Exception as exc:
-        return {"ok": False, "destroyed": True,
-                "detail": _redact(
-                    "INSTANCE {} DESTROYED BUT REGISTRY UPDATE FAILED: {}. Check status.py "
-                    "and the vast.ai console.".format(instance_id, exc),
-                    *secrets_to_hide)}
-    if updated is None:
-        return {"ok": False, "destroyed": True,
-                "detail": "INSTANCE {} DESTROYED BUT ITS REGISTRY ROW COULD NOT BE UPDATED. "
-                          "Check status.py and the vast.ai console.".format(instance_id)}
-
-    detail = "instance {} destroyed after {} of billing".format(
-        instance_id, _format_cost(final_cost))
-    detail += "." + _cleanup_breadcrumbs(instance_id, secrets_to_hide)
-    return {"ok": True, "destroyed": True,
-            "detail": _redact(detail, *secrets_to_hide)}
+    if confirmation["outcome"] == CONFIRMED_GONE:
+        return _record_confirmed_gone(row, instance_id, now, secrets_to_hide)
+    if confirmation["outcome"] == TEARDOWN_IN_PROGRESS:
+        return _record_teardown_in_progress(
+            instance_id, _instance_state(confirmation["instance"]), secrets_to_hide)
+    return {"ok": False, "destroyed": False,
+            "detail": _unconfirmed_detail(
+                row, instance_id, confirmation.get("instance"), None, secrets_to_hide)}
 
 
 def main(argv=None) -> int:

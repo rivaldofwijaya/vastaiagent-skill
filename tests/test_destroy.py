@@ -149,6 +149,70 @@ def test_destroy_still_present_is_unconfirmed_and_row_stays_billable(monkeypatch
     assert registry.get(12345678)["status"] == "running"
 
 
+@pytest.mark.parametrize("state", ["stopped", "stopping"])
+def test_stopped_family_is_unconfirmed_and_main_exits_nonzero(
+        state, monkeypatch, capsys):
+    registry.add(row())
+    client = StubClient(states=[live(), live(state), live(state), live(state)])
+    monkeypatch.setattr(destroy.time, "sleep", lambda _: None)
+    monkeypatch.setattr(destroy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(destroy.api, "VastClient", lambda *a, **k: client)
+
+    assert destroy.main(["--instance", "12345678", "--yes"]) != 0
+
+    stored = registry.get(12345678)
+    assert stored["status"] == "running"
+    assert stored["destroyed_at"] is None
+    assert stored["final_cost_usd"] is None
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "a stopped instance is not destroyed" in output
+    assert "still exists" in output
+    assert "may still incur charges" in output
+
+
+def test_destroying_is_teardown_in_progress_without_completion_fields(monkeypatch):
+    registry.add(row())
+    client = StubClient(states=[live(), live("destroying")])
+
+    result = destroy.destroy(client, 12345678, NOW, confirmed=True)
+
+    assert result["ok"] is True
+    assert result["destroyed"] is False
+    assert "teardown is underway" in result["detail"]
+    assert "status.py" in result["detail"]
+    stored = registry.get(12345678)
+    assert stored["status"] == "destroying"
+    assert stored["destroyed_at"] is None
+    assert stored["final_cost_usd"] is None
+
+
+def test_absent_instance_is_confirmed_gone_and_marked_destroyed():
+    registry.add(row())
+    client = StubClient(states=[live(), None])
+
+    result = destroy.destroy(client, 12345678, NOW, confirmed=True)
+
+    assert result["ok"] is True
+    assert result["destroyed"] is True
+    stored = registry.get(12345678)
+    assert stored["status"] == "destroyed"
+    assert stored["destroyed_at"] == NOW
+
+
+def test_evicted_is_confirmed_gone_and_marked_destroyed():
+    registry.add(row())
+    client = StubClient(states=[live(), live("evicted")])
+
+    result = destroy.destroy(client, 12345678, NOW, confirmed=True)
+
+    assert result["ok"] is True
+    assert result["destroyed"] is True
+    stored = registry.get(12345678)
+    assert stored["status"] == "destroyed"
+    assert stored["destroyed_at"] == NOW
+
+
 def test_confirmation_api_error_is_unconfirmed_not_success(monkeypatch):
     registry.add(row())
     client = StubClient(states=[live()] + [api.ApiError("temporary outage")] * 3)
@@ -175,15 +239,16 @@ def test_not_found_text_without_status_is_not_reconciled():
     assert client.destroyed == []
 
 
-def test_http_404_reconciles_as_gone():
+def test_http_404_confirms_gone_and_marks_destroyed():
     registry.add(row())
     client = StubClient(states=[api.ApiError("gone", status=404)])
 
     result = destroy.destroy(client, 12345678, NOW, confirmed=True)
 
     assert result["ok"] is True
-    assert result["destroyed"] is False
-    assert registry.get(12345678)["status"] == "gone"
+    assert result["destroyed"] is True
+    assert registry.get(12345678)["status"] == "destroyed"
+    assert registry.get(12345678)["destroyed_at"] == NOW
 
 
 def test_matching_breadcrumb_is_deleted_after_destroy():
