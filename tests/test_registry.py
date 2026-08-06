@@ -1,0 +1,132 @@
+import pytest
+
+from vastlib import registry
+
+
+@pytest.fixture(autouse=True)
+def isolated_state(tmp_path, monkeypatch):
+    monkeypatch.setenv("VASTAI_LLM_HOME", str(tmp_path / "state"))
+
+
+def row(instance_id=12345678, **overrides):
+    base = {
+        "instance_id": instance_id, "label": "llama31-8b-fp8",
+        "model": "meta-llama/Llama-3.1-8B-Instruct", "stack": "vllm",
+        "gpu_name": "RTX 4090", "num_gpus": 1, "dph_total": 0.34,
+        "public_ipaddr": "1.2.3.4", "external_port": 41234, "container_port": 8000,
+        "api_key": "sk-vast-secret", "created_at": 1754400000,
+        "status": "running", "last_verified_at": 1754400600,
+        "plan_ref": "deploy-plan-llama31-8b-fp8.json",
+    }
+    base.update(overrides)
+    return base
+
+
+def test_load_returns_empty_registry_when_absent():
+    assert registry.load() == {"deployments": []}
+
+
+def test_add_then_get_round_trips():
+    registry.add(row())
+    stored = registry.get(12345678)
+    assert stored["model"] == "meta-llama/Llama-3.1-8B-Instruct"
+    assert stored["api_key"] == "sk-vast-secret"
+
+
+def test_add_rejects_row_missing_required_fields():
+    incomplete = row()
+    del incomplete["instance_id"]
+    with pytest.raises(ValueError) as excinfo:
+        registry.add(incomplete)
+    assert "instance_id" in str(excinfo.value)
+
+
+def test_add_is_idempotent_on_instance_id():
+    registry.add(row())
+    registry.add(row(label="renamed"))
+    assert len(registry.load()["deployments"]) == 1
+    assert registry.get(12345678)["label"] == "renamed"
+
+
+def test_update_changes_only_named_fields():
+    registry.add(row())
+    registry.update(12345678, status="stopped", last_verified_at=1754500000)
+    stored = registry.get(12345678)
+    assert stored["status"] == "stopped"
+    assert stored["last_verified_at"] == 1754500000
+    assert stored["dph_total"] == 0.34
+
+
+def test_remove_returns_false_for_unknown_id():
+    assert registry.remove(999) is False
+
+
+def test_remove_deletes_the_row():
+    registry.add(row())
+    assert registry.remove(12345678) is True
+    assert registry.get(12345678) is None
+
+
+def test_registry_file_is_hardened_on_posix(tmp_path):
+    import os
+    from vastlib import paths
+
+    registry.add(row())
+    if os.name != "posix":
+        pytest.skip("POSIX mode bits")
+    assert (paths.registry_path().stat().st_mode & 0o777) == 0o600
+
+
+def test_registry_round_trips_non_ascii_model_name():
+    registry.add(row(model="tiiuae/falcon-café-中文-7b"))
+    assert registry.get(12345678)["model"] == "tiiuae/falcon-café-中文-7b"
+
+
+def test_reconcile_detects_instance_gone_remotely():
+    registry.add(row())
+    result = registry.reconcile([], now=1754500000)
+    drift = result["drift"]
+    assert len(drift) == 1
+    assert drift[0]["kind"] == "gone_remotely"
+    assert drift[0]["instance_id"] == 12345678
+    assert registry.get(12345678)["status"] == "gone"
+
+
+def test_reconcile_detects_status_change():
+    registry.add(row())
+    live = [{"id": 12345678, "actual_status": "exited", "dph_total": 0.34,
+             "ports": {"8000/tcp": [{"HostPort": "41234"}]}}]
+    result = registry.reconcile(live, now=1754500000)
+    assert [d["kind"] for d in result["drift"]] == ["status_changed"]
+    assert registry.get(12345678)["status"] == "exited"
+
+
+def test_reconcile_detects_port_change():
+    registry.add(row())
+    live = [{"id": 12345678, "actual_status": "running", "dph_total": 0.34,
+             "ports": {"8000/tcp": [{"HostPort": "50000"}]}}]
+    result = registry.reconcile(live, now=1754500000)
+    assert [d["kind"] for d in result["drift"]] == ["port_changed"]
+    assert registry.get(12345678)["external_port"] == 50000
+
+
+def test_reconcile_reports_untracked_live_instance_without_adopting_it():
+    live = [{"id": 777, "actual_status": "running", "dph_total": 0.5, "ports": {}}]
+    result = registry.reconcile(live, now=1754500000)
+    assert [d["kind"] for d in result["drift"]] == ["missing_locally"]
+    assert registry.get(777) is None
+
+
+def test_reconcile_is_quiet_when_nothing_changed():
+    registry.add(row())
+    live = [{"id": 12345678, "actual_status": "running", "dph_total": 0.34,
+             "ports": {"8000/tcp": [{"HostPort": "41234"}]}}]
+    assert registry.reconcile(live, now=1754500000)["drift"] == []
+
+
+def test_accrued_cost_is_rate_times_elapsed_hours():
+    assert registry.accrued_cost_usd(row(), now=1754400000 + 7200) == pytest.approx(0.68)
+
+
+def test_accrued_cost_never_negative_on_clock_skew():
+    assert registry.accrued_cost_usd(row(), now=1754300000) == 0.0
