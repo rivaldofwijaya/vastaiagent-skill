@@ -110,7 +110,13 @@ def overhead_bytes(geometry, concurrency, stack):
     return activations + CUDA_GRAPH_RESERVE_BYTES + fixed
 
 
-def total_required_bytes(geometry, quant, context, concurrency, stack):
+def total_required_bytes(geometry, quant, context, concurrency, stack, num_gpus=1):
+    """Return total model memory, charging each TP rank its own overhead.
+
+    Weights and KV cache are sharded across tensor-parallel ranks, so their
+    contribution to the total remains unchanged. CUDA-graph and framework
+    allocations are per rank and therefore scale with ``num_gpus``.
+    """
     kv_dtype_bytes = 1.0 if quant in ("fp8", "int8") else 2.0
     weights = weights_bytes(geometry.param_count, quant)
     cache = kv_cache_bytes(geometry, context, concurrency, kv_dtype_bytes)
@@ -119,7 +125,7 @@ def total_required_bytes(geometry, quant, context, concurrency, stack):
         "weights": weights,
         "kv_cache": cache,
         "overhead": overhead,
-        "total": weights + cache + overhead,
+        "total": weights + cache + overhead * num_gpus,
         "kv_dtype_bytes": kv_dtype_bytes,
     }
 
@@ -135,8 +141,6 @@ def tp_is_valid(geometry, tp):
 
 def viable_configs(geometry, quant, context, concurrency, stack):
     """Every (gpu, count) pair that fits, cheapest-to-satisfy first by total VRAM."""
-    breakdown = total_required_bytes(geometry, quant, context, concurrency, stack)
-    required = breakdown["total"]
     results = []
     for key, gpu in GPU_CATALOG.items():
         if quant == "fp8" and not gpu.supports_fp8:
@@ -144,6 +148,10 @@ def viable_configs(geometry, quant, context, concurrency, stack):
         for count in (1, 2, 4, 8):
             if not tp_is_valid(geometry, count):
                 continue
+            breakdown = total_required_bytes(
+                geometry, quant, context, concurrency, stack, num_gpus=count
+            )
+            required = breakdown["total"]
             available = gpu.vram_bytes * count
             if required > available:
                 continue

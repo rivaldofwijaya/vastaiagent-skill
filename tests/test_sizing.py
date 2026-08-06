@@ -79,6 +79,18 @@ def test_total_required_sums_the_three_components():
     assert breakdown["overhead"] > 0
 
 
+def test_overhead_is_charged_per_gpu_under_tensor_parallelism():
+    info = llama_8b()
+    single_gpu = sizing.total_required_bytes(
+        info, "bf16", 32768, 8, "vllm", num_gpus=1
+    )
+    four_gpus = sizing.total_required_bytes(
+        info, "bf16", 32768, 8, "vllm", num_gpus=4
+    )
+    overhead = sizing.overhead_bytes(info, 8, "vllm")
+    assert four_gpus["total"] - single_gpu["total"] == 3 * overhead
+
+
 def test_tp_divisibility_rejects_bad_splits():
     info = llama_8b()  # 32 heads, 8 kv heads
     assert sizing.tp_is_valid(info, 1) is True
