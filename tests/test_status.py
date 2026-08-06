@@ -238,6 +238,27 @@ def test_status_one_for_unknown_id_is_an_error_not_a_crash():
     assert "42" in result["detail"]
 
 
+def test_status_one_prefers_recorded_final_cost_for_a_terminated_row():
+    # D16: a terminated instance's `spent` figure must be the authoritative
+    # value captured at teardown, not a value recomputed (and still growing)
+    # against `now`.
+    registry.add(row(status="destroyed", destroyed_at=1754400000 + 3600,
+                      final_cost_usd=0.0012))
+    result = status.status_one(StubClient([]), 12345678, NOW)
+    assert result["accrued_usd"] == pytest.approx(0.0012)
+
+
+def test_cost_rollup_accrued_to_date_uses_final_cost_and_does_not_grow():
+    registry.add(row(status="destroyed", destroyed_at=1754400000 + 3600,
+                      final_cost_usd=0.0012))
+    soon = status.cost_rollup(registry.load()["deployments"], NOW)
+    much_later = status.cost_rollup(
+        registry.load()["deployments"], 1754400000 + 3600 * 200)
+    assert soon["accrued"] == pytest.approx(0.0012)
+    assert much_later["accrued"] == pytest.approx(0.0012)
+    assert soon["accrued"] == much_later["accrued"]
+
+
 def test_main_list_runs_without_network(monkeypatch, capsys):
     registry.add(row())
     monkeypatch.setattr(status.api, "load_api_key", lambda: "k")

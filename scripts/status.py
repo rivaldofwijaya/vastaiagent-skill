@@ -226,7 +226,7 @@ def cost_rollup(rows, now, drift=None):
     accrued = 0.0
     accrued_unknown = False
     for row in _rows_for_cost(rows, drift):
-        row_accrued = registry.accrued_cost_usd(row, now)
+        row_accrued = registry.final_or_accrued_cost_usd(row, now)
         if row_accrued is None:
             accrued_unknown = True
         else:
@@ -340,7 +340,7 @@ def status_one(client, instance_id, now):
         "row": row,
         "live_status": live_status,
         "uptime_seconds": uptime,
-        "accrued_usd": registry.accrued_cost_usd(row, now),
+        "accrued_usd": registry.final_or_accrued_cost_usd(row, now),
         "last_verified_at": row.get("last_verified_at"),
         "warnings": warnings_for([row], now),
         "detail": "",

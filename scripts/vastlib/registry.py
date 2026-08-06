@@ -156,13 +156,40 @@ def is_billable(row):
 
 
 def accrued_cost_usd(row, now):
-    """Dollars billed since creation, or None when rate/time data is unknown."""
+    """Dollars billed from creation to now (or destruction), or None when unknown.
+
+    The billing interval ends at min(now, destroyed_at) when destroyed_at is set
+    and numeric, so a terminated instance's recomputed cost stops growing once it
+    was torn down. Clock skew (a negative interval) still clamps to 0.0.
+    """
     rate = hourly_rate_usd(row)
     created_at = created_at_epoch(row)
     if rate is None or created_at is None:
         return None
-    elapsed = max(0, int(now) - created_at)
+    end = _coerce_epoch(now)
+    if end is None:
+        end = int(now)
+    destroyed_at = _coerce_epoch(row.get("destroyed_at"))
+    if destroyed_at is not None:
+        end = min(end, destroyed_at)
+    elapsed = max(0, end - created_at)
     return round(rate * elapsed / 3600.0, 4)
+
+
+def final_or_accrued_cost_usd(row, now):
+    """Prefer the recorded final_cost_usd for a terminated row over recomputation.
+
+    final_cost_usd is captured authoritatively at teardown time by destroy.py. It
+    is only trusted when the row is no longer billable (destroyed_at set or a
+    terminal status) and the value is a genuine number. Otherwise this falls back
+    to the (destroyed_at-clamped) accrued_cost_usd computation.
+    """
+    final_cost = row.get("final_cost_usd")
+    if final_cost is not None and not is_billable(row):
+        coerced = _coerce_float(final_cost)
+        if coerced is not None:
+            return coerced
+    return accrued_cost_usd(row, now)
 
 
 def _instance_id(value):

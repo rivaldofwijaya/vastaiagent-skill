@@ -8,12 +8,29 @@ import pytest
 
 import verify_endpoint
 from mock_server import API_KEY, MODEL_ID, MockServer
+from vastlib import paths, registry
 
 
 @pytest.fixture
 def server():
     with MockServer() as running:
         yield running
+
+
+@pytest.fixture
+def isolated_state(tmp_path, monkeypatch):
+    monkeypatch.setenv("VASTAI_LLM_HOME", str(tmp_path / "state"))
+
+
+def _tracked_row(instance_id, host, port, plan_ref="deploy-plan-x.json"):
+    return {
+        "instance_id": instance_id, "label": "x", "model": MODEL_ID, "stack": "vllm",
+        "gpu_name": "RTX 4090", "num_gpus": 1, "dph_total": 0.34,
+        "public_ipaddr": host, "external_port": port, "container_port": 8000,
+        "api_key": API_KEY, "created_at": 1754400000,
+        "status": "running", "last_verified_at": 1754400000,
+        "plan_ref": plan_ref,
+    }
 
 
 class RaisingOpener:
@@ -441,3 +458,68 @@ def test_check_models_still_reports_http_500_with_body_as_http_error():
         result = verify_endpoint.check_models(running.base_url, API_KEY)
     assert result["ok"] is False
     assert "500" in result["detail"]
+
+
+# --- D17: standalone verify must not compare against its own placeholder ---
+
+def test_probe_context_limit_reports_no_mismatch_when_requested_context_is_none():
+    models_body = {"object": "list", "data": [
+        {"id": MODEL_ID, "object": "model", "max_model_len": 8192},
+    ]}
+    opener = ScriptedOpener([FakeResponse(models_body)])
+    result = verify_endpoint.probe_context_limit(
+        "http://stub", API_KEY, MODEL_ID, requested_context=None, opener=opener)
+    assert result["ok"] is True
+    assert "mismatch" not in result["detail"].lower()
+    assert "unavailable for comparison" in result["detail"].lower()
+
+
+def test_requested_context_from_plan_reads_max_context(isolated_state):
+    paths.write_json_atomic(
+        paths.state_dir() / "deploy-plan-x.json",
+        {"requirements": {"max_context": 8192}})
+    row = _tracked_row(12345678, "127.0.0.1", 41234)
+    assert verify_endpoint._requested_context_from_plan(row) == 8192
+
+
+def test_requested_context_from_plan_returns_none_when_plan_missing(isolated_state):
+    row = _tracked_row(12345678, "127.0.0.1", 41234, plan_ref="deploy-plan-missing.json")
+    assert verify_endpoint._requested_context_from_plan(row) is None
+
+
+def test_requested_context_from_plan_returns_none_when_field_missing(isolated_state):
+    paths.write_json_atomic(
+        paths.state_dir() / "deploy-plan-x.json", {"requirements": {}})
+    row = _tracked_row(12345678, "127.0.0.1", 41234)
+    assert verify_endpoint._requested_context_from_plan(row) is None
+
+
+def test_main_instance_mode_reports_no_mismatch_when_plan_is_missing(isolated_state, capsys):
+    # D17: the standalone --instance flow used to default requested_context to
+    # 1024 and always report a "mismatch" against that placeholder. With no
+    # plan on disk there is nothing to compare against, so it must say the
+    # comparison was unavailable instead of fabricating a mismatch.
+    with MockServer(context_length=8192) as running:
+        host, port = running.httpd.server_address[:2]
+        registry.add(_tracked_row(12345678, host, port,
+                                   plan_ref="deploy-plan-does-not-exist.json"))
+        exit_code = verify_endpoint.main(["--instance", "12345678"])
+    out = capsys.readouterr().out
+    assert exit_code == 0
+    assert "mismatch" not in out.lower()
+    assert "unavailable for comparison" in out.lower()
+
+
+def test_main_instance_mode_reports_a_real_mismatch_against_the_plan(isolated_state, capsys):
+    with MockServer(context_length=4096) as running:
+        host, port = running.httpd.server_address[:2]
+        registry.add(_tracked_row(12345678, host, port))
+        paths.write_json_atomic(
+            paths.state_dir() / "deploy-plan-x.json",
+            {"requirements": {"max_context": 8192}})
+        exit_code = verify_endpoint.main(["--instance", "12345678"])
+    out = capsys.readouterr().out
+    assert exit_code == 0
+    assert "mismatch" in out.lower()
+    assert "8192" in out
+    assert "4096" in out

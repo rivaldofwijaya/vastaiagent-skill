@@ -370,7 +370,9 @@ def probe_context_limit(base_url, api_key, model, requested_context, opener=None
     if advertised is not None:
         detail = "server advertises a {}-token context window (from /v1/models)".format(
             advertised)
-        if int(requested_context) != advertised:
+        if requested_context is None:
+            detail += ("; the plan's requested context was unavailable for comparison")
+        elif int(requested_context) != advertised:
             detail += "; the plan requested {} tokens for this deployment — mismatch".format(
                 requested_context)
         return {"ok": True, "accepted_tokens": advertised, "detail": _redact(detail, api_key)}
@@ -379,7 +381,7 @@ def probe_context_limit(base_url, api_key, model, requested_context, opener=None
 
 
 def verify(base_url, api_key, model, expected=None, opener=None, clock=None,
-           requested_context=1024):
+           requested_context=None):
     checks = []
 
     models = check_models(base_url, api_key, opener=opener)
@@ -472,6 +474,36 @@ def render(result):
     return "\n".join(lines)
 
 
+def _requested_context_from_plan(row):
+    """Resolve the real requested context for a tracked deployment, or None.
+
+    The registry row carries plan_ref (e.g. deploy-plan-<label>.json) pointing at
+    the plan written at deploy time. When that plan can be found and carries
+    requirements.max_context, that is the true number the user asked for. When it
+    cannot be found or lacks the field, this returns None rather than inventing a
+    comparison — reporting a mismatch against a placeholder is worse than reporting
+    no comparison at all.
+    """
+    plan_ref = row.get("plan_ref") if isinstance(row, dict) else None
+    if not plan_ref:
+        return None
+    from vastlib import paths
+
+    plan = paths.read_json(paths.state_dir() / plan_ref, default=None)
+    if not isinstance(plan, dict):
+        return None
+    requirements = plan.get("requirements")
+    if not isinstance(requirements, dict):
+        return None
+    max_context = requirements.get("max_context")
+    if isinstance(max_context, bool):
+        return None
+    try:
+        return int(max_context)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Verify a deployed OpenAI-compatible endpoint.")
     parser.add_argument("--base-url")
@@ -483,6 +515,7 @@ def main(argv=None):
     options = parser.parse_args(argv)
 
     base_url, api_key, model = options.base_url, options.api_key, options.model
+    requested_context = None
     if options.instance:
         from vastlib import registry
 
@@ -492,13 +525,15 @@ def main(argv=None):
             return 1
         base_url = "http://{}:{}".format(row["public_ipaddr"], row["external_port"])
         api_key, model = row["api_key"], row["model"]
+        requested_context = _requested_context_from_plan(row)
 
     if not (base_url and api_key and model):
         console.error("need --base-url, --api-key and --model, or --instance <id>")
         return 1
 
     expected = {"decode_tok_s_per_stream": options.expected_tok_s} if options.expected_tok_s else None
-    result = verify(base_url, api_key, model, expected=expected)
+    result = verify(base_url, api_key, model, expected=expected,
+                     requested_context=requested_context)
     if options.json:
         console.emit(json.dumps(result, indent=2, ensure_ascii=False))
     else:

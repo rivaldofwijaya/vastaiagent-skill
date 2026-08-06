@@ -59,10 +59,7 @@ def _format_rate(row):
 
 
 def _accrued_for_display(row, now):
-    final_cost = row.get("final_cost_usd")
-    if final_cost is not None and not registry.is_billable(row):
-        return final_cost
-    return registry.accrued_cost_usd(row, now)
+    return registry.final_or_accrued_cost_usd(row, now)
 
 
 def teardown_summary(row: dict, now: int) -> str:

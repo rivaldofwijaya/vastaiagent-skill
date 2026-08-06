@@ -179,3 +179,56 @@ def test_accrued_cost_is_rate_times_elapsed_hours():
 
 def test_accrued_cost_never_negative_on_clock_skew():
     assert registry.accrued_cost_usd(row(), now=1754300000) == 0.0
+
+
+def test_accrued_cost_stops_growing_at_destroyed_at():
+    # D16: a terminated instance's reported spend must not keep climbing after
+    # teardown. destroyed_at one hour after creation must clamp the interval
+    # regardless of how much later `now` is.
+    destroyed = row(status="destroyed", destroyed_at=1754400000 + 3600)
+    soon_after = registry.accrued_cost_usd(destroyed, now=1754400000 + 3600 * 2)
+    much_later = registry.accrued_cost_usd(destroyed, now=1754400000 + 3600 * 200)
+    assert soon_after == pytest.approx(0.34)
+    assert much_later == pytest.approx(0.34)
+    assert soon_after == much_later
+
+
+def test_accrued_cost_ignores_non_numeric_destroyed_at():
+    destroyed = row(status="destroyed", destroyed_at="not-a-number")
+    # a malformed destroyed_at must not break the calculation or raise; it
+    # should simply be treated as unknown/absent for clamping purposes.
+    result = registry.accrued_cost_usd(destroyed, now=1754400000 + 7200)
+    assert result == pytest.approx(0.68)
+
+
+def test_accrued_cost_still_none_for_missing_dph_total():
+    broken = row()
+    del broken["dph_total"]
+    assert registry.accrued_cost_usd(broken, now=1754400000 + 3600) is None
+
+
+def test_accrued_cost_still_none_for_missing_created_at():
+    broken = row()
+    del broken["created_at"]
+    assert registry.accrued_cost_usd(broken, now=1754400000 + 3600) is None
+
+
+def test_final_or_accrued_cost_prefers_recorded_final_cost():
+    destroyed = row(status="destroyed", destroyed_at=1754400000 + 3600,
+                     final_cost_usd=0.0012)
+    result = registry.final_or_accrued_cost_usd(
+        destroyed, now=1754400000 + 3600 * 200)
+    assert result == pytest.approx(0.0012)
+
+
+def test_final_or_accrued_cost_falls_back_when_final_cost_missing():
+    destroyed = row(status="destroyed", destroyed_at=1754400000 + 3600)
+    result = registry.final_or_accrued_cost_usd(
+        destroyed, now=1754400000 + 3600 * 200)
+    assert result == pytest.approx(0.34)
+
+
+def test_final_or_accrued_cost_ignores_final_cost_while_still_billable():
+    live = row(final_cost_usd=0.0012)
+    result = registry.final_or_accrued_cost_usd(live, now=1754400000 + 7200)
+    assert result == pytest.approx(0.68)
