@@ -13,6 +13,7 @@ import urllib.error
 import urllib.request
 
 from vastlib import console
+from vastlib.redaction import redact
 
 DEFAULT_TIMEOUT = 60
 PROMPT = "Reply with exactly: ready"
@@ -24,10 +25,7 @@ class VerificationError(Exception):
 
 def _redact(text, api_key):
     """Never echo a bearer token back to the user, even if the server does."""
-    # Very short values are too common in ordinary text to replace safely.
-    if api_key and len(api_key) >= 8 and text:
-        text = text.replace(api_key, "***redacted***")
-    return text
+    return redact(text, api_key)
 
 
 def _request(url, api_key, body=None, method="GET", opener=None, timeout=DEFAULT_TIMEOUT):

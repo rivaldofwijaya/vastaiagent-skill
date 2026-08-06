@@ -15,6 +15,7 @@ from pathlib import Path
 
 import verify_endpoint
 from vastlib import api, console, paths, registry, stacks
+from vastlib.redaction import redact
 
 DEFAULT_WAIT_S = 1800
 DEFAULT_POLL_S = 10
@@ -36,11 +37,7 @@ def plan_projection(plan, offer):
 
 
 def _redact(text, *secrets_to_hide):
-    redacted = str(text)
-    for secret in secrets_to_hide:
-        if secret:
-            redacted = verify_endpoint._redact(redacted, secret)
-    return redacted
+    return redact(text, *secrets_to_hide)
 
 
 def _safe_filename_label(label):
@@ -124,19 +121,40 @@ def create(client, plan, offer, api_key, hf_token, label):
     creation_secrets = (getattr(client, "api_key", None), api_key, hf_token)
     started_at = int(time.time())
     breadcrumb = deploy_attempt_path(label, started_at=started_at)
-    paths.write_json_atomic(breadcrumb, {
+    breadcrumb_payload = {
         "label": label,
         "offer_id": int(offer["id"]),
         "model": plan["model"],
         "started_at": started_at,
         "dph": offer.get("dph_total"),
         "dph_total": offer.get("dph_total"),
-    })
+    }
+    paths.write_json_atomic(breadcrumb, breadcrumb_payload)
     try:
         instance_id = client.create_instance(int(offer["id"]), body)
     except Exception:
         _warn_uncertain_creation(breadcrumb)
         raise
+    try:
+        identified_breadcrumb = dict(breadcrumb_payload)
+        identified_breadcrumb["instance_id"] = instance_id
+        paths.write_json_atomic(breadcrumb, identified_breadcrumb)
+    except Exception as exc:
+        detail = _redact(str(exc), *creation_secrets)
+        console.error(_redact(
+            "INSTANCE {} CREATED BUT ITS ID COULD NOT BE WRITTEN TO THE DEPLOYMENT "
+            "BREADCRUMB: {}".format(instance_id, detail), *creation_secrets))
+        console.warn(
+            "Retained deployment breadcrumb {}. The instance may be running and billing; "
+            "check status.py or the vast.ai console.".format(breadcrumb.name)
+        )
+        console.emit(_redact(
+            "Destroy this billing instance by hand: destroy.py --instance {}".format(
+                instance_id), *creation_secrets))
+        raise RuntimeError(
+            "instance {} was created but its breadcrumb could not record the instance id: "
+            "{}".format(instance_id, detail)
+        ) from exc
     try:
         registry.add({
             "instance_id": instance_id,

@@ -1,6 +1,8 @@
 import pytest
 
+import destroy
 import status
+import verify_endpoint
 from vastlib import api, paths, registry
 
 
@@ -302,3 +304,24 @@ def test_redaction_leaves_short_strings_alone():
     redacted = status._redact(message, "k", "sk-realistic-secret")
 
     assert redacted == "network error while handling ***redacted***"
+
+
+@pytest.mark.parametrize("redactor", [destroy._redact, status._redact,
+                                       verify_endpoint._redact])
+def test_redaction_protects_short_tokens_without_mangling_words(redactor):
+    message = "k; network error; token-k."
+
+    redacted = redactor(message, "k")
+
+    assert redacted == "***redacted***; network error; token-***redacted***."
+
+
+@pytest.mark.parametrize("redactor", [destroy._redact, status._redact,
+                                       verify_endpoint._redact])
+def test_redaction_replaces_realistic_secrets_everywhere(redactor):
+    secret = "sk-realistic-secret"
+    message = "prefix {} middle {} suffix".format(secret, secret)
+
+    redacted = redactor(message, secret)
+
+    assert redacted == "prefix ***redacted*** middle ***redacted*** suffix"

@@ -135,6 +135,23 @@ def test_breadcrumb_exists_during_creation_and_is_removed_after_registration():
     assert not breadcrumb.exists()
 
 
+def test_breadcrumb_is_rewritten_with_instance_id_before_registry_write(monkeypatch):
+    observed = []
+
+    def record_registration(row):
+        breadcrumbs = list(paths.state_dir().glob("deploy-attempt-*.json"))
+        assert len(breadcrumbs) == 1
+        observed.append(paths.read_json(breadcrumbs[0]))
+        return row
+
+    monkeypatch.setattr(deploy.registry, "add", record_registration)
+
+    instance_id = deploy.create(StubClient(), plan(), offer(), "k", None, "identified")
+
+    assert instance_id == 12345678
+    assert observed[0]["instance_id"] == instance_id
+
+
 def test_create_error_retains_breadcrumb_and_names_it_in_warning(capsys):
     client = StubClient(create_error=api.ApiError("response read failed"))
 

@@ -11,19 +11,19 @@ import time
 
 from status import format_utc
 from vastlib import api, console, paths, registry
+from vastlib.redaction import redact
+
+CONFIRM_ATTEMPTS = 3
+CONFIRM_POLL_S = 1
+TEARDOWN_STATES = frozenset({
+    "deleted", "deleting", "destroyed", "destroying", "evicted", "exited",
+    "gone", "removed", "shutdown", "stopped", "stopping", "terminated",
+    "terminating",
+})
 
 
 def _redact(text, *secrets_to_hide):
-    """Redact bearer tokens without replacing short ordinary values."""
-    redacted = str(text)
-    for secret in secrets_to_hide:
-        if secret is None:
-            continue
-        secret = str(secret)
-        if len(secret) < 8:
-            continue
-        redacted = redacted.replace(secret, "***redacted***")
-    return redacted
+    return redact(text, *secrets_to_hide)
 
 
 def _row_secrets(row, client=None):
@@ -56,7 +56,7 @@ def _accrued_for_display(row, now):
     return registry.accrued_cost_usd(row, now)
 
 
-def teardown_summary(row, now):
+def teardown_summary(row: dict, now: int) -> str:
     accrued = _accrued_for_display(row, now)
     created_at = registry.created_at_epoch(row)
     if created_at is None:
@@ -79,35 +79,22 @@ def teardown_summary(row, now):
 
 
 def _is_not_found(exc):
-    status = getattr(exc, "status", None)
-    if status == 404:
-        return True
-    detail = str(exc).lower()
-    return ("404" in detail or "not found" in detail or
-            "no longer exists" in detail or "already gone" in detail)
+    return getattr(exc, "status", None) == 404
 
 
-def _breadcrumb_matches(row, payload):
+def _breadcrumb_matches_instance(payload, instance_id):
     if not isinstance(payload, dict):
         return False
-    if not row.get("label") or payload.get("label") != row.get("label"):
+    recorded_id = payload.get("instance_id")
+    if recorded_id is None or recorded_id == "" or isinstance(recorded_id, bool):
         return False
-    if not row.get("model") or payload.get("model") != row.get("model"):
-        return False
-
-    row_rate = registry.hourly_rate_usd(row)
-    breadcrumb_rate = payload.get("dph_total", payload.get("dph"))
-    breadcrumb_rate = registry.hourly_rate_usd({"dph_total": breadcrumb_rate})
-    if row_rate is None or breadcrumb_rate is None or row_rate != breadcrumb_rate:
+    try:
+        return int(recorded_id) == int(instance_id)
+    except (TypeError, ValueError, OverflowError):
         return False
 
-    created_at = registry.created_at_epoch(row)
-    started_at = registry.created_at_epoch({"created_at": payload.get("started_at")})
-    return (created_at is not None and started_at is not None and
-            started_at <= created_at)
 
-
-def _cleanup_breadcrumbs(row, secrets_to_hide):
+def _cleanup_breadcrumbs(instance_id, secrets_to_hide):
     try:
         breadcrumbs = sorted(paths.state_dir().glob("deploy-attempt-*.json"))
     except OSError as exc:
@@ -116,7 +103,6 @@ def _cleanup_breadcrumbs(row, secrets_to_hide):
     if not breadcrumbs:
         return ""
 
-    matches = []
     unresolved = []
     for breadcrumb in breadcrumbs:
         if not breadcrumb.is_file():
@@ -127,29 +113,23 @@ def _cleanup_breadcrumbs(row, secrets_to_hide):
         except (OSError, TypeError, ValueError):
             unresolved.append(breadcrumb.name)
             continue
-        if _breadcrumb_matches(row, payload):
-            matches.append(breadcrumb)
-        else:
+        if not _breadcrumb_matches_instance(payload, instance_id):
+            unresolved.append(breadcrumb.name)
+            continue
+        try:
+            breadcrumb.unlink()
+        except OSError:
             unresolved.append(breadcrumb.name)
 
     cleanup_note = ""
-    if len(matches) == 1:
-        breadcrumb = matches[0]
-        try:
-            breadcrumb.unlink()
-            cleanup_note = " Resolved and removed breadcrumb {}.".format(
-                _redact(breadcrumb.name, *secrets_to_hide))
-        except OSError as exc:
-            cleanup_note = " Could not remove resolved breadcrumb {}: {}.".format(
-                _redact(breadcrumb.name, *secrets_to_hide),
-                _redact(str(exc), *secrets_to_hide))
-    elif matches:
-        unresolved.extend(breadcrumb.name for breadcrumb in matches)
-
     if unresolved:
         names = ", ".join(_redact(name, *secrets_to_hide) for name in sorted(unresolved))
-        cleanup_note += " Could not account for breadcrumb(s) {}; left them in place. " \
-                        "Check status.py.".format(names)
+        cleanup_note = " Breadcrumb(s) {} left in place; only a breadcrumb with " \
+                       "matching instance_id is removed. Check status.py.".format(names)
+    removed = len(breadcrumbs) - len(unresolved)
+    if removed:
+        cleanup_note = " Resolved and removed {} matching breadcrumb(s).".format(removed) + \
+                       cleanup_note
     return cleanup_note
 
 
@@ -183,7 +163,7 @@ def _reconcile_gone(row, instance_id, now, secrets_to_hide):
         instance_id)
     if final_cost is not None:
         detail += " after {} of billing".format(_format_cost(final_cost))
-    detail += "." + _cleanup_breadcrumbs(row, secrets_to_hide)
+    detail += "." + _cleanup_breadcrumbs(instance_id, secrets_to_hide)
     return {"ok": True, "destroyed": False, "detail": _redact(
         detail, *secrets_to_hide)}
 
@@ -202,7 +182,59 @@ def _remote_instance(client, instance_id, row, secrets_to_hide):
     return {"ok": True, "available": True, "instance": instance}
 
 
-def destroy(client, instance_id, now, confirmed):
+def _instance_state(instance):
+    if not isinstance(instance, dict):
+        return str(instance or "unknown").strip().lower()
+    state = (instance.get("actual_status") or instance.get("cur_state") or
+             instance.get("status") or "unknown")
+    return str(state).strip().lower()
+
+
+def _unconfirmed_detail(row, instance_id, instance, error, secrets_to_hide):
+    if error is not None:
+        evidence = "confirmation API error: {}".format(str(error))
+    elif instance is not None:
+        evidence = "the instance is still present in state {!r}".format(
+            _instance_state(instance))
+    else:
+        evidence = "the remote teardown state could not be verified"
+    status = row.get("status") or "unknown"
+    return _redact(
+        "destroy request for instance {} was accepted, but teardown is unconfirmed: {}. "
+        "The instance may still be billing and the registry row remains marked as {}. "
+        "Check status.py.".format(instance_id, evidence, status),
+        *secrets_to_hide)
+
+
+def _confirm_teardown(client, instance_id, row, secrets_to_hide):
+    checker = getattr(client, "get_instance", None)
+    if not callable(checker):
+        return {"ok": False, "detail": _unconfirmed_detail(
+            row, instance_id, None, "client has no get_instance confirmation method",
+            secrets_to_hide)}
+
+    last_instance = None
+    last_error = None
+    for attempt in range(CONFIRM_ATTEMPTS):
+        try:
+            instance = checker(instance_id)
+        except Exception as exc:
+            if _is_not_found(exc):
+                return {"ok": True, "instance": None}
+            last_error = exc
+        else:
+            last_error = None
+            last_instance = instance
+            if instance is None or _instance_state(instance) in TEARDOWN_STATES:
+                return {"ok": True, "instance": instance}
+        if attempt + 1 < CONFIRM_ATTEMPTS:
+            time.sleep(CONFIRM_POLL_S)
+
+    return {"ok": False, "detail": _unconfirmed_detail(
+        row, instance_id, last_instance, last_error, secrets_to_hide)}
+
+
+def destroy(client, instance_id: int, now: int, confirmed: bool) -> dict:
     row = registry.get(instance_id)
     if row is None:
         return {"ok": False, "destroyed": False,
@@ -233,6 +265,11 @@ def destroy(client, instance_id, now, confirmed):
         return {"ok": False, "destroyed": False,
                 "detail": _failure_detail(row, instance_id, exc, secrets_to_hide)}
 
+    confirmation = _confirm_teardown(client, instance_id, row, secrets_to_hide)
+    if not confirmation["ok"]:
+        return {"ok": False, "destroyed": False,
+                "detail": confirmation["detail"]}
+
     final_cost = registry.accrued_cost_usd(row, now)
     fields = {"status": "destroyed", "destroyed_at": int(now)}
     if final_cost is not None:
@@ -252,12 +289,12 @@ def destroy(client, instance_id, now, confirmed):
 
     detail = "instance {} destroyed after {} of billing".format(
         instance_id, _format_cost(final_cost))
-    detail += "." + _cleanup_breadcrumbs(row, secrets_to_hide)
+    detail += "." + _cleanup_breadcrumbs(instance_id, secrets_to_hide)
     return {"ok": True, "destroyed": True,
             "detail": _redact(detail, *secrets_to_hide)}
 
 
-def main(argv=None):
+def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Destroy a tracked vast.ai deployment.")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--instance", type=int)

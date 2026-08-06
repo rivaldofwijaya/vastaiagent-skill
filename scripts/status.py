@@ -13,6 +13,7 @@ import time
 import verify_endpoint
 from vastlib import api, console, registry
 from vastlib import paths
+from vastlib.redaction import redact
 
 HOURS_PER_DAY = 24
 DAYS_PER_MONTH = 30
@@ -21,15 +22,7 @@ INTEGRITY_DRIFT_KINDS = ("missing_locally", "unidentifiable_live")
 
 
 def _redact(text, *secrets_to_hide):
-    redacted = str(text)
-    for secret in secrets_to_hide:
-        if secret:
-            secret = str(secret)
-            # Very short values are too common in ordinary text to replace safely.
-            if len(secret) < 8:
-                continue
-            redacted = verify_endpoint._redact(redacted, secret)
-    return redacted
+    return redact(text, *secrets_to_hide)
 
 
 def _public_row(row):

@@ -1,7 +1,7 @@
 import pytest
 
 import destroy
-from vastlib import api, registry
+from vastlib import api, paths, registry
 
 
 @pytest.fixture(autouse=True)
@@ -25,10 +25,21 @@ def row(instance_id=12345678, **overrides):
     return base
 
 
+def live(state="running", instance_id=12345678):
+    return {"id": instance_id, "actual_status": state}
+
+
 class StubClient:
-    def __init__(self, error=None):
+    def __init__(self, error=None, states=None):
         self.destroyed = []
         self.error = error
+        self.states = list(states if states is not None else [live(), None])
+
+    def get_instance(self, instance_id):
+        state = self.states.pop(0) if self.states else None
+        if isinstance(state, BaseException):
+            raise state
+        return state
 
     def destroy_instance(self, instance_id):
         if self.error:
@@ -121,3 +132,91 @@ def test_all_flag_requires_yes_and_lists_every_target(monkeypatch, capsys):
     output = capsys.readouterr().out
     assert "12345678" in output and "999" in output
     assert client.destroyed == []
+
+
+def test_destroy_still_present_is_unconfirmed_and_row_stays_billable(monkeypatch):
+    registry.add(row())
+    client = StubClient(states=[live()] * 4)
+    monkeypatch.setattr(destroy.time, "sleep", lambda _: None)
+
+    result = destroy.destroy(client, 12345678, NOW, confirmed=True)
+
+    assert result["ok"] is False
+    assert result["destroyed"] is False
+    assert "still present" in result["detail"]
+    assert "may still be billing" in result["detail"]
+    assert "status.py" in result["detail"]
+    assert registry.get(12345678)["status"] == "running"
+
+
+def test_confirmation_api_error_is_unconfirmed_not_success(monkeypatch):
+    registry.add(row())
+    client = StubClient(states=[live()] + [api.ApiError("temporary outage")] * 3)
+    monkeypatch.setattr(destroy.time, "sleep", lambda _: None)
+
+    result = destroy.destroy(client, 12345678, NOW, confirmed=True)
+
+    assert result["ok"] is False
+    assert result["destroyed"] is False
+    assert "unconfirmed" in result["detail"]
+    assert "temporary outage" in result["detail"]
+    assert registry.get(12345678)["status"] == "running"
+
+
+def test_not_found_text_without_status_is_not_reconciled():
+    registry.add(row())
+    client = StubClient(states=[api.ApiError("proxy says instance not found")])
+
+    result = destroy.destroy(client, 12345678, NOW, confirmed=True)
+
+    assert result["ok"] is False
+    assert result["destroyed"] is False
+    assert registry.get(12345678)["status"] == "running"
+    assert client.destroyed == []
+
+
+def test_http_404_reconciles_as_gone():
+    registry.add(row())
+    client = StubClient(states=[api.ApiError("gone", status=404)])
+
+    result = destroy.destroy(client, 12345678, NOW, confirmed=True)
+
+    assert result["ok"] is True
+    assert result["destroyed"] is False
+    assert registry.get(12345678)["status"] == "gone"
+
+
+def test_matching_breadcrumb_is_deleted_after_destroy():
+    registry.add(row())
+    breadcrumb = paths.state_dir() / "deploy-attempt-matching.json"
+    paths.write_json_atomic(breadcrumb, {"instance_id": 12345678}, restrict=False)
+
+    result = destroy.destroy(StubClient(), 12345678, NOW, confirmed=True)
+
+    assert result["ok"] is True
+    assert not breadcrumb.exists()
+
+
+def test_breadcrumb_without_instance_id_is_left_and_named():
+    registry.add(row())
+    breadcrumb = paths.state_dir() / "deploy-attempt-unknown.json"
+    paths.write_json_atomic(breadcrumb, {"label": row()["label"]}, restrict=False)
+
+    result = destroy.destroy(StubClient(), 12345678, NOW, confirmed=True)
+
+    assert result["ok"] is True
+    assert breadcrumb.exists()
+    assert breadcrumb.name in result["detail"]
+    assert "left in place" in result["detail"]
+
+
+def test_breadcrumb_for_another_instance_is_left_and_named():
+    registry.add(row())
+    breadcrumb = paths.state_dir() / "deploy-attempt-other.json"
+    paths.write_json_atomic(breadcrumb, {"instance_id": 999}, restrict=False)
+
+    result = destroy.destroy(StubClient(), 12345678, NOW, confirmed=True)
+
+    assert result["ok"] is True
+    assert breadcrumb.exists()
+    assert breadcrumb.name in result["detail"]
