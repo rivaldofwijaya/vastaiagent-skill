@@ -20,7 +20,7 @@ REGISTRY_FIELDS = (
     "plan_ref",
 )
 
-TERMINATED_STATES = ("destroyed", "gone")
+TERMINATED_STATES = ("destroyed", "gone", "evicted")
 
 
 def load():

@@ -80,6 +80,33 @@ def test_cost_rollup_excludes_instances_that_are_gone():
     assert rollup["hourly"] == 0.0
 
 
+def test_evicted_instance_is_not_counted_as_currently_billing():
+    registry.add(row(status="evicted"))
+    rollup = status.cost_rollup(registry.load()["deployments"], NOW)
+
+    assert rollup["hourly"] == 0.0
+    assert rollup["daily_projection"] == 0.0
+    assert rollup["monthly_projection"] == 0.0
+
+
+def test_evicted_instance_still_shows_historical_spend():
+    evicted = row(status="evicted")
+    result = {"rows": [evicted], "drift": []}
+    text = status.render_list(result, status.cost_rollup([evicted], NOW), [], NOW)
+
+    assert "12345678" in text
+    assert "llama31-8b-fp8" in text
+    assert "0.68" in text
+
+
+def test_evicted_instance_warns_the_endpoint_is_gone():
+    warnings = status.warnings_for([row(status="evicted")], NOW)
+
+    assert [warning["kind"] for warning in warnings] == ["evicted"]
+    assert "evicted" in warnings[0]["message"]
+    assert "endpoint is gone" in warnings[0]["message"]
+
+
 def test_unrecognised_status_still_counts_toward_cost_and_warnings():
     registry.add(row(status="mystery", dph_total=0.9, last_verified_at=NOW - 7200))
     rows = registry.load()["deployments"]
@@ -130,6 +157,21 @@ def test_untracked_live_instance_is_in_cost_rollup_and_labelled():
     assert rollup["hourly"] == pytest.approx(0.34)
     assert rollup["per_deployment"][0]["untracked"] is True
     assert rollup["per_deployment"][0]["label"] == "untracked"
+
+
+def test_untracked_row_with_unknown_cost_warns_per_field():
+    untracked = live(instance_id=777)
+    del untracked["dph_total"]
+    untracked["created_at"] = NOW - 3600
+    result = status.list_deployments(StubClient([untracked]), NOW)
+    rollup = status.cost_rollup(result["rows"], NOW, drift=result["drift"])
+    warnings = status._warnings_for_result(result, NOW)
+    text = status.render_list(result, rollup, warnings, NOW)
+
+    assert "unknown" in text
+    assert any(warning["kind"] == "unknown_cost" and
+               "777" in warning["message"] and
+               "dph_total" in warning["message"] for warning in warnings)
 
 
 def test_budget_warning_when_hourly_rate_exceeds_the_ceiling():

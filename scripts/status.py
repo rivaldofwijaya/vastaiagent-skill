@@ -92,6 +92,13 @@ def _warnings_for_result(result, now, budget_usd_hr=None, idle_seconds=None):
     warnings = warnings_for(result["rows"], now,
                             budget_usd_hr=budget_usd_hr,
                             idle_seconds=idle_seconds)
+    for entry in result["drift"]:
+        if entry.get("kind") in INTEGRITY_DRIFT_KINDS:
+            identifier = entry.get("instance_id")
+            if identifier is None:
+                identifier = entry.get("detail") or "unknown"
+            warnings.extend(_unknown_cost_warnings(
+                _untracked_cost_row(entry), identifier=identifier))
     warnings.extend(_drift_warnings(result["drift"]))
     return warnings
 
@@ -174,15 +181,19 @@ def _epoch_value(value):
     return parsed
 
 
-def _unknown_cost_warnings(row):
+def _unknown_cost_warnings(row, identifier=None):
     warnings = []
+    if identifier is None:
+        identifier = row.get("instance_id")
+    if identifier is None:
+        identifier = "unknown"
     for field in registry.unknown_cost_fields(row):
         warnings.append({
             "instance_id": row.get("instance_id"),
             "kind": "unknown_cost",
             "message": "instance {} has unknown cost because {} is missing or "
                        "non-numeric; billing totals are not shown as zero".format(
-                           row.get("instance_id", "unknown"), field),
+                           identifier, field),
         })
     return warnings
 
@@ -272,14 +283,22 @@ def warnings_for(rows, now, budget_usd_hr=None, idle_seconds=None):
                                row.get("instance_id")),
             })
         if not registry.is_billable(row):
-            if row.get("status") not in ("gone", "evicted"):
+            status = str(row.get("status") or "").strip().lower()
+            if status not in ("gone", "evicted"):
                 continue
+            if status == "evicted":
+                message = ("instance {} was evicted by vast.ai; its endpoint is gone and "
+                           "it is no longer billing. Nothing in this tool destroyed it."
+                           .format(row.get("instance_id")))
+            else:
+                message = ("instance {} is no longer listed by vast.ai; its endpoint is "
+                           "gone and it may have been destroyed outside this tool. Confirm "
+                           "its billing state in the vast.ai console."
+                           .format(row.get("instance_id")))
             warnings.append({
                 "instance_id": row.get("instance_id"),
                 "kind": "evicted",
-                "message": "instance {} is no longer listed by vast.ai; it may have been "
-                           "evicted or destroyed outside this tool. Confirm its billing "
-                               "state in the vast.ai console.".format(row.get("instance_id")),
+                "message": message,
             })
             continue
         dph = registry.hourly_rate_usd(row)
