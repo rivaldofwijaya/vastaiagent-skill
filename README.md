@@ -24,7 +24,7 @@ you want to serve a gated model. `pytest` is used for development only.
 Clone the repository anywhere you like:
 
 ```
-git clone https://github.com/<owner>/vastai-agent-skill.git
+git clone https://github.com/rivaldofwijaya/vastai-agent-skill.git
 ```
 
 Without git, download the repository zip from the project page and unpack it. Nothing in the
