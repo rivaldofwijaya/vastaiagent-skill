@@ -220,7 +220,7 @@ def reconcile(live_instances, now):
         if not candidates:
             live_by_id.pop(instance_id, None)
         if live is None:
-            if row.get("status") != "gone":
+            if row.get("status") not in TERMINATED_STATES:
                 drift.append({
                     "instance_id": instance_id,
                     "kind": "gone_remotely",

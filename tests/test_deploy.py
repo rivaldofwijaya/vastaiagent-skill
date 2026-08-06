@@ -345,6 +345,112 @@ def test_wait_for_running_times_out_and_reports_last_state():
     assert "loading" in result["detail"]
 
 
+def test_wait_for_port_mapping_succeeds_on_a_later_poll():
+    states = [
+        {"id": 12345678, "actual_status": "running", "ports": {},
+         "public_ipaddr": "1.2.3.4"},
+        {"id": 12345678, "actual_status": "running",
+         "ports": {"8000/tcp": [{"HostPort": "41234"}]}, "public_ipaddr": "1.2.3.4"},
+    ]
+    client = StubClient(instance_states=states)
+    sleeps = []
+    result = deploy.wait_for_port_mapping(
+        client, 12345678, 8000, timeout_s=300, poll_s=5, sleeper=sleeps.append,
+        clock=iter([0, 5]).__next__)
+
+    assert result["ok"] is True
+    assert result["port"] == 41234
+    assert result["public_ipaddr"] == "1.2.3.4"
+    assert sleeps == [5]
+
+
+def test_wait_for_port_mapping_tolerates_transient_api_error():
+    port_mapped = {"id": 12345678, "actual_status": "running",
+                   "ports": {"8000/tcp": [{"HostPort": "41234"}]}, "public_ipaddr": "1.2.3.4"}
+    client = StubClient(instance_states=[api.ApiError("temporary outage"), port_mapped])
+    sleeps = []
+    result = deploy.wait_for_port_mapping(
+        client, 12345678, 8000, timeout_s=300, poll_s=5, sleeper=sleeps.append,
+        clock=iter([0, 5]).__next__)
+
+    assert result["ok"] is True
+    assert result["port"] == 41234
+    assert sleeps == [5]
+
+
+def test_wait_for_port_mapping_times_out_with_diagnostic_detail():
+    no_port = {"id": 12345678, "actual_status": "running", "ports": {},
+               "public_ipaddr": "1.2.3.4"}
+    client = StubClient(instance_states=[no_port])
+    result = deploy.wait_for_port_mapping(
+        client, 12345678, 8000, timeout_s=10, poll_s=5, sleeper=lambda s: None,
+        clock=iter([0, 11]).__next__)
+
+    assert result["ok"] is False
+    assert "1.2.3.4" in result["detail"]
+    assert "ports={}" in result["detail"]
+    assert "11" in result["detail"]
+    assert "had not published the port" in result["detail"]
+    assert "without a usable direct-port mapping" in result["detail"]
+
+
+def test_main_fails_with_diagnostic_message_when_port_never_appears(monkeypatch, capsys):
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    write_offers_cache()
+    running = {"id": 12345678, "actual_status": "running", "ports": {},
+               "public_ipaddr": "1.2.3.4"}
+    client = StubClient(instance_states=[running])
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "vast-key")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+    monkeypatch.setattr(deploy, "wait_for_running",
+                        lambda *a, **k: {"ok": True, "instance": running})
+
+    exit_code = deploy.main([
+        "--plan", "llama31-8b-fp8", "--offer", "111", "--yes", "--timeout", "0"
+    ])
+
+    assert exit_code == 1
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "1.2.3.4" in output
+    assert "ports={}" in output
+    assert "still running and still billing" in output
+    assert "destroy.py --instance 12345678 --yes" in output
+
+
+def test_main_succeeds_when_port_mapping_appears_on_a_later_poll(monkeypatch, capsys):
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    write_offers_cache()
+    running_no_port = {"id": 12345678, "actual_status": "running", "ports": {},
+                       "public_ipaddr": "1.2.3.4"}
+    running_with_port = {"id": 12345678, "actual_status": "running",
+                         "ports": {"8000/tcp": [{"HostPort": "41234"}]},
+                         "public_ipaddr": "1.2.3.4"}
+    client = StubClient(instance_states=[running_no_port, running_with_port])
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "vast-key")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+    monkeypatch.setattr(deploy, "wait_for_running",
+                        lambda *a, **k: {"ok": True, "instance": running_no_port})
+    monkeypatch.setattr(deploy, "wait_for_port_mapping",
+                        lambda client, instance_id, port, **k: {
+                            "ok": True, "instance": running_with_port, "port": 41234,
+                            "public_ipaddr": "1.2.3.4"})
+    monkeypatch.setattr(deploy, "wait_for_server",
+                        lambda *a, **k: {"ok": True, "detail": "serving"})
+    monkeypatch.setattr(deploy.verify_endpoint, "verify",
+                        lambda *a, **k: {"ok": True, "checks": [], "measured": {},
+                                         "estimate_delta": None})
+
+    exit_code = deploy.main([
+        "--plan", "llama31-8b-fp8", "--offer", "111", "--yes", "--json"
+    ])
+
+    assert exit_code == 0
+    row = registry.get(12345678)
+    assert row["external_port"] == 41234
+    assert row["public_ipaddr"] == "1.2.3.4"
+
+
 def test_timed_out_instance_keeps_its_registry_row():
     client = StubClient()
     deploy.create(client, plan(), offer(), "k", None, "l")

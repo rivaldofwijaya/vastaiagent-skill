@@ -256,6 +256,52 @@ def wait_for_running(client, instance_id, timeout_s=DEFAULT_WAIT_S, poll_s=DEFAU
         sleeper(poll_s)
 
 
+def wait_for_port_mapping(client, instance_id, container_port, timeout_s=DEFAULT_WAIT_S,
+                          poll_s=DEFAULT_POLL_S, sleeper=None, clock=None,
+                          secrets_to_hide=()):
+    """Poll until the instance's public port mapping appears.
+
+    An instance reaching `running` does not mean Docker has started the container
+    yet; the published port mapping lags behind. Poll for it the same way
+    wait_for_running polls for state, tolerating transient API errors.
+    """
+    sleeper = sleeper or time.sleep
+    clock = clock or time.monotonic
+    started = clock()
+    instance = None
+    last_error = None
+    while True:
+        try:
+            instance = client.get_instance(instance_id)
+        except api.ApiError as exc:
+            last_error = _redact(str(exc), *secrets_to_hide)
+            instance = None
+        else:
+            if instance:
+                last_error = None
+                port = api.external_port(instance, container_port)
+                public_ipaddr = instance.get("public_ipaddr")
+                if port and public_ipaddr:
+                    return {"ok": True, "instance": instance, "port": port,
+                            "public_ipaddr": public_ipaddr}
+        elapsed = clock() - started
+        if elapsed >= timeout_s:
+            public_ipaddr = instance.get("public_ipaddr") if instance else None
+            raw_ports = instance.get("ports") if instance else None
+            detail = (
+                "instance is running but no public endpoint mapping appeared within "
+                "{:.0f}s (address={!r}, ports={!r}). Last API error: {}. Either the "
+                "container had not published the port yet, or the instance was created "
+                "without a usable direct-port mapping.".format(
+                    elapsed, public_ipaddr, raw_ports, last_error)
+            )
+            return {"ok": False, "instance": instance, "detail": detail}
+        console.emit(_redact(
+            "  waiting for instance {} to publish its port mapping...".format(instance_id),
+            *secrets_to_hide))
+        sleeper(poll_s)
+
+
 def wait_for_server(base_url, api_key, timeout_s=DEFAULT_WAIT_S, poll_s=DEFAULT_POLL_S,
                     sleeper=None, clock=None, opener=None, secrets_to_hide=None):
     """Weight download routinely exceeds ten minutes. Report progress, do not guess."""
@@ -407,7 +453,10 @@ def _emit_instance_failure(client, instance_id, detail, secrets_to_hide, still_r
         logs = client.instance_logs(instance_id)
         console.emit(_redact(logs, *secrets_to_hide))
     except Exception as exc:
-        console.warn("could not fetch logs: {}".format(_redact(str(exc), *secrets_to_hide)))
+        console.warn(
+            "could not fetch logs: {}; container logs are often unavailable for a few "
+            "moments after creation, retry with: status.py logs {}".format(
+                _redact(str(exc), *secrets_to_hide), instance_id))
     if still_running:
         console.emit("DEPLOYMENT VERIFICATION FAILED: the instance is still running and still "
                      "billing. Destroy it with:")
@@ -442,14 +491,24 @@ def _post_creation(client, instance_id, plan, timeout_s, json_output, generated_
         port = api.external_port(instance, stacks.CONTAINER_PORT)
         public_ipaddr = instance.get("public_ipaddr")
         if not port or not public_ipaddr:
-            _emit_instance_failure(
-                client, instance_id,
-                _redact(
-                    "instance is running but has no public endpoint mapping "
-                    "(address={!r}, port={!r})".format(public_ipaddr, port),
-                    *secrets_to_hide),
-                secrets_to_hide)
-            return 1
+            try:
+                mapped = wait_for_port_mapping(
+                    client, instance_id, stacks.CONTAINER_PORT, timeout_s=timeout_s,
+                    secrets_to_hide=secrets_to_hide)
+            except Exception as exc:
+                _emit_instance_failure(
+                    client, instance_id,
+                    "waiting for the port mapping failed: {}".format(exc),
+                    secrets_to_hide, still_running=True)
+                return 1
+            if not mapped["ok"]:
+                _emit_instance_failure(
+                    client, instance_id, mapped["detail"], secrets_to_hide,
+                    still_running=True)
+                return 1
+            instance = mapped["instance"]
+            port = mapped["port"]
+            public_ipaddr = mapped["public_ipaddr"]
         try:
             updated = registry.update(instance_id, status="running", external_port=port,
                                       public_ipaddr=public_ipaddr)

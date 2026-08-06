@@ -92,6 +92,31 @@ def test_reconcile_detects_instance_gone_remotely():
     assert registry.get(12345678)["status"] == "gone"
 
 
+@pytest.mark.parametrize("terminal_status", ["destroyed", "gone", "evicted"])
+def test_reconcile_produces_no_gone_remotely_drift_for_terminal_rows(terminal_status):
+    registry.add(row(status=terminal_status))
+    result = registry.reconcile([], now=1754500000)
+    assert result["drift"] == []
+
+
+def test_reconcile_does_not_downgrade_destroyed_status_to_gone():
+    registry.add(row(status="destroyed", destroyed_at=1754400500, final_cost_usd=0.12))
+    registry.reconcile([], now=1754500000)
+    stored = registry.get(12345678)
+    assert stored["status"] == "destroyed"
+    assert stored["destroyed_at"] == 1754400500
+    assert stored["final_cost_usd"] == 0.12
+
+
+def test_reconcile_still_reports_drift_for_a_running_row_that_vanishes():
+    registry.add(row(status="running"))
+    result = registry.reconcile([], now=1754500000)
+    drift = result["drift"]
+    assert len(drift) == 1
+    assert drift[0]["kind"] == "gone_remotely"
+    assert registry.get(12345678)["status"] == "gone"
+
+
 def test_reconcile_detects_status_change():
     registry.add(row())
     live = [{"id": 12345678, "actual_status": "exited", "dph_total": 0.34,
