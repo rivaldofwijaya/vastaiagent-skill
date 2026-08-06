@@ -26,7 +26,6 @@ HARNESS_IDENTIFIERS = (
 
 ABSOLUTE_PATH_RE = re.compile(r"(?<![\w.])(/Users/|/home/|[A-Za-z]:\\\\)")
 TMP_RE = re.compile(r"(?<![\w.])/tmp(?![\w])")
-SEPARATOR_LITERAL_RE = re.compile(r"[\"'][^\"'\n]*\w[/\\]\w[^\"'\n]*[\"']")
 
 
 def repo_root():
