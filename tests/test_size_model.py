@@ -107,6 +107,12 @@ def test_report_shows_formula_inputs_for_audit():
     assert "8.03" in report or "param" in report.lower()
 
 
+def test_report_names_the_model_architecture():
+    options = size_model.three_options(geometry(), requirements())
+    report = size_model.render_report(geometry(), options)
+    assert "LlamaForCausalLM" in report
+
+
 def test_report_labels_throughput_as_an_estimate_with_a_band():
     options = size_model.three_options(geometry(), requirements())
     report = size_model.render_report(geometry(), options)

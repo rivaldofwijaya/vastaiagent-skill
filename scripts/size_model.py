@@ -160,6 +160,7 @@ def three_options(geometry, requirements):
 def render_report(geometry, options):
     lines = [console.heading("Sizing report: {}".format(geometry.repo_id))]
     lines.append("Geometry read from the repository's config.json (not recalled):")
+    lines.append("  architecture           = {}".format(geometry.architecture))
     lines.append("  num_hidden_layers      = {}".format(geometry.num_layers))
     lines.append("  hidden_size            = {}".format(geometry.hidden_size))
     lines.append("  num_attention_heads    = {}".format(geometry.num_attention_heads))
@@ -182,8 +183,10 @@ def render_report(geometry, options):
     lines.append("  kv_cache  = 2 x layers x kv_heads x head_dim x {:.0f}B x ctx x conc "
                  "= {:.2f} GB".format(breakdown["kv_dtype_bytes"],
                                       sizing.gb(breakdown["kv_cache"])))
-    lines.append("  overhead  = per-GPU allowance x {} GPUs          = {:.2f} GB".format(
-        options[0]["config"]["num_gpus"],
+    num_gpus = options[0]["config"]["num_gpus"]
+    gpu_noun = "GPU" if num_gpus == 1 else "GPUs"
+    lines.append("  overhead  = per-GPU allowance x {} {}          = {:.2f} GB".format(
+        num_gpus, gpu_noun,
         sizing.gb(breakdown["overhead"] * options[0]["config"]["num_gpus"])))
     lines.append("  total required                              = {:.2f} GB".format(
         sizing.gb(breakdown["total"])))
