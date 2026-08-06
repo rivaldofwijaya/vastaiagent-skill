@@ -5,7 +5,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILLS_DIR = REPO_ROOT / "skills"
-EXPECTED_SKILLS = ["llm-sizing", "vastai-deploy"]
+EXPECTED_SKILLS = ["llm-sizing", "vastai-deploy", "vastai-manage"]
 
 FORBIDDEN_PHRASES = [
     "CLAUDE_PLUGIN_ROOT", "Bash tool", "Read tool", "Write tool", "Edit tool",
@@ -150,6 +150,38 @@ def test_deploy_skill_states_the_plain_http_caveat():
     text = (SKILLS_DIR / "vastai-deploy" / "SKILL.md").read_text(encoding="utf-8")
     assert "plain HTTP" in text
     assert "ssh -N -L 8000:localhost:8000" in text
+
+
+def test_manage_skill_never_auto_destroys():
+    text = (SKILLS_DIR / "vastai-manage" / "SKILL.md").read_text(encoding="utf-8").lower()
+    assert "never destroy anything without explicit confirmation" in text
+    assert "warnings only" in text
+
+
+def test_connect_recipes_cover_the_required_consumers():
+    text = (SKILLS_DIR / "vastai-manage" / "references" / "connect-recipes.md").read_text(
+        encoding="utf-8")
+    for consumer in ["OpenAI Python", "OpenAI JS", "curl", "Cline", "Continue", "Zed",
+                     "Aider", "LangChain", "OpenWebUI", "LiteLLM"]:
+        assert consumer in text
+
+
+def test_every_env_var_example_has_three_dialects():
+    text = (SKILLS_DIR / "vastai-manage" / "references" / "connect-recipes.md").read_text(
+        encoding="utf-8")
+    posix = text.count("export OPENAI_BASE_URL")
+    powershell = text.count('$env:OPENAI_BASE_URL')
+    cmd = text.count("set OPENAI_BASE_URL")
+    assert posix >= 1 and powershell >= 1 and cmd >= 1
+    assert posix == powershell == cmd
+
+
+def test_connect_recipes_document_the_anthropic_api_caveat():
+    text = (SKILLS_DIR / "vastai-manage" / "references" / "connect-recipes.md").read_text(
+        encoding="utf-8")
+    assert "Messages API" in text
+    assert "LiteLLM" in text
+    assert "ANTHROPIC_BASE_URL alone will not work" in text
 
 
 def test_troubleshooting_reference_covers_the_known_failures():
