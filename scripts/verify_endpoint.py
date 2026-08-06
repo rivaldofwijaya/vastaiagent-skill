@@ -1,0 +1,230 @@
+"""Prove the deployed endpoint actually serves traffic, and measure it.
+
+Everything this script reports is measured in this process against the live
+endpoint. That is what makes it the only source in the bundle allowed to state
+throughput as fact rather than as an estimate.
+"""
+
+import argparse
+import json
+import sys
+import time
+import urllib.error
+import urllib.request
+
+from vastlib import console
+
+DEFAULT_TIMEOUT = 60
+PROMPT = "Reply with exactly: ready"
+
+
+class VerificationError(Exception):
+    pass
+
+
+def _request(url, api_key, body=None, method="GET", opener=None, timeout=DEFAULT_TIMEOUT):
+    headers = {"Authorization": "Bearer {}".format(api_key), "Accept": "application/json"}
+    data = None
+    if body is not None:
+        data = json.dumps(body).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    opener = opener or urllib.request.build_opener()
+    return opener.open(request, timeout=timeout)
+
+
+def check_models(base_url, api_key, opener=None):
+    url = base_url.rstrip("/") + "/v1/models"
+    try:
+        with _request(url, api_key, opener=opener, timeout=15) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return {"ok": False, "models": [],
+                "detail": "HTTP {} from /v1/models: {}".format(
+                    exc.code, exc.read().decode("utf-8", errors="replace")[:200])}
+    except urllib.error.URLError as exc:
+        return {"ok": False, "models": [],
+                "detail": "could not reach {}: {}".format(url, exc.reason)}
+    models = [entry.get("id") for entry in payload.get("data", [])]
+    return {"ok": bool(models), "models": models,
+            "detail": "serving: {}".format(", ".join(models) or "nothing")}
+
+
+def smoke_completion(base_url, api_key, model, opener=None, clock=None, max_tokens=32):
+    """Streaming completion, so time-to-first-token is a real measurement."""
+    clock = clock or time.monotonic
+    url = base_url.rstrip("/") + "/v1/chat/completions"
+    body = {
+        "model": model,
+        "messages": [{"role": "user", "content": PROMPT}],
+        "max_tokens": max_tokens,
+        "stream": True,
+        "temperature": 0.0,
+    }
+    started = clock()
+    first_token_at = None
+    pieces = []
+    try:
+        with _request(url, api_key, body=body, method="POST", opener=opener) as response:
+            for raw_line in response:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                payload = line[len("data:"):].strip()
+                if payload == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(payload)
+                except ValueError:
+                    continue
+                delta = (chunk.get("choices") or [{}])[0].get("delta") or {}
+                content = delta.get("content")
+                if content:
+                    if first_token_at is None:
+                        first_token_at = clock()
+                    pieces.append(content)
+    except urllib.error.HTTPError as exc:
+        return {"ok": False, "text": "", "ttft_ms": None, "total_ms": None,
+                "completion_tokens": 0, "tokens_per_second": 0.0,
+                "detail": "HTTP {}: {}".format(
+                    exc.code, exc.read().decode("utf-8", errors="replace")[:300])}
+    except urllib.error.URLError as exc:
+        return {"ok": False, "text": "", "ttft_ms": None, "total_ms": None,
+                "completion_tokens": 0, "tokens_per_second": 0.0,
+                "detail": "could not reach {}: {}".format(url, exc.reason)}
+
+    ended = clock()
+    text = "".join(pieces)
+    ttft_ms = (first_token_at - started) * 1000 if first_token_at else None
+    total_ms = (ended - started) * 1000
+    tokens = len(pieces)
+    decode_seconds = max((ended - (first_token_at or started)), 1e-6)
+    return {
+        "ok": bool(text),
+        "text": text,
+        "ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None,
+        "total_ms": round(total_ms, 1),
+        "completion_tokens": tokens,
+        "tokens_per_second": round(tokens / decode_seconds, 1),
+        "detail": "streamed {} chunks".format(tokens),
+    }
+
+
+def probe_context_limit(base_url, api_key, model, requested_context, opener=None):
+    """Ask for more than the configured window and read the server's own answer."""
+    url = base_url.rstrip("/") + "/v1/chat/completions"
+    body = {
+        "model": model,
+        "messages": [{"role": "user", "content": PROMPT}],
+        "max_tokens": int(requested_context),
+    }
+    try:
+        with _request(url, api_key, body=body, method="POST", opener=opener) as response:
+            response.read()
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        return {"ok": False, "accepted_tokens": None,
+                "detail": "server rejected {} tokens: {}".format(requested_context, detail[:300])}
+    except urllib.error.URLError as exc:
+        return {"ok": False, "accepted_tokens": None,
+                "detail": "could not reach {}: {}".format(url, exc.reason)}
+    return {"ok": True, "accepted_tokens": int(requested_context),
+            "detail": "accepted a {}-token request".format(requested_context)}
+
+
+def verify(base_url, api_key, model, expected=None, opener=None, clock=None,
+           requested_context=1024):
+    checks = []
+
+    models = check_models(base_url, api_key, opener=opener)
+    checks.append({"name": "models", "ok": models["ok"], "detail": models["detail"]})
+    if not models["ok"]:
+        return {"ok": False, "checks": checks, "measured": {}, "estimate_delta": None}
+
+    completion = smoke_completion(base_url, api_key, model, opener=opener, clock=clock)
+    checks.append({"name": "completion", "ok": completion["ok"],
+                   "detail": completion.get("detail", "")})
+
+    context = probe_context_limit(
+        base_url, api_key, model, requested_context, opener=opener)
+    checks.append({"name": "context", "ok": context["ok"], "detail": context["detail"]})
+
+    measured = {
+        "ttft_ms": completion["ttft_ms"],
+        "tokens_per_second": completion["tokens_per_second"],
+        "completion_tokens": completion["completion_tokens"],
+        "sample": completion["text"][:120],
+    }
+
+    delta = None
+    if expected and expected.get("decode_tok_s_per_stream"):
+        estimated = float(expected["decode_tok_s_per_stream"])
+        actual = float(measured["tokens_per_second"] or 0.0)
+        difference = ((actual - estimated) / estimated * 100) if estimated else 0.0
+        delta = {
+            "estimated": expected["decode_tok_s_per_stream"],
+            "measured": measured["tokens_per_second"],
+            "summary": "measured {:.1f} tok/s vs estimated {:.1f} tok/s ({:+.0f}%)".format(
+                actual, estimated, difference),
+        }
+
+    return {
+        "ok": all(check["ok"] for check in checks),
+        "checks": checks,
+        "measured": measured,
+        "estimate_delta": delta,
+    }
+
+
+def render(result):
+    lines = [console.heading("Endpoint verification")]
+    for check in result["checks"]:
+        marker = "✓" if check["ok"] else "✗"
+        lines.append("{} {}: {}".format(marker, check["name"], check["detail"]))
+    measured = result.get("measured") or {}
+    if measured:
+        lines.append("\nMeasured against the live endpoint just now:")
+        lines.append("  time to first token: {} ms".format(measured.get("ttft_ms")))
+        lines.append("  decode rate:         {} tok/s".format(measured.get("tokens_per_second")))
+        lines.append("  sample reply:        {!r}".format(measured.get("sample")))
+    if result.get("estimate_delta"):
+        lines.append("\nSizing model check: {}".format(result["estimate_delta"]["summary"]))
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Verify a deployed OpenAI-compatible endpoint.")
+    parser.add_argument("--base-url")
+    parser.add_argument("--api-key")
+    parser.add_argument("--model")
+    parser.add_argument("--instance", type=int, help="read connection details from the registry")
+    parser.add_argument("--expected-tok-s", type=float, default=None)
+    parser.add_argument("--json", action="store_true")
+    options = parser.parse_args(argv)
+
+    base_url, api_key, model = options.base_url, options.api_key, options.model
+    if options.instance:
+        from vastlib import registry
+
+        row = registry.get(options.instance)
+        if not row:
+            console.error("instance {} is not in the registry".format(options.instance))
+            return 1
+        base_url = "http://{}:{}".format(row["public_ipaddr"], row["external_port"])
+        api_key, model = row["api_key"], row["model"]
+
+    if not (base_url and api_key and model):
+        console.error("need --base-url, --api-key and --model, or --instance <id>")
+        return 1
+
+    expected = {"decode_tok_s_per_stream": options.expected_tok_s} if options.expected_tok_s else None
+    result = verify(base_url, api_key, model, expected=expected)
+    if options.json:
+        console.emit(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        console.emit(render(result))
+    return 0 if result["ok"] else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

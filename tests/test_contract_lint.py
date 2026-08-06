@@ -30,6 +30,10 @@ TMP_RE = re.compile(r"(?<![\w.])/tmp(?![\w])")
 # urllib openers expose .open(request); it is not a file open and takes no encoding.
 NON_FILE_OPEN_RECEIVERS = ("opener", "_opener")
 
+# Constraint 3 governs filesystem paths. Joining a base URL to a route is not a
+# path build - pathlib is the wrong tool for a URL - so URL-named operands are exempt.
+URL_OPERAND_HINTS = ("url", "endpoint", "uri")
+
 
 def repo_root():
     return REPO_ROOT
@@ -73,6 +77,21 @@ def _call_name(call):
     if isinstance(func, ast.Attribute):
         return func.attr
     return ""
+
+
+def _root_identifier(node):
+    """Return the innermost Name id of an expression, or "" if there is none."""
+    while True:
+        if isinstance(node, ast.Name):
+            return node.id
+        if isinstance(node, ast.Attribute):
+            node = node.value
+        elif isinstance(node, ast.Call):
+            node = node.func
+        elif isinstance(node, ast.Subscript):
+            node = node.value
+        else:
+            return ""
 
 
 def check_source(path, source):
@@ -133,9 +152,12 @@ def check_source(path, source):
 
     for node in ast.walk(tree):
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-            for side in (node.left, node.right):
+            for side, other in ((node.left, node.right), (node.right, node.left)):
                 if isinstance(side, ast.Constant) and isinstance(side.value, str):
                     if side.value.startswith(("/", "\\")) or side.value.endswith(("/", "\\")):
+                        root_identifier = _root_identifier(other).lower()
+                        if any(hint in root_identifier for hint in URL_OPERAND_HINTS):
+                            continue
                         violations.append(
                             "{}:{}: path built by string concatenation".format(rel, node.lineno)
                         )
@@ -211,5 +233,17 @@ def test_lint_catches_hardcoded_tmp():
 
 def test_lint_catches_path_concatenation():
     bad = "p = base + '/sub'\n"
+    found = check_source(Path("sample.py"), bad)
+    assert any("string concatenation" in v for v in found)
+
+
+def test_lint_allows_url_path_concatenation():
+    good = 'u = base_url.rstrip("/") + "/v1/models"\n'
+    found = check_source(Path("sample.py"), good)
+    assert not any("string concatenation" in v for v in found)
+
+
+def test_lint_still_catches_filesystem_path_concatenation():
+    bad = 'p = cache_dir + "/models"\n'
     found = check_source(Path("sample.py"), bad)
     assert any("string concatenation" in v for v in found)
