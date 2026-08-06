@@ -1,3 +1,4 @@
+import http.client
 import json
 import time
 
@@ -688,3 +689,49 @@ def test_main_warns_but_proceeds_when_cached_offer_is_stale(monkeypatch, capsys)
     combined = output.out + output.err
     assert "minutes old" in combined
     assert "$8.16" in output.out
+
+
+class _RaisingThenOkOpener:
+    """Raises the given exception on the first N calls, then serves a real model list.
+
+    Simulates a server that closes the connection while booting and only later starts
+    answering: exactly what the fourth live deployment needed wait_for_server to survive.
+    """
+
+    def __init__(self, exc, raise_times, model_id):
+        self._exc = exc
+        self._raise_times = raise_times
+        self._model_id = model_id
+        self.calls = 0
+
+    def open(self, request, timeout=None):
+        self.calls += 1
+        if self.calls <= self._raise_times:
+            raise self._exc
+        import io
+
+        payload = json.dumps(
+            {"object": "list", "data": [{"id": self._model_id, "object": "model"}]}
+        ).encode("utf-8")
+
+        class _Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc_info):
+                return False
+
+        return _Resp(payload)
+
+
+def test_wait_for_server_keeps_polling_through_remote_disconnected():
+    opener = _RaisingThenOkOpener(
+        http.client.RemoteDisconnected("Remote end closed connection without response"),
+        raise_times=2, model_id="meta-llama/Llama-3.1-8B-Instruct")
+    sleeps = []
+    result = deploy.wait_for_server(
+        "http://127.0.0.1:9", "k", timeout_s=60, poll_s=1,
+        sleeper=sleeps.append, opener=opener)
+    assert result["ok"] is True
+    assert opener.calls == 3
+    assert len(sleeps) == 2

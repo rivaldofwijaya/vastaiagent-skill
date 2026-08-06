@@ -1,3 +1,7 @@
+import http.client
+import socket
+import ssl
+
 import pytest
 
 import verify_endpoint
@@ -8,6 +12,16 @@ from mock_server import API_KEY, MODEL_ID, MockServer
 def server():
     with MockServer() as running:
         yield running
+
+
+class RaisingOpener:
+    """A fake opener whose .open() raises a pre-set exception, no sockets involved."""
+
+    def __init__(self, exc):
+        self._exc = exc
+
+    def open(self, request, timeout=None):
+        raise self._exc
 
 
 def test_models_endpoint_reports_the_served_model(server):
@@ -218,3 +232,54 @@ def test_main_exits_nonzero_when_the_endpoint_is_dead(capsys):
     exit_code = verify_endpoint.main(
         ["--base-url", "http://127.0.0.1:1", "--api-key", "k", "--model", "m"])
     assert exit_code == 1
+
+
+def test_check_models_treats_remote_disconnected_as_not_ok():
+    opener = RaisingOpener(http.client.RemoteDisconnected("Remote end closed connection"
+                                                            " without response"))
+    result = verify_endpoint.check_models("http://127.0.0.1:9", API_KEY, opener=opener)
+    assert result["ok"] is False
+    assert "starting" in result["detail"].lower() or "closed" in result["detail"].lower()
+
+
+def test_check_models_treats_connection_refused_as_not_ok():
+    opener = RaisingOpener(ConnectionRefusedError("Connection refused"))
+    result = verify_endpoint.check_models("http://127.0.0.1:9", API_KEY, opener=opener)
+    assert result["ok"] is False
+
+
+def test_check_models_treats_socket_timeout_as_not_ok():
+    opener = RaisingOpener(socket.timeout("timed out"))
+    result = verify_endpoint.check_models("http://127.0.0.1:9", API_KEY, opener=opener)
+    assert result["ok"] is False
+
+
+def test_smoke_completion_treats_remote_disconnected_as_not_ok():
+    opener = RaisingOpener(http.client.RemoteDisconnected("Remote end closed connection"
+                                                            " without response"))
+    result = verify_endpoint.smoke_completion(
+        "http://127.0.0.1:9", API_KEY, MODEL_ID, opener=opener)
+    assert result["ok"] is False
+    assert result["text"] == ""
+
+
+def test_probe_context_limit_treats_remote_disconnected_as_not_ok():
+    opener = RaisingOpener(http.client.RemoteDisconnected("Remote end closed connection"
+                                                            " without response"))
+    result = verify_endpoint.probe_context_limit(
+        "http://127.0.0.1:9", API_KEY, MODEL_ID, requested_context=1024, opener=opener)
+    assert result["ok"] is False
+    assert result["accepted_tokens"] is None
+
+
+def test_check_models_still_raises_on_tls_certificate_failure():
+    opener = RaisingOpener(ssl.SSLCertVerificationError("certificate verify failed"))
+    with pytest.raises(ssl.SSLCertVerificationError):
+        verify_endpoint.check_models("https://127.0.0.1:9", API_KEY, opener=opener)
+
+
+def test_check_models_still_reports_http_500_with_body_as_http_error():
+    with MockServer(mode="echo_key_error") as running:
+        result = verify_endpoint.check_models(running.base_url, API_KEY)
+    assert result["ok"] is False
+    assert "500" in result["detail"]

@@ -6,11 +6,34 @@ throughput as fact rather than as an estimate.
 """
 
 import argparse
+import http.client
 import json
+import socket
+import ssl
 import sys
 import time
 import urllib.error
 import urllib.request
+
+# A booting server (or an intermediate proxy in front of one) commonly accepts a TCP
+# connection and then closes it without a response, refuses the connection outright, or
+# never answers within the timeout. None of that is fatal — it is exactly what "still
+# starting" looks like — so these must be handled the same way as urllib.error.URLError.
+# ssl.SSLError (and its subclass SSLCertVerificationError, which is ALSO a ValueError) is
+# deliberately excluded: a TLS failure is a real problem, not a "still starting" signal.
+TRANSIENT_CONNECTION_ERRORS = (http.client.HTTPException, socket.timeout, TimeoutError,
+                               ConnectionError)
+
+
+def _transient_connection_detail(exc):
+    if isinstance(exc, http.client.RemoteDisconnected):
+        return "connection closed without a response — the server is probably still starting"
+    if isinstance(exc, (socket.timeout, TimeoutError)):
+        return "timed out waiting for a response — the server is probably still starting"
+    if isinstance(exc, ConnectionError):
+        return "connection refused — the server is probably still starting"
+    return "{} — the server is probably still starting".format(
+        exc.__class__.__name__)
 
 from vastlib import console
 from vastlib.redaction import redact
@@ -55,6 +78,11 @@ def check_models(base_url, api_key, opener=None):
         return {"ok": False, "models": [],
                 "detail": "could not reach {}: {}".format(
                     url, _redact(str(exc.reason), api_key))}
+    except ssl.SSLError:
+        raise
+    except TRANSIENT_CONNECTION_ERRORS as exc:
+        return {"ok": False, "models": [],
+                "detail": _transient_connection_detail(exc)}
     except ValueError:
         excerpt = _redact(raw_body, api_key)[:200]
         return {"ok": False, "models": [],
@@ -125,6 +153,13 @@ def smoke_completion(base_url, api_key, model, opener=None, clock=None, max_toke
                 "tokens_exact": False,
                 "detail": "could not reach {}: {}".format(
                     url, _redact(str(exc.reason), api_key))}
+    except ssl.SSLError:
+        raise
+    except TRANSIENT_CONNECTION_ERRORS as exc:
+        return {"ok": False, "text": "", "ttft_ms": None, "total_ms": None,
+                "completion_tokens": 0, "tokens_per_second": 0.0,
+                "tokens_exact": False,
+                "detail": _transient_connection_detail(exc)}
 
     ended = clock()
     text = _redact("".join(pieces), api_key)
@@ -174,6 +209,11 @@ def probe_context_limit(base_url, api_key, model, requested_context, opener=None
         return {"ok": False, "accepted_tokens": None,
                 "detail": "could not reach {}: {}".format(
                     url, _redact(str(exc.reason), api_key))}
+    except ssl.SSLError:
+        raise
+    except TRANSIENT_CONNECTION_ERRORS as exc:
+        return {"ok": False, "accepted_tokens": None,
+                "detail": _transient_connection_detail(exc)}
     except ValueError:
         detail = _redact(raw_body, api_key)[:300]
         return {"ok": False, "accepted_tokens": None,
