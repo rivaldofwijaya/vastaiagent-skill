@@ -1,0 +1,141 @@
+---
+name: llm-sizing
+description: Use when a user asks which GPU or how much VRAM is needed to serve a specific LLM, or asks for the cheapest way to host a model at a given context length and concurrency. Reads the model's real config from Hugging Face, computes the memory and throughput math in a script, checks live vast.ai prices, and produces up to three costed options plus a deploy plan.
+---
+
+# LLM sizing consultation
+
+## Step 0 — resolve the bundle and the interpreter (do this once per session)
+
+**Bundle root.** Find it in this order and stop at the first that works:
+
+1. If the environment variable `VASTAI_LLM_ROOT` is set, that is the root.
+2. Otherwise, starting from the directory containing this file, walk upward until you
+   reach a directory containing `scripts/vastlib/`. That directory is the root.
+3. Otherwise, ask the user for the path to their checkout. Do not guess.
+
+Call the resolved root `<BUNDLE>` below.
+
+**Interpreter.** Try these in order and use the first that reports version 3.9 or later:
+
+```
+python3 --version
+python --version
+py -3 --version
+```
+
+Call the working one `<PY>` below.
+
+**State it back.** Tell the user once, in one line: the bundle root you resolved and the
+interpreter you will use. A wrong resolution must be visible, not silent.
+
+## Step 1 — collect requirements
+
+Ask only for what the user has not already told you. Default the rest and **say the default
+out loud**.
+
+| Variable | Default |
+|---|---|
+| Model (Hugging Face repo id) | required — no default |
+| Quantization | `bf16`; `fp8` or `awq-int4` if the user is budget-constrained |
+| Max context length | the model's native maximum, capped at 32768 |
+| Peak concurrency | 4 |
+| Latency target (TTFT) | none — optimise for throughput |
+| Workload shape (prompt:completion ratio) | 10:1 (coding/agentic) |
+| Budget ceiling ($/hr) | none |
+| On-demand vs interruptible | on-demand |
+
+Workload shape matters more than it looks. A coding agent sends enormous prompts and gets
+short completions, which makes prefill and prefix caching dominant and can favour SGLang. A
+chatbot is the opposite. The same nominal concurrency leads to different answers.
+
+Before an operation that could spend money, run the preflight checks:
+
+```
+<PY> <BUNDLE>/scripts/preflight.py
+```
+
+Use `--offline` only when live authentication and balance checks are intentionally skipped.
+Use `--projected-usd <n>` to compare a projected run cost with the current balance.
+Use `--json` for machine-readable check results.
+
+## Step 2 — run the sizing script
+
+```
+<PY> <BUNDLE>/scripts/size_model.py --model <repo-id> --quant <quant> --context <n> --concurrency <n> --workload-ratio <n> --label <short-name>
+```
+
+Add `--budget-usd-hr <n>` and `--interruptible` when the user gave them. Add
+`--ttft-ms <n>` to record a TTFT target, and `--stack vllm`, `--stack sglang`, or
+`--stack llamacpp` when the user has selected a serving stack. The TTFT target is stored in
+the plan; it does not change the sizing arithmetic. If the model is gated, the script will
+tell you to set `HF_TOKEN`; pass that instruction on with the command for the user's shell
+(POSIX `export`, PowerShell `$env:`, cmd `set`). `--hf-token <token>` is also accepted for
+the sizing request.
+
+Show the script's report. Do not paraphrase its numbers into different ones. The report
+contains no prices: it writes a plan under the state directory and prints that path. With
+`--json`, it emits the plan JSON and then still prints the plan-path line.
+
+The sizing CLI accepts `--model` (required), `--quant` (default `bf16`), `--context` (the
+default is the native maximum capped at 32768), `--concurrency` (default `4`),
+`--workload-ratio` (default `10.0`), `--label` (the plan-file label), and `--json`. The
+supported quantization values are `fp32`, `bf16`, `fp16`, `fp8`, `int8`, `awq-int4`,
+`gptq-int4`, and `gguf-q4_k_m`.
+
+## Step 3 — ground the options in live prices
+
+```
+<PY> <BUNDLE>/scripts/find_offers.py --plan <short-name>
+```
+
+`--plan` accepts either a plan label or a path to a deploy-plan JSON file. Add `--limit <n>`
+to control how many offers the API query may return (the text table displays at most its
+first ten). Add `--json` for the ranked result object, including `daily_usd`, `monthly_usd`,
+and `over_budget` fields. Relaxations are on by default. Add `--no-relaxations` to search
+only the original requirements; this flag opts out of the fallback searches.
+
+If a configuration has no rentable offers, drop it or flag it — do not recommend it. When
+relaxations are enabled, the script tries halved context, fp8 quantization, and interruptible
+instances in that order, and reports the first relaxation that finds an offer. If no offer
+matches after every attempted relaxation, the script says so and exits non-zero. Successful
+text output states **“Ranked cheapest first”** and shows live hourly, daily, and monthly
+values. If the script applied a relaxation, tell the user which one and what it cost them.
+
+## Step 4 — present the options
+
+Use the sizing report's labels: cheapest, best-value, and headroom. The report can contain
+fewer than three options when fewer viable GPU configurations exist. Sizing's “cheapest” is
+the smallest total-VRAM configuration that fits, not a rental-price claim; use the matching
+live offer to identify the cheapest rentable option. The sizing report prints one formula
+breakdown for its first option and per-option VRAM/used/throughput rows. Do not present that
+single breakdown as if it were independently rendered for every option.
+
+For each rentable option, combine the verified sizing values with a matching live offer:
+VRAM breakdown, live $/hr, projected daily and monthly cost, throughput estimate, and the
+tradeoff in one line. Then recommend one and say why. If there is no matching live offer,
+drop the option or flag it instead of inventing a price or availability claim.
+
+The plan file the script wrote is the input to the `vastai-deploy` skill. Name its path.
+
+## Grounding rules — these are not negotiable
+
+1. **Never state a price, GPU model, or availability figure that did not come from a live API
+   response in this session.** GPU prices move weekly. If you did not run the offer search,
+   you do not know the price.
+2. **Never state a parameter count, layer count, or head count that was not read from the
+   model's `config.json`** by the script. This is the difference between "fits on one card"
+   and "needs four".
+3. **Show the formula inputs** so the arithmetic can be audited. The script's report already
+   does this; keep it in your answer.
+4. **Label every throughput and latency number an estimate**, with its basis and error band.
+   Numbers measured by `verify_endpoint.py` after a deployment may be stated as fact.
+   Predictions may not.
+
+If a script fails, report what it said. Do not answer from memory in its place.
+
+## References
+
+- `references/memory-math.md` — the formulas, quantization byte tables, GQA/MLA notes
+- `references/gpu-catalog.md` — VRAM, bandwidth, and architecture constraints per GPU
+- `references/stack-selection.md` — vLLM vs SGLang vs llama.cpp decision rules

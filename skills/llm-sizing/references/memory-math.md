@@ -1,0 +1,78 @@
+# Memory math
+
+All quantities are bytes internally. Displayed values name their unit: GB is 10^9 (how model
+weights are quoted), GiB is 2^30 (how VRAM is quoted). The two differ by 7%, which is exactly
+the width of a fit/no-fit decision.
+
+## Weights
+
+```
+weights_bytes = param_count * bytes_per_param(quant)
+```
+
+| Quantization | Bytes/param | Notes |
+|---|---|---|
+| fp32 | 4.0 | rarely used for serving |
+| bf16 / fp16 | 2.0 | default; the dtype most checkpoints ship in |
+| fp8 | 1.0 | needs Ada/Hopper/Blackwell; near-bf16 quality |
+| int8 | 1.0 | wider hardware support than fp8 |
+| awq-int4 / gptq-int4 | 0.5 | measurable quality loss; big savings |
+| gguf-q4_k_m | ~0.55 | llama.cpp format; includes per-block scales |
+
+`param_count` comes from the repository's `model.safetensors.index.json` (`metadata.total_size`
+divided by the stored dtype width) when present, and from a geometry estimate otherwise. The
+script reports which source it used — a geometry estimate is within roughly 10%.
+
+## KV cache
+
+```
+kv_cache_bytes = 2 * n_layers * n_kv_heads * head_dim * dtype_bytes * context * concurrency
+```
+
+The leading 2 is K and V. **`n_kv_heads` is `num_key_value_heads`, not
+`num_attention_heads`.** Grouped-query attention (GQA) shares KV heads across query heads:
+Llama-3.1-8B has 32 query heads and 8 KV heads, so the cache is 4x smaller than the naive
+formula; Llama-3.1-70B is 64:8, so 8x smaller. Using the wrong head count routinely turns
+"fits on one 24 GiB card" into "needs four".
+
+Multi-head latent attention (MLA, e.g. DeepSeek-V2/V3) compresses KV further and this formula
+overestimates it. The script reports the architecture; if it is an MLA model, say the estimate
+is conservative rather than presenting it as exact.
+
+KV cache scales linearly in both context and concurrency. Doubling either doubles it. This is
+almost always the binding constraint, not the weights.
+
+## Overhead
+
+```
+overhead_bytes = activations(batch, hidden, layers) + cuda_graph_reserve + framework_fixed
+```
+
+The bundle reserves 1 GiB for CUDA graphs and 2 GiB for vLLM/SGLang fixed allocations
+(1 GiB for llama.cpp). This is deliberately generous: underestimating it produces a startup
+OOM ten minutes into a weight download, which is the most expensive failure mode there is.
+
+## Tensor parallelism
+
+A tensor-parallel size `tp` is valid only when:
+
+```
+num_attention_heads % tp == 0  AND  num_key_value_heads % tp == 0
+```
+
+The second condition is the one people forget. A model with 8 KV heads cannot run at tp=16.
+The sizing catalog also limits tensor parallelism to power-of-two sizes from 1 through 8.
+vLLM will refuse to start, after the weights have downloaded.
+
+## Decode throughput
+
+Decoding one token reads the entire weight set from memory once, so:
+
+```
+tokens_per_second ~= (memory_bandwidth * efficiency) / weights_bytes
+```
+
+with efficiency ~0.75 on a single GPU and ~0.65 across tensor-parallel GPUs. Batching
+amortises the weight read across concurrent streams, so aggregate throughput rises sub-linearly
+with concurrency. **This is an estimate with a +/-30% band.** Prefill is compute
+bound, not bandwidth bound, and is not modelled here — for prompt-heavy workloads, measure.
