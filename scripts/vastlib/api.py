@@ -99,11 +99,11 @@ def build_offer_query(plan):
 
 def relaxations(plan):
     """Ordered fallbacks to offer when no offer matches, cheapest change first."""
-    copy_module = __import__("copy")
+    import copy
 
     options = []
 
-    halved = copy_module.deepcopy(plan)
+    halved = copy.deepcopy(plan)
     current_context = int(halved.get("requirements", {}).get("max_context", 8192))
     halved.setdefault("requirements", {})["max_context"] = max(2048, current_context // 2)
     options.append({
@@ -114,7 +114,7 @@ def relaxations(plan):
         "plan": halved,
     })
 
-    quantized = copy_module.deepcopy(plan)
+    quantized = copy.deepcopy(plan)
     quantized["quantization"] = "fp8"
     options.append({
         "name": "quantize_fp8",
@@ -124,7 +124,7 @@ def relaxations(plan):
         "plan": quantized,
     })
 
-    interruptible = copy_module.deepcopy(plan)
+    interruptible = copy.deepcopy(plan)
     interruptible.setdefault("requirements", {})["interruptible"] = True
     options.append({
         "name": "interruptible",
@@ -159,8 +159,7 @@ class VastClient:
             headers["Content-Type"] = "application/json"
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
-            opener_open = getattr(self._opener, "open")
-            with opener_open(request, timeout=self.timeout) as response:
+            with self._opener.open(request, timeout=self.timeout) as response:
                 raw = response.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
@@ -219,8 +218,7 @@ class VastClient:
             return json.dumps(payload)
         request = urllib.request.Request(url, method="GET")
         try:
-            opener_open = getattr(self._opener, "open")
-            with opener_open(request, timeout=self.timeout) as response:
+            with self._opener.open(request, timeout=self.timeout) as response:
                 return response.read().decode("utf-8", errors="replace")
         except urllib.error.URLError as exc:
             raise ApiError("could not fetch container logs: {}".format(exc.reason))

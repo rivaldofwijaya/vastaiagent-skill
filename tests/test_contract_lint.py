@@ -8,7 +8,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SCANNED_DIRS = ("scripts", "skills")
 
 STDLIB_ALLOWLIST = {
-    "argparse", "ast", "base64", "collections", "contextlib", "csv", "dataclasses",
+    "argparse", "ast", "base64", "collections", "contextlib", "copy", "csv", "dataclasses",
     "datetime", "difflib", "enum", "functools", "getpass", "gzip", "hashlib", "http",
     "io", "ipaddress", "itertools", "json", "locale", "math", "os", "pathlib",
     "platform", "random", "re", "secrets", "shutil", "socket", "ssl", "stat",
@@ -26,6 +26,9 @@ HARNESS_IDENTIFIERS = (
 
 ABSOLUTE_PATH_RE = re.compile(r"(?<![\w.])(/Users/|/home/|[A-Za-z]:\\\\)")
 TMP_RE = re.compile(r"(?<![\w.])/tmp(?![\w])")
+
+# urllib openers expose .open(request); it is not a file open and takes no encoding.
+NON_FILE_OPEN_RECEIVERS = ("opener", "_opener")
 
 
 def repo_root():
@@ -96,7 +99,17 @@ def check_source(path, source):
         if isinstance(node, ast.Call):
             name = _call_name(node)
             if name == "open" and not _is_binary_mode(node):
-                if not any(kw.arg == "encoding" for kw in node.keywords):
+                exempt = False
+                if isinstance(node.func, ast.Attribute):
+                    receiver = node.func.value
+                    if isinstance(receiver, ast.Name):
+                        receiver_name = receiver.id
+                    elif isinstance(receiver, ast.Attribute):
+                        receiver_name = receiver.attr
+                    else:
+                        receiver_name = ""
+                    exempt = receiver_name in NON_FILE_OPEN_RECEIVERS
+                if not exempt and not any(kw.arg == "encoding" for kw in node.keywords):
                     violations.append(
                         "{}:{}: open() without explicit encoding".format(rel, node.lineno)
                     )
@@ -157,6 +170,18 @@ def test_lint_catches_os_path_join():
 
 def test_lint_catches_open_without_encoding():
     bad = "def f(p):\n    return open(p).read()\n"
+    found = check_source(Path("sample.py"), bad)
+    assert any("without explicit encoding" in v for v in found)
+
+
+def test_lint_allows_urllib_opener_open():
+    good = "def f(self, request):\n    with self._opener.open(request, timeout=5) as r:\n        pass\n"
+    found = check_source(Path("sample.py"), good)
+    assert not any("without explicit encoding" in v for v in found)
+
+
+def test_lint_still_catches_path_open_without_encoding():
+    bad = "def f(p):\n    return p.open('r').read()\n"
     found = check_source(Path("sample.py"), bad)
     assert any("without explicit encoding" in v for v in found)
 

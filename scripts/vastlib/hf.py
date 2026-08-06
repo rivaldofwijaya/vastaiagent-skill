@@ -133,8 +133,7 @@ def _fetch_json(opener, url, token, required):
         headers["Authorization"] = "Bearer {}".format(token)
     request = urllib.request.Request(url, headers=headers, method="GET")
     try:
-        opener_open = getattr(opener, "open")
-        with opener_open(request, timeout=DEFAULT_TIMEOUT) as response:
+        with opener.open(request, timeout=DEFAULT_TIMEOUT) as response:
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
