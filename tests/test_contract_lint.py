@@ -7,6 +7,22 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCANNED_DIRS = ("scripts", "skills")
 
+
+def _local_module_names():
+    """Modules this bundle ships in scripts/ - importing a sibling is not a third-party import."""
+    scripts_dir = REPO_ROOT / "scripts"
+    names = set()
+    if scripts_dir.is_dir():
+        for entry in sorted(scripts_dir.iterdir()):
+            if entry.suffix == ".py" and entry.stem != "__init__":
+                names.add(entry.stem)
+            elif entry.is_dir() and (entry / "__init__.py").is_file():
+                names.add(entry.name)
+    return names
+
+
+LOCAL_MODULES = _local_module_names()
+
 STDLIB_ALLOWLIST = {
     "argparse", "ast", "base64", "collections", "contextlib", "copy", "csv", "dataclasses",
     "datetime", "difflib", "enum", "functools", "getpass", "gzip", "hashlib", "http",
@@ -142,12 +158,12 @@ def check_source(path, source):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 top = alias.name.split(".")[0]
-                if top not in STDLIB_ALLOWLIST:
+                if top not in STDLIB_ALLOWLIST and top not in LOCAL_MODULES:
                     violations.append("{}:{}: non-stdlib import {!r}".format(rel, node.lineno, top))
         if isinstance(node, ast.ImportFrom):
             if node.level == 0 and node.module:
                 top = node.module.split(".")[0]
-                if top not in STDLIB_ALLOWLIST:
+                if top not in STDLIB_ALLOWLIST and top not in LOCAL_MODULES:
                     violations.append("{}:{}: non-stdlib import {!r}".format(rel, node.lineno, top))
 
     for node in ast.walk(tree):
@@ -225,6 +241,12 @@ def test_lint_catches_non_stdlib_import():
     bad = "import requests\n"
     found = check_source(Path("sample.py"), bad)
     assert any("non-stdlib import" in v for v in found)
+
+
+def test_lint_allows_importing_a_sibling_script_module():
+    good = "import verify_endpoint\n"
+    found = check_source(Path("sample.py"), good)
+    assert not any("non-stdlib import" in v for v in found)
 
 
 def test_lint_catches_hardcoded_tmp():
