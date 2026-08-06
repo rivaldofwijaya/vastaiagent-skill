@@ -1,5 +1,5 @@
 [project]
-name = "llm-vastai-deployer"
+name = "vastai-agent-skill"
 version = "0.1.0"
 description = "Portable agent-skill bundle for sizing and deploying LLMs on vast.ai"
 requires-python = ">=3.9"
