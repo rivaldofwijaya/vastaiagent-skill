@@ -81,9 +81,23 @@ def test_env_flags_use_stack_specific_key_variable():
 
 def test_onstart_always_enables_authentication():
     for stack in stacks.STACKS:
-        script = stacks.onstart_script(plan(stack=stack), api_key="sk-vast-abc")
-        assert "sk-vast-abc" in script or "API_KEY" in script
-        assert "--api-key" in script or "--api-key-file" in script
+        stack_plan = plan(stack=stack)
+        script = stacks.onstart_script(stack_plan)
+        assert "--api-key" not in script
+        assert "sk-vast-abc" in stacks.env_flags(stack_plan, api_key="sk-vast-abc")
+
+
+def test_onstart_script_quotes_user_supplied_server_args():
+    script = stacks.onstart_script(plan(server_args=["--foo", "bar; rm -rf /"]))
+    assert "'bar; rm -rf /'" in script
+    assert "bar; rm -rf /" not in script.replace("'bar; rm -rf /'", "")
+
+
+def test_api_key_is_not_on_the_command_line():
+    api_key = "sk-vast-abc"
+    stack_plan = plan()
+    assert api_key not in stacks.onstart_script(stack_plan)
+    assert api_key in stacks.env_flags(stack_plan, api_key)
 
 
 def test_create_body_shape_matches_the_api():

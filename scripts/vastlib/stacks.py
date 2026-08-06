@@ -4,6 +4,9 @@ All three stacks expose an OpenAI-compatible HTTP API, so the connect recipes ar
 uniform. Authentication is always on: there is no unauthenticated mode.
 """
 
+import shlex
+
+
 STACKS = ("vllm", "sglang", "llamacpp")
 
 IMAGES = {
@@ -81,25 +84,23 @@ def env_flags(plan, api_key, hf_token=None):
     stack = plan.get("stack", "vllm")
     parts = [
         "-p {}:{}".format(CONTAINER_PORT, CONTAINER_PORT),
-        "-e {}={}".format(API_KEY_ENV_VAR[stack], api_key),
+        "-e {}={}".format(API_KEY_ENV_VAR[stack], shlex.quote(api_key)),
     ]
     if hf_token:
-        parts.append("-e HF_TOKEN={}".format(hf_token))
+        parts.append("-e HF_TOKEN={}".format(shlex.quote(hf_token)))
     parts.append("-e HF_HUB_ENABLE_HF_TRANSFER=1")
     return " ".join(parts)
 
 
-def onstart_script(plan, api_key):
+def onstart_script(plan):
     stack = plan.get("stack", "vllm")
-    args = " ".join(server_args(plan))
+    args = " ".join(shlex.quote(arg) for arg in server_args(plan))
     if stack == "vllm":
-        command = "python3 -m vllm.entrypoints.openai.api_server {} --api-key {}".format(
-            args, api_key
-        )
+        command = "python3 -m vllm.entrypoints.openai.api_server {}".format(args)
     elif stack == "sglang":
-        command = "python3 -m sglang.launch_server {} --api-key {}".format(args, api_key)
+        command = "python3 -m sglang.launch_server {}".format(args)
     else:
-        command = "/app/llama-server {} --api-key {}".format(args, api_key)
+        command = "/app/llama-server {}".format(args)
     return "\n".join([
         "#!/bin/bash",
         "set -euo pipefail",
@@ -114,7 +115,7 @@ def create_body(plan, api_key, hf_token, disk_gb):
         "disk": int(disk_gb),
         "runtype": "ssh",
         "env": env_flags(plan, api_key, hf_token),
-        "onstart": onstart_script(plan, api_key),
+        "onstart": onstart_script(plan),
     }
 
 

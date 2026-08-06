@@ -11,7 +11,7 @@ STDLIB_ALLOWLIST = {
     "argparse", "ast", "base64", "collections", "contextlib", "copy", "csv", "dataclasses",
     "datetime", "difflib", "enum", "functools", "getpass", "gzip", "hashlib", "http",
     "io", "ipaddress", "itertools", "json", "locale", "math", "os", "pathlib",
-    "platform", "random", "re", "secrets", "shutil", "socket", "ssl", "stat",
+    "platform", "random", "re", "secrets", "shlex", "shutil", "socket", "ssl", "stat",
     "string", "subprocess", "sys", "tempfile", "textwrap", "time", "types",
     "typing", "unicodedata", "urllib", "uuid", "warnings", "vastlib",
 }
