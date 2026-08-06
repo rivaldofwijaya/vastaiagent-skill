@@ -16,6 +16,8 @@ def plan(**overrides):
     base = {
         "label": "llama31-8b-fp8", "model": "meta-llama/Llama-3.1-8B-Instruct",
         "quantization": "fp8", "stack": "vllm", "disk_gb": 60,
+        "memory": {"weights_gb": 8.0, "kv_cache_gb": 8.0,
+                    "overhead_gb": 3.0, "total_required_gb": 19.0},
         "gpu": {"min_vram_gb": 24, "tensor_parallel": 1, "candidates": ["RTX_4090"]},
         "requirements": {"max_context": 32768, "concurrency": 8, "budget_usd_hr": 0.60},
     }
@@ -68,7 +70,14 @@ def test_strict_query_is_used_first_and_relaxation_skipped_on_success():
 
 def test_relaxations_are_tried_in_order_when_nothing_matches():
     client = StubClient([[], [], offers()])
-    result = find_offers.search_with_relaxations(client, plan())
+    result = find_offers.search_with_relaxations(
+        client,
+        plan(
+            quantization="bf16",
+            memory={"weights_gb": 16.0, "kv_cache_gb": 8.0,
+                    "overhead_gb": 3.0, "total_required_gb": 27.0},
+        ),
+    )
     assert result["used_relaxation"]["name"] == "quantize_fp8"
     assert [entry["name"] for entry in result["tried"]] == [
         "strict", "halve_context", "quantize_fp8",

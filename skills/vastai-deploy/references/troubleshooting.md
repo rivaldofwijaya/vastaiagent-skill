@@ -4,13 +4,16 @@ Match the container logs against these before proposing anything. Do not guess a
 
 ## `CUDA out of memory` at startup
 
-The KV cache did not fit. In order of preference:
+The KV cache did not fit. Use the flag for the selected serving stack:
 
-1. **Lower `--max-model-len`.** KV cache is linear in context. Halving context halves it.
-2. **Lower `--gpu-memory-utilization`** from 0.90 to 0.85. Buys about 1 GiB on a 24 GiB
-   card; sometimes enough, often not.
-3. **Change quantization** to fp8 (halves weights, needs Ada/Hopper/Blackwell) or int4.
-4. **Step up the GPU.**
+1. **vLLM:** lower `--max-model-len`. KV cache is linear in context. Halving context halves it.
+   If needed, lower the vLLM-only `--gpu-memory-utilization` from 0.90 to 0.85.
+2. **SGLang:** lower `--context-length`; `--gpu-memory-utilization` does not apply to SGLang.
+3. **llama.cpp:** lower `-c`; `--gpu-memory-utilization` does not apply to llama.cpp.
+4. **Change quantization** where the stack supports it: vLLM and SGLang use
+   `--quantization` for fp8 or int4-compatible weights. llama.cpp receives its quantized GGUF
+   model through `-hf` and has no emitted `--quantization` flag.
+5. **Step up the GPU.**
 
 Re-run the sizing script with the new numbers rather than estimating the new fit by hand.
 

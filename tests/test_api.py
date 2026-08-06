@@ -118,6 +118,8 @@ def test_build_offer_query_honors_interruptible():
 
 def test_relaxations_are_ordered_and_change_the_plan():
     plan = {"model": "m", "quantization": "bf16", "disk_gb": 40,
+            "memory": {"weights_gb": 16.0, "kv_cache_gb": 16.0,
+                        "overhead_gb": 4.0, "total_required_gb": 36.0},
             "gpu": {"min_vram_gb": 48, "tensor_parallel": 1},
             "requirements": {"max_context": 32768, "concurrency": 8}}
     options = api.relaxations(plan)
@@ -127,6 +129,44 @@ def test_relaxations_are_ordered_and_change_the_plan():
     assert options[1]["plan"]["quantization"] == "fp8"
     assert options[2]["plan"]["requirements"]["interruptible"] is True
     assert plan["requirements"]["max_context"] == 32768  # original untouched
+
+
+def test_halve_context_relaxation_actually_lowers_the_vram_requirement():
+    plan = {"model": "m", "quantization": "bf16", "disk_gb": 40,
+            "memory": {"weights_gb": 16.0, "kv_cache_gb": 16.0,
+                        "overhead_gb": 4.0, "total_required_gb": 36.0},
+            "gpu": {"min_vram_gb": 48, "tensor_parallel": 1},
+            "requirements": {"max_context": 32768, "concurrency": 8}}
+    strict_query = api.build_offer_query(plan)
+    relaxed = next(option for option in api.relaxations(plan)
+                    if option["name"] == "halve_context")["plan"]
+
+    assert relaxed["gpu"]["min_vram_gb"] < plan["gpu"]["min_vram_gb"]
+    assert api.build_offer_query(relaxed)["gpu_ram"]["gte"] < strict_query["gpu_ram"]["gte"]
+
+
+def test_quantize_relaxation_actually_lowers_the_vram_requirement():
+    plan = {"model": "m", "quantization": "bf16", "disk_gb": 40,
+            "memory": {"weights_gb": 16.0, "kv_cache_gb": 16.0,
+                        "overhead_gb": 4.0, "total_required_gb": 36.0},
+            "gpu": {"min_vram_gb": 48, "tensor_parallel": 1},
+            "requirements": {"max_context": 32768, "concurrency": 8}}
+    strict_query = api.build_offer_query(plan)
+    relaxed = next(option for option in api.relaxations(plan)
+                    if option["name"] == "quantize_fp8")["plan"]
+
+    assert relaxed["gpu"]["min_vram_gb"] < plan["gpu"]["min_vram_gb"]
+    assert api.build_offer_query(relaxed)["gpu_ram"]["gte"] < strict_query["gpu_ram"]["gte"]
+
+
+def test_relaxations_omit_quantize_when_already_fp8():
+    plan = {"model": "m", "quantization": "fp8", "disk_gb": 40,
+            "memory": {"weights_gb": 8.0, "kv_cache_gb": 16.0,
+                        "overhead_gb": 4.0, "total_required_gb": 28.0},
+            "gpu": {"min_vram_gb": 48, "tensor_parallel": 1},
+            "requirements": {"max_context": 32768, "concurrency": 8}}
+
+    assert "quantize_fp8" not in [option["name"] for option in api.relaxations(plan)]
 
 
 def test_load_api_key_prefers_environment(monkeypatch, tmp_path):

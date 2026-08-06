@@ -84,11 +84,12 @@ Only after the user approves:
 <PY> <BUNDLE>/scripts/deploy.py --plan <label> --offer <offer-id> --yes
 ```
 
-Without `--yes` the script prints the cost and exits with status 2 without creating anything.
-That is the gate; do not bypass it by other means. `--force` is a separate, deliberate opt-in
-that permits a second billing instance when the registry already has a non-destroyed instance
-with the same label. Without `--force`, deploy refuses and prints the existing instance id,
-status, and rate.
+After plan, API-key, offer, and duplicate-label validation succeed, running without `--yes`
+prints the cost and exits with status 2 without creating anything. Validation failures such as
+a missing API key or duplicate label return 1 before reaching that approval branch. That is the
+gate; do not bypass it by other means. `--force` is a separate, deliberate opt-in that permits a
+second billing instance when the registry already has a non-destroyed instance with the same
+label. Without `--force`, deploy refuses and prints the existing instance id, status, and rate.
 
 ## Step 5 — wait and verify
 
@@ -106,6 +107,9 @@ function from `verify_endpoint.py` as the gate. Weight download and CUDA graph c
 more than ten minutes; report progress rather than assuming failure. If the server never
 answers, the script fetches container logs from the API. Match what they say against
 `references/troubleshooting.md` and propose a specific fix. Do not guess.
+
+If verification fails, the instance is not destroyed: it keeps running and keeps billing. Run
+the `destroy.py --instance <id>` command shown in the output to stop the billing.
 
 The verify context probe confirms that a real completion request with the requested
 `max_tokens` is accepted. `accepted_tokens` is taken from the server's `usage` when the

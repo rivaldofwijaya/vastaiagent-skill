@@ -149,7 +149,7 @@ def test_deploy_skill_requires_explicit_approval_before_creating():
 def test_deploy_skill_states_the_plain_http_caveat():
     text = (SKILLS_DIR / "vastai-deploy" / "SKILL.md").read_text(encoding="utf-8")
     assert "plain HTTP" in text
-    assert "ssh -L" in text
+    assert "ssh -N -L 8000:localhost:8000" in text
 
 
 def test_troubleshooting_reference_covers_the_known_failures():

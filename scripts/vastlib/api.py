@@ -9,12 +9,15 @@ networks. TLS verification is never disabled (spec section 4 rule 10).
 """
 
 import json
+import math
 import ssl
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+
+from vastlib import sizing
 
 DEFAULT_BASE_URL = "https://console.vast.ai"
 API_KEY_ENV = "VASTAI_API_KEY"
@@ -97,6 +100,20 @@ def build_offer_query(plan):
     }
 
 
+def _recompute_memory_requirement(plan):
+    """Recompute display memory and the per-GPU VRAM floor for a relaxed plan."""
+    memory = plan.get("memory")
+    if not memory:
+        return
+    memory["total_required_gb"] = round(sum(
+        memory[field] for field in ("weights_gb", "kv_cache_gb", "overhead_gb")
+    ), 2)
+    tensor_parallel = int(plan.get("gpu", {}).get("tensor_parallel", 1))
+    plan.setdefault("gpu", {})["min_vram_gb"] = int(math.ceil(
+        memory["total_required_gb"] / 0.90 / tensor_parallel
+    ))
+
+
 def relaxations(plan):
     """Ordered fallbacks to offer when no offer matches, cheapest change first."""
     import copy
@@ -105,7 +122,13 @@ def relaxations(plan):
 
     halved = copy.deepcopy(plan)
     current_context = int(halved.get("requirements", {}).get("max_context", 8192))
-    halved.setdefault("requirements", {})["max_context"] = max(2048, current_context // 2)
+    new_context = max(2048, current_context // 2)
+    halved.setdefault("requirements", {})["max_context"] = new_context
+    if halved.get("memory") and current_context:
+        halved["memory"]["kv_cache_gb"] = round(
+            halved["memory"]["kv_cache_gb"] * new_context / current_context, 2
+        )
+        _recompute_memory_requirement(halved)
     options.append({
         "name": "halve_context",
         "description": "Halve max context to {} tokens, shrinking the KV cache".format(
@@ -114,15 +137,26 @@ def relaxations(plan):
         "plan": halved,
     })
 
-    quantized = copy.deepcopy(plan)
-    quantized["quantization"] = "fp8"
-    options.append({
-        "name": "quantize_fp8",
-        "description": "Serve at fp8 instead of {}, roughly halving weight memory".format(
-            plan.get("quantization", "bf16")
-        ),
-        "plan": quantized,
-    })
+    old_quant = plan.get("quantization", "bf16")
+    fp8_bytes_per_param = sizing.BYTES_PER_PARAM["fp8"]
+    old_bytes_per_param = sizing.BYTES_PER_PARAM.get(old_quant)
+    if old_bytes_per_param is not None and old_bytes_per_param > fp8_bytes_per_param:
+        quantized = copy.deepcopy(plan)
+        quantized["quantization"] = "fp8"
+        if quantized.get("memory"):
+            quantized["memory"]["weights_gb"] = round(
+                quantized["memory"]["weights_gb"]
+                * fp8_bytes_per_param / old_bytes_per_param,
+                2,
+            )
+            _recompute_memory_requirement(quantized)
+        options.append({
+            "name": "quantize_fp8",
+            "description": "Serve at fp8 instead of {}, roughly halving weight memory".format(
+                old_quant
+            ),
+            "plan": quantized,
+        })
 
     interruptible = copy.deepcopy(plan)
     interruptible.setdefault("requirements", {})["interruptible"] = True

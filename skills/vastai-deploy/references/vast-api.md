@@ -1,6 +1,7 @@
 # vast.ai REST surface — the parts that bite
 
-Base URL `https://console.vast.ai`. Every request carries `Authorization: Bearer <key>`.
+Base URL `https://console.vast.ai`. Every console API request carries
+`Authorization: Bearer <key>`.
 
 | Operation | Call |
 |---|---|
