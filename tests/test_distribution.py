@@ -1,7 +1,17 @@
 import json
+import re
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+EXPECTED_CLI_NAMES = [
+    "preflight", "size_model", "find_offers", "verify_endpoint",
+    "deploy", "status", "destroy",
+]
+EXPECTED_SKILL_NAMES = ["llm-sizing", "vastai-deploy", "vastai-manage"]
+AGENTS_FORBIDDEN_PHRASES = [
+    "CLAUDE_PLUGIN_ROOT", "Bash tool", "Read tool", "Write tool", "Edit tool",
+    "claude code", "opencode", "the Task tool",
+]
 
 
 def read(name):
@@ -10,8 +20,16 @@ def read(name):
 
 def test_agents_md_names_all_three_skills():
     text = read("AGENTS.md")
-    for skill in ["llm-sizing", "vastai-deploy", "vastai-manage"]:
-        assert skill in text
+    assert len(EXPECTED_SKILL_NAMES) == 3
+    for skill in EXPECTED_SKILL_NAMES:
+        assert (REPO_ROOT / "skills" / skill / "SKILL.md").is_file()
+        assert "skills/{}/SKILL.md".format(skill) in text
+
+
+def test_agents_md_has_no_harness_or_tool_identifiers():
+    text = read("AGENTS.md")
+    for phrase in AGENTS_FORBIDDEN_PHRASES:
+        assert phrase.lower() not in text.lower()
 
 
 def test_agents_md_says_when_each_skill_applies():
@@ -30,6 +48,14 @@ def test_readme_documents_a_zip_path_for_users_without_git():
     text = read("README.md").lower()
     assert "zip" in text
     assert "without git" in text or "no git" in text
+
+
+def test_readme_names_every_shipped_cli():
+    assert len(EXPECTED_CLI_NAMES) == 7
+    text = read("README.md")
+    for name in EXPECTED_CLI_NAMES:
+        assert (REPO_ROOT / "scripts" / (name + ".py")).is_file()
+        assert "scripts/{}.py".format(name) in text
 
 
 def test_readme_states_the_only_runtime_requirement():
@@ -54,9 +80,43 @@ def test_claude_code_adapter_is_valid_json_and_not_load_bearing():
     assert (REPO_ROOT / "skills" / "llm-sizing" / "SKILL.md").is_file()
 
 
+def test_claude_code_adapter_skills_path_resolves_to_real_skill_directory():
+    manifest = json.loads(read("adapters/claude-code/.claude-plugin/plugin.json"))
+    plugin_root = REPO_ROOT / "adapters" / "claude-code"
+    resolved_skills = (plugin_root / manifest["skills"]).resolve()
+    assert resolved_skills == (REPO_ROOT / "skills").resolve()
+    assert resolved_skills.is_dir()
+
+
 def test_no_harness_identifier_leaked_into_the_portable_tree():
     """The adapter may name its harness; skills/ and scripts/ may not."""
     for directory in ("skills", "scripts"):
         for path in (REPO_ROOT / directory).rglob("*"):
             if path.is_file() and path.suffix in (".py", ".md", ".json"):
                 assert "CLAUDE_PLUGIN_ROOT" not in path.read_text(encoding="utf-8")
+
+
+def _destroy_instance_commands(text):
+    return re.findall(r"destroy\.py --instance[^\n]*", text)
+
+
+def test_all_destroy_instance_commands_are_actionable():
+    deploy_commands = _destroy_instance_commands(read("scripts/deploy.py"))
+    assert len(deploy_commands) == 6
+    assert all("--yes" in command for command in deploy_commands)
+
+    script_text = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in sorted((REPO_ROOT / "scripts").rglob("*.py"))
+    )
+    shipped_commands = _destroy_instance_commands(script_text + "\n" + read("README.md"))
+    assert len(shipped_commands) == 8
+    assert all("--yes" in command for command in shipped_commands)
+
+    skill_text = "\n".join(
+        path.read_text(encoding="utf-8")
+        for path in sorted((REPO_ROOT / "skills").rglob("*.md"))
+    )
+    skill_commands = _destroy_instance_commands(skill_text)
+    assert len(skill_commands) == 3
+    assert all("--yes" in command for command in skill_commands)

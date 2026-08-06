@@ -208,7 +208,7 @@ def test_unexpected_post_creation_exception_warns_instance_is_still_billing(
     captured = capsys.readouterr()
     output = captured.out + captured.err
     assert "still running and still billing" in output
-    assert "destroy.py --instance 12345678" in output
+    assert "destroy.py --instance 12345678 --yes" in output
 
 
 def test_wait_for_running_survives_transient_api_error():
@@ -272,7 +272,7 @@ def test_existing_label_refuses_before_creating(monkeypatch, capsys):
     assert "87654321" in output
     assert "running" in output
     assert "$0.340/hr" in output
-    assert "destroy.py --instance 87654321" in output
+    assert "destroy.py --instance 87654321 --yes" in output
     assert "different --label" in output
 
 

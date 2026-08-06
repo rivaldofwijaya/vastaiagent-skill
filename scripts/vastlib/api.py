@@ -18,6 +18,7 @@ import urllib.request
 from pathlib import Path
 
 from vastlib import sizing
+from vastlib.redaction import redact
 
 DEFAULT_BASE_URL = "https://console.vast.ai"
 API_KEY_ENV = "VASTAI_API_KEY"
@@ -210,21 +211,26 @@ class VastClient:
                 raw = response.read().decode("utf-8")
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
-            message = "{} {} -> HTTP {}: {}".format(method, path, exc.code, detail.strip())
+            safe_detail = redact(detail, self.api_key)
+            message = "{} {} -> HTTP {}: {}".format(
+                method, path, exc.code, safe_detail.strip())
             if exc.code in (401, 403):
-                raise AuthError(message, status=exc.code, body=detail)
-            raise ApiError(message, status=exc.code, body=detail)
+                raise AuthError(message, status=exc.code, body=safe_detail)
+            raise ApiError(message, status=exc.code, body=safe_detail)
         except urllib.error.URLError as exc:
             reason = exc.reason
             if isinstance(reason, ssl.SSLError):
-                raise TlsError(tls_remediation(), body=str(reason))
-            raise ApiError("{} {} -> connection failed: {}".format(method, path, reason))
+                raise TlsError(
+                    tls_remediation(), body=redact(str(reason), self.api_key))
+            raise ApiError("{} {} -> connection failed: {}".format(
+                method, path, redact(reason, self.api_key)))
         if not raw.strip():
             return {}
         try:
             return json.loads(raw)
         except ValueError:
-            raise ApiError("{} {} -> response was not JSON: {}".format(method, path, raw[:400]))
+            raise ApiError("{} {} -> response was not JSON: {}".format(
+                method, path, redact(raw, self.api_key)[:400]))
 
     def current_user(self):
         return self._request("GET", "/api/v0/users/current")
@@ -242,7 +248,8 @@ class VastClient:
         if instance_id is None:
             raise ApiError(
                 "instance creation response had no `new_contract` field (the instance id "
-                "is returned as `new_contract`, not `id`): {}".format(json.dumps(payload)[:400])
+                "is returned as `new_contract`, not `id`): {}".format(
+                    redact(json.dumps(payload), self.api_key)[:400])
             )
         return int(instance_id)
 

@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 from vastlib import api, console, paths
+from vastlib.redaction import redact
 
 HOURS_PER_DAY = 24
 DAYS_PER_MONTH = 30
@@ -133,7 +134,7 @@ def main(argv=None):
             client, plan, limit=options.limit,
             allow_relaxations=not options.no_relaxations)
     except api.ApiError as exc:
-        console.error(str(exc))
+        console.error(redact(str(exc), key))
         return 1
 
     if options.json:

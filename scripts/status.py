@@ -419,7 +419,7 @@ def render_list(result, rollup, warnings, now):
             lines.append("  ⚠ {}".format(warning["message"]))
 
     if result["rows"]:
-        lines.append("\nTo tear one down: destroy.py --instance <id>")
+        lines.append("\nTo tear one down: destroy.py --instance <id> --yes")
     return _redact("\n".join(lines), *_row_secrets(result["rows"]))
 
 

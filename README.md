@@ -60,7 +60,8 @@ Use the Python 3.9+ interpreter available on your platform if its command is not
 | **Any other harness** | If it can read a markdown file and run a shell command, it can use this bundle. Point it at `skills/` (three `SKILL.md` files) or at `AGENTS.md` (a short index of the three). No harness-specific step is required. |
 
 If a harness needs something extra, that adapter belongs under `adapters/` and is additive.
-Nothing under `skills/` or `scripts/` references any harness.
+The bundle contains no harness-specific identifiers or tool names. Third-party client tools
+named in connect recipes are examples, not dependencies.
 
 `VASTAI_LLM_ROOT` is supported as an **optional** override for unusual installs (a
 system-wide or read-only deployment where the skill file has been relocated away from the
@@ -87,6 +88,26 @@ rollups, budget and idle warnings (warnings only — nothing is ever destroyed a
 container logs, connect recipes for common clients, and teardown with remote-state
 confirmation.
 
+## Shipped command-line tools
+
+The bundle ships these seven standard-library CLIs:
+
+| CLI | Purpose |
+|---|---|
+| `scripts/preflight.py` | Check interpreter, credentials, live authentication, balance, and state setup. |
+| `scripts/size_model.py` | Read a model configuration and write a sizing/deploy plan. |
+| `scripts/find_offers.py` | Search and rank live rentable vast.ai offers for a plan. |
+| `scripts/verify_endpoint.py` | Verify endpoint health, completion behavior, and measurements. |
+| `scripts/deploy.py` | Create, register, wait for, and verify a billable deployment. |
+| `scripts/status.py` | Reconcile deployments, costs, live status, warnings, and connection details. |
+| `scripts/destroy.py` | Preview and explicitly confirm teardown of billable deployments. |
+
+## Skills
+
+The three portable skills are `llm-sizing`, `vastai-deploy`, and `vastai-manage`; their entry
+points are `skills/llm-sizing/SKILL.md`, `skills/vastai-deploy/SKILL.md`, and
+`skills/vastai-manage/SKILL.md`.
+
 ## State and secrets
 
 State lives in `$VASTAI_LLM_HOME`, defaulting to `~/.vastai-llm/`. It holds the deployment
@@ -105,8 +126,9 @@ TLS verification is never disabled for the HTTPS API clients. A missing or unusa
 fails with remediation; the connection is never downgraded. The vast.ai account API key is
 sent in the REST `Authorization` header. The generated endpoint API key is passed to the
 container through its stack-specific environment variable (`VLLM_API_KEY`, `SGLANG_API_KEY`,
-or `LLAMA_API_KEY`), never on the server command line. Known secrets are redacted from CLI
-output, and the endpoint bearer key is not printed by reports or management commands.
+or `LLAMA_API_KEY`), never on the server command line. The endpoint bearer token and the
+vast.ai API key are redacted from CLI output and JSON. The endpoint bearer key is not printed
+by reports or management commands.
 
 Deployed endpoints are exposed over vast.ai's mapped public port, which is **plain HTTP**. The
 generated API key controls access, but traffic is unencrypted and the port is reachable from
@@ -126,7 +148,7 @@ create anything. It refuses a duplicate non-destroyed `--label` unless `--force`
 Use `--force` only after deliberately approving the second billing instance.
 
 If endpoint verification fails, the instance remains running and billing. Destroy it with
-`destroy.py --instance <id>` after reviewing the failure. `status.py` exits non-zero on
+`destroy.py --instance <id> --yes` after reviewing the failure. `status.py` exits non-zero on
 integrity warnings such as missing registry rows for live instances, unidentifiable live
 instances, or leftover deployment breadcrumbs; budget and idle warnings are informational.
 A stopped instance is **not** a destroyed instance: it still exists and may still incur

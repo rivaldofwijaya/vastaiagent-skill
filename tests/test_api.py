@@ -77,14 +77,18 @@ def test_auth_error_raised_on_401():
         client([error]).current_user()
 
 
-def test_api_error_surfaces_body_verbatim():
+def test_api_error_redacts_api_key_in_response_body():
+    secret = "SECRET-API-KEY-123456"
     error = urllib.error.HTTPError(
         "https://console.vast.ai/api/v0/asks/111/", 422, "Unprocessable", {},
-        io.BytesIO(b'{"error": "offer no longer rentable"}'),
+        io.BytesIO(
+            ('{"error": "offer no longer rentable", "key": "' + secret + '"}').encode("utf-8")
+        ),
     )
     with pytest.raises(api.ApiError) as excinfo:
-        client([error]).create_instance(111, {"image": "x"})
+        api.VastClient(secret, opener=FakeOpener([error])).create_instance(111, {"image": "x"})
     assert "offer no longer rentable" in str(excinfo.value)
+    assert secret not in str(excinfo.value)
 
 
 def test_tls_failure_reports_remediation_and_never_downgrades():

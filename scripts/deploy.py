@@ -91,7 +91,7 @@ def _emit_duplicate_label_refusal(row, label, secrets_to_hide):
     rate = _format_rate(row.get("dph_total"), secrets_to_hide)
     console.error(_redact(
         "label {!r} already has a non-destroyed instance: id {}, status {}, rate {}. "
-        "Destroy it first with destroy.py --instance {}, or choose a different --label. "
+        "Destroy it first with destroy.py --instance {} --yes, or choose a different --label. "
         "Use --force only when you intentionally want a second billing instance."
         .format(label, instance_id, status, rate, instance_id),
         *secrets_to_hide))
@@ -149,7 +149,7 @@ def create(client, plan, offer, api_key, hf_token, label):
             "check status.py or the vast.ai console.".format(breadcrumb.name)
         )
         console.emit(_redact(
-            "Destroy this billing instance by hand: destroy.py --instance {}".format(
+            "Destroy this billing instance by hand: destroy.py --instance {} --yes".format(
                 instance_id), *creation_secrets))
         raise RuntimeError(
             "instance {} was created but its breadcrumb could not record the instance id: "
@@ -183,7 +183,7 @@ def create(client, plan, offer, api_key, hf_token, label):
             "check status.py or the vast.ai console.".format(breadcrumb.name)
         )
         console.emit(_redact(
-            "Destroy this billing instance by hand: destroy.py --instance {}".format(
+            "Destroy this billing instance by hand: destroy.py --instance {} --yes".format(
                 instance_id), *creation_secrets))
         raise RuntimeError(
             "instance {} was created but registry registration failed: {}".format(
@@ -308,7 +308,7 @@ def render_report(row, verification, plan, secrets_to_hide=()):
     lines.append(
         "\nThis instance bills at ${:.3f}/hr until you destroy it:".format(
             float(row["dph_total"])))
-    lines.append("  destroy.py --instance {}".format(row["instance_id"]))
+    lines.append("  destroy.py --instance {} --yes".format(row["instance_id"]))
     return _redact("\n".join(lines), *secrets_to_hide)
 
 
@@ -350,7 +350,7 @@ def _emit_instance_failure(client, instance_id, detail, secrets_to_hide, still_r
                      "billing. Destroy it with:")
     else:
         console.emit("The instance is registered and still billing. Destroy it with:")
-    console.emit(_redact("  destroy.py --instance {}".format(instance_id),
+    console.emit(_redact("  destroy.py --instance {} --yes".format(instance_id),
                          *secrets_to_hide))
 
 
@@ -441,7 +441,7 @@ def _post_creation(client, instance_id, plan, timeout_s, json_output, generated_
             console.error("DEPLOYMENT VERIFICATION FAILED")
             console.emit(_redact(verify_endpoint.render(verification), *secrets_to_hide))
             console.emit("The instance is still running and still billing. Destroy it with:")
-            console.emit(_redact("  destroy.py --instance {}".format(instance_id),
+            console.emit(_redact("  destroy.py --instance {} --yes".format(instance_id),
                                  *secrets_to_hide))
             if json_output:
                 payload = {"row": _public_row(row), "verification": verification}

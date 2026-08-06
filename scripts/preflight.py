@@ -9,6 +9,7 @@ import json
 import sys
 
 from vastlib import api, console, paths
+from vastlib.redaction import redact
 
 MIN_PYTHON = (3, 9)
 
@@ -66,20 +67,23 @@ def check_state_dir():
 
 
 def check_auth(client):
+    api_key = getattr(client, "api_key", None) or api.load_api_key()
     try:
         user = client.current_user()
     except api.TlsError as exc:
-        return _result("auth", False, str(exc), api.tls_remediation())
+        return _result("auth", False, redact(str(exc), api_key), api.tls_remediation())
     except api.AuthError as exc:
         return _result(
-            "auth", False, "vast.ai rejected the API key: {}".format(exc),
+            "auth", False, "vast.ai rejected the API key: {}".format(
+                redact(str(exc), api_key)),
             "The key is present but not valid. Re-copy it from "
             "https://cloud.vast.ai/account/ and set it again:\n"
             + env_set_command("VASTAI_API_KEY", "<your-key>"),
         )
     except api.ApiError as exc:
         return _result(
-            "auth", False, "could not reach the vast.ai API: {}".format(exc),
+            "auth", False, "could not reach the vast.ai API: {}".format(
+                redact(str(exc), api_key)),
             "Check network connectivity. If you are behind a proxy, set HTTPS_PROXY:\n"
             + env_set_command("HTTPS_PROXY", "http://proxy:8080"),
         )
