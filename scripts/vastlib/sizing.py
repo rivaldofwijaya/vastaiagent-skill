@@ -1,0 +1,193 @@
+"""Pure VRAM and throughput math.
+
+All quantities are bytes. Conversion to GB (10^9) or GiB (2^30) happens only at
+display time and the unit is always named, because "16 GB" and "16 GiB" differ by
+7% and that is the width of a fit/no-fit decision.
+
+The GPU catalog holds slow-moving hardware facts only. Prices never appear here;
+they come from a live offer search.
+"""
+
+from dataclasses import dataclass
+
+BYTES_PER_GB = 1_000_000_000
+BYTES_PER_GIB = 1024 ** 3
+
+BYTES_PER_PARAM = {
+    "fp32": 4.0,
+    "bf16": 2.0,
+    "fp16": 2.0,
+    "fp8": 1.0,
+    "int8": 1.0,
+    "awq-int4": 0.5,
+    "gptq-int4": 0.5,
+    "gguf-q4_k_m": 0.55,
+}
+
+# Extra bytes vLLM/SGLang reserve beyond weights and KV: CUDA graphs, NCCL buffers,
+# the framework's own allocations. Deliberately generous - underestimating here is
+# what produces a startup OOM ten minutes into a weight download.
+FRAMEWORK_FIXED_BYTES = {
+    "vllm": 2 * BYTES_PER_GIB,
+    "sglang": 2 * BYTES_PER_GIB,
+    "llamacpp": 1 * BYTES_PER_GIB,
+}
+CUDA_GRAPH_RESERVE_BYTES = 1 * BYTES_PER_GIB
+
+
+@dataclass(frozen=True)
+class Gpu:
+    name: str
+    vram_bytes: int
+    bandwidth_bytes_s: int
+    supports_fp8: bool
+    arch: str
+
+
+def _gib(count):
+    return int(count * BYTES_PER_GIB)
+
+
+def _gb_s(count):
+    return int(count * BYTES_PER_GB)
+
+
+GPU_CATALOG = {
+    "RTX_3090": Gpu("RTX 3090", _gib(24), _gb_s(936), False, "Ampere"),
+    "RTX_4090": Gpu("RTX 4090", _gib(24), _gb_s(1008), True, "Ada"),
+    "RTX_5090": Gpu("RTX 5090", _gib(32), _gb_s(1792), True, "Blackwell"),
+    "RTX_A6000": Gpu("RTX A6000", _gib(48), _gb_s(768), False, "Ampere"),
+    "L40S": Gpu("L40S", _gib(48), _gb_s(864), True, "Ada"),
+    "A100_40GB": Gpu("A100 PCIE", _gib(40), _gb_s(1555), False, "Ampere"),
+    "A100_80GB": Gpu("A100 SXM4", _gib(80), _gb_s(2039), False, "Ampere"),
+    "H100_80GB": Gpu("H100 SXM", _gib(80), _gb_s(3350), True, "Hopper"),
+    "H200": Gpu("H200", _gib(141), _gb_s(4800), True, "Hopper"),
+}
+
+MAX_TENSOR_PARALLEL = 8
+
+
+def gb(byte_count):
+    """Bytes -> decimal gigabytes (10^9), the unit vendors quote model sizes in."""
+    return byte_count / BYTES_PER_GB
+
+
+def gib(byte_count):
+    """Bytes -> binary gibibytes (2^30), the unit VRAM is quoted in."""
+    return byte_count / BYTES_PER_GIB
+
+
+def weights_bytes(param_count, quant):
+    if quant not in BYTES_PER_PARAM:
+        raise ValueError(
+            "unknown quantization {!r}; known: {}".format(
+                quant, ", ".join(sorted(BYTES_PER_PARAM))
+            )
+        )
+    return int(param_count * BYTES_PER_PARAM[quant])
+
+
+def kv_cache_bytes(geometry, context, concurrency, kv_dtype_bytes=2.0):
+    """2 (K and V) * layers * kv_heads * head_dim * dtype * context * concurrency.
+
+    Reads num_key_value_heads, so GQA and MLA models are not overestimated as MHA.
+    """
+    return int(
+        2
+        * geometry.num_layers
+        * geometry.num_key_value_heads
+        * geometry.head_dim
+        * kv_dtype_bytes
+        * context
+        * concurrency
+    )
+
+
+def overhead_bytes(geometry, concurrency, stack):
+    """Activations + CUDA graph reserve + framework fixed allocation."""
+    activations = int(2 * concurrency * geometry.hidden_size * geometry.num_layers * 2)
+    fixed = FRAMEWORK_FIXED_BYTES.get(stack, FRAMEWORK_FIXED_BYTES["vllm"])
+    return activations + CUDA_GRAPH_RESERVE_BYTES + fixed
+
+
+def total_required_bytes(geometry, quant, context, concurrency, stack):
+    kv_dtype_bytes = 1.0 if quant in ("fp8", "int8") else 2.0
+    weights = weights_bytes(geometry.param_count, quant)
+    cache = kv_cache_bytes(geometry, context, concurrency, kv_dtype_bytes)
+    overhead = overhead_bytes(geometry, concurrency, stack)
+    return {
+        "weights": weights,
+        "kv_cache": cache,
+        "overhead": overhead,
+        "total": weights + cache + overhead,
+        "kv_dtype_bytes": kv_dtype_bytes,
+    }
+
+
+def tp_is_valid(geometry, tp):
+    """Tensor parallelism requires both head counts to divide evenly."""
+    if tp < 1 or tp > MAX_TENSOR_PARALLEL:
+        return False
+    if tp & (tp - 1) != 0:
+        return False
+    return geometry.num_attention_heads % tp == 0 and geometry.num_key_value_heads % tp == 0
+
+
+def viable_configs(geometry, quant, context, concurrency, stack):
+    """Every (gpu, count) pair that fits, cheapest-to-satisfy first by total VRAM."""
+    breakdown = total_required_bytes(geometry, quant, context, concurrency, stack)
+    required = breakdown["total"]
+    results = []
+    for key, gpu in GPU_CATALOG.items():
+        if quant == "fp8" and not gpu.supports_fp8:
+            continue
+        for count in (1, 2, 4, 8):
+            if not tp_is_valid(geometry, count):
+                continue
+            available = gpu.vram_bytes * count
+            if required > available:
+                continue
+            results.append({
+                "gpu_key": key,
+                "gpu_name": gpu.name,
+                "num_gpus": count,
+                "vram_bytes_total": available,
+                "required_bytes": required,
+                "headroom_bytes": available - required,
+                "utilization": required / available,
+                "breakdown": breakdown,
+            })
+            break  # smallest count that fits for this card
+    results.sort(key=lambda item: (item["vram_bytes_total"], item["num_gpus"]))
+    return results
+
+
+def decode_tokens_per_second(geometry, quant, gpu, num_gpus, concurrency):
+    """Decode-throughput estimate from memory bandwidth.
+
+    Decoding one token reads the whole weight set once, so tokens/s is roughly
+    bandwidth / weight bytes. Real systems land below this; batching amortises the
+    read across concurrent streams. Always returned with its error band - this is
+    an estimate and must be labelled as one wherever it is shown.
+    """
+    weights = weights_bytes(geometry.param_count, quant)
+    total_bandwidth = gpu.bandwidth_bytes_s * num_gpus
+    efficiency = 0.75 if num_gpus == 1 else 0.65  # TP adds cross-GPU synchronisation
+    per_stream = (total_bandwidth / max(weights, 1)) * efficiency
+    batch_gain = min(concurrency, 32) ** 0.6
+    aggregate = per_stream * batch_gain
+    per_stream_batched = aggregate / max(concurrency, 1)
+    return {
+        "per_stream": round(max(per_stream_batched, per_stream / max(concurrency, 1)), 1),
+        "aggregate": round(aggregate, 1),
+        "basis": "bandwidth-bound: {:.0f} GB/s / {:.1f} GB weights, {:.0f}% efficiency".format(
+            gb(total_bandwidth), gb(weights), efficiency * 100
+        ),
+        "error_band": "+/-30%",
+    }
+
+
+def recommended_disk_gb(param_count, quant):
+    """Weights plus room for the download, the image, and the HF cache copy."""
+    weights_gb = gb(weights_bytes(param_count, quant))
+    return int(max(30, weights_gb * 2 + 20))
