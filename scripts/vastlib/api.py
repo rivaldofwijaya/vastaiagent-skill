@@ -37,7 +37,7 @@ class TlsError(ApiError):
     pass
 
 
-def _tls_remediation():
+def tls_remediation():
     if sys.platform == "darwin":
         return (
             "TLS certificate verification failed and this interpreter has no usable CA "
@@ -170,7 +170,7 @@ class VastClient:
         except urllib.error.URLError as exc:
             reason = exc.reason
             if isinstance(reason, ssl.SSLError):
-                raise TlsError(_tls_remediation(), body=str(reason))
+                raise TlsError(tls_remediation(), body=str(reason))
             raise ApiError("{} {} -> connection failed: {}".format(method, path, reason))
         if not raw.strip():
             return {}

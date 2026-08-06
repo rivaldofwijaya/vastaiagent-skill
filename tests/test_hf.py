@@ -1,6 +1,7 @@
 import pytest
 
 from fixtures import load
+from vastlib import api
 from vastlib import hf
 
 
@@ -82,6 +83,30 @@ def test_gated_model_401_reports_hf_token(monkeypatch):
     message = str(excinfo.value)
     assert "HF_TOKEN" in message
     assert "gated" in message.lower() or "access" in message.lower()
+
+
+def test_tls_failure_reports_exact_remediation_and_never_downgrades():
+    import ssl
+    import urllib.error
+
+    class Opener:
+        def open(self, request, timeout=None):
+            raise urllib.error.URLError(
+                ssl.SSLCertVerificationError("unable to get local issuer")
+            )
+
+    with pytest.raises(api.TlsError) as excinfo:
+        hf.fetch_geometry(
+            "meta-llama/Llama-3.1-8B-Instruct",
+            opener=Opener(),
+        )
+    message = str(excinfo.value)
+    assert "certificate" in message.lower()
+    assert (
+        "Install Certificates.command" in message
+        or "ca-certificates" in message
+    )
+    assert "NOT downgraded" in message
 
 
 def test_fetch_sends_bearer_token_when_provided():

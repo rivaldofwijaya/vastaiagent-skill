@@ -12,6 +12,8 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 
+from vastlib.api import TlsError, tls_remediation
+
 HF_BASE = "https://huggingface.co"
 DEFAULT_TIMEOUT = 30
 
@@ -152,10 +154,7 @@ def _fetch_json(opener, url, token, required):
         raise ModelInfoError("Hugging Face returned HTTP {} for {}".format(exc.code, url))
     except urllib.error.URLError as exc:
         if isinstance(exc.reason, ssl.SSLError):
-            raise ModelInfoError(
-                "TLS verification failed contacting Hugging Face: {}. The connection was "
-                "NOT downgraded; repair this interpreter's CA bundle.".format(exc.reason)
-            )
+            raise TlsError(tls_remediation())
         raise ModelInfoError("Could not reach Hugging Face: {}".format(exc.reason))
 
 
