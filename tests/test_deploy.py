@@ -610,6 +610,27 @@ def test_report_shows_measured_not_estimated_throughput():
     assert "measured" in text.lower()
 
 
+def test_report_suppresses_sizing_comparison_when_rate_is_unmeasurable():
+    """D15: never compare a None decode rate against the sizing estimate, and never
+    print a percentage derived from an invalid (too-short) sample. TTFT is a separate,
+    still-valid measurement and must still be printed."""
+    row = {"instance_id": 1, "public_ipaddr": "1.2.3.4", "external_port": 41234,
+           "api_key": "k", "model": "m", "dph_total": 0.34, "gpu_name": "RTX 4090",
+           "num_gpus": 1, "stack": "vllm", "label": "l", "created_at": 0}
+    verification = {"ok": True, "checks": [],
+                    "measured": {"tokens_per_second": None, "ttft_ms": 884.2,
+                                 "sample": "ready"},
+                    "estimate_delta": {"estimated": 55, "measured": None, "summary": None,
+                                       "skipped": True,
+                                       "reason": "the smoke completion sample was too "
+                                                "short to measure a decode rate"}}
+    text = deploy.render_report(row, verification, plan())
+    assert "884.2" in text
+    assert "skipped" in text.lower()
+    assert "%" not in text
+    assert "None tok/s" not in text
+
+
 def test_dry_run_main_creates_nothing(monkeypatch, tmp_path, capsys):
     from vastlib import paths
 

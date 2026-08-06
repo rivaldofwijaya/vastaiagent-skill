@@ -41,6 +41,26 @@ from vastlib.redaction import redact
 DEFAULT_TIMEOUT = 60
 PROMPT = "Reply with exactly: ready"
 
+# The smoke completion needs enough output to measure a steady-state decode rate, not
+# just prove the endpoint answers. 128-256 tokens is enough to smooth out first-chunk
+# jitter without being a gratuitously long (and billable) request.
+SMOKE_MAX_TOKENS = 200
+SMOKE_PROMPT = (
+    "In two or three short paragraphs, explain in plain language how a large language "
+    "model turns a prompt into a reply, one token at a time."
+)
+
+# Below this many completion tokens, a decode-rate figure is noise rather than a
+# measurement: a fixed per-request overhead (connection setup, first-token latency)
+# dominates the timing and swamps any real steady-state rate.
+MIN_DECODE_SAMPLE_TOKENS = 32
+
+# The context probe never asks the server to emit its entire context window as output —
+# that can never succeed (output tokens plus prompt must fit inside the window). This is
+# only used as a fallback proof-of-acceptance when the server does not advertise its
+# context window via /v1/models.
+CONTEXT_PROBE_TOKENS = 16
+
 
 class VerificationError(Exception):
     pass
@@ -96,13 +116,18 @@ def check_models(base_url, api_key, opener=None):
             "detail": "serving: {}".format(_redact(served, api_key))}
 
 
-def smoke_completion(base_url, api_key, model, opener=None, clock=None, max_tokens=32):
-    """Streaming completion, so time-to-first-token is a real measurement."""
+def smoke_completion(base_url, api_key, model, opener=None, clock=None,
+                     max_tokens=SMOKE_MAX_TOKENS):
+    """Streaming completion, so time-to-first-token is a real measurement.
+
+    Requests enough output (SMOKE_MAX_TOKENS) to measure a steady-state decode rate;
+    a two- or three-token reply is not a rate, it's noise.
+    """
     clock = clock or time.monotonic
     url = base_url.rstrip("/") + "/v1/chat/completions"
     body = {
         "model": model,
-        "messages": [{"role": "user", "content": PROMPT}],
+        "messages": [{"role": "user", "content": SMOKE_PROMPT}],
         "max_tokens": max_tokens,
         "stream": True,
         "stream_options": {"include_usage": True},
@@ -176,25 +201,72 @@ def smoke_completion(base_url, api_key, model, opener=None, clock=None, max_toke
         detail = "approximately {} tokens (counted as streamed chunks)".format(tokens)
     if not terminated:
         detail += "; stream ended without a completion marker"
+    if tokens < MIN_DECODE_SAMPLE_TOKENS:
+        tokens_per_second = None
+        detail += ("; sample too short to measure a decode rate ({} < {} tokens)"
+                  .format(tokens, MIN_DECODE_SAMPLE_TOKENS))
+    else:
+        tokens_per_second = round(tokens / decode_seconds, 1)
     return {
         "ok": bool(text) and terminated,
         "text": text,
         "ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None,
         "total_ms": round(total_ms, 1),
         "completion_tokens": tokens,
-        "tokens_per_second": round(tokens / decode_seconds, 1),
+        "tokens_per_second": tokens_per_second,
         "tokens_exact": tokens_exact,
         "detail": _redact(detail, api_key),
     }
 
 
-def probe_context_limit(base_url, api_key, model, requested_context, opener=None):
-    """Confirm a real completion for requested_context, not the true context ceiling."""
+def _advertised_context_length(payload, model):
+    """Best-effort read of a served model's advertised context window from /v1/models.
+
+    vLLM (and other OpenAI-compatible servers) expose this under different keys
+    depending on build. Check the obvious ones defensively; return None — never raise —
+    if nothing usable is found, so the caller can fall back to a probe.
+    """
+    if not isinstance(payload, dict):
+        return None
+    entries = payload.get("data")
+    if not isinstance(entries, list):
+        return None
+
+    def _positive_int(value):
+        return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("id") != model:
+            continue
+        for key in ("max_model_len", "context_length", "context_window"):
+            found = _positive_int(entry.get(key))
+            if found is not None:
+                return found
+        meta = entry.get("meta")
+        if isinstance(meta, dict):
+            found = _positive_int(meta.get("max_model_len"))
+            if found is not None:
+                return found
+        permission = entry.get("permission")
+        if isinstance(permission, list):
+            for perm in permission:
+                if isinstance(perm, dict):
+                    found = _positive_int(perm.get("max_model_len"))
+                    if found is not None:
+                        return found
+    return None
+
+
+def _context_probe_completion(base_url, api_key, model, opener=None):
+    """Send a SMALL max_tokens request, proving the server accepts a request at the
+    configured window without asking it to emit the entire window as output. Used only
+    when the server does not advertise its context length via /v1/models.
+    """
     url = base_url.rstrip("/") + "/v1/chat/completions"
     body = {
         "model": model,
         "messages": [{"role": "user", "content": PROMPT}],
-        "max_tokens": int(requested_context),
+        "max_tokens": CONTEXT_PROBE_TOKENS,
     }
     raw_body = ""
     try:
@@ -204,7 +276,8 @@ def probe_context_limit(base_url, api_key, model, requested_context, opener=None
     except urllib.error.HTTPError as exc:
         detail = _redact(exc.read().decode("utf-8", errors="replace"), api_key)
         return {"ok": False, "accepted_tokens": None,
-                "detail": "server rejected {} tokens: {}".format(requested_context, detail[:300])}
+                "detail": "server rejected a {}-token context probe: {}".format(
+                    CONTEXT_PROBE_TOKENS, detail[:300])}
     except urllib.error.URLError as exc:
         return {"ok": False, "accepted_tokens": None,
                 "detail": "could not reach {}: {}".format(
@@ -217,13 +290,13 @@ def probe_context_limit(base_url, api_key, model, requested_context, opener=None
     except ValueError:
         detail = _redact(raw_body, api_key)[:300]
         return {"ok": False, "accepted_tokens": None,
-                "detail": "server returned a non-JSON response for a {}-token request: {}".format(
-                    requested_context, detail)}
+                "detail": "server returned a non-JSON response for a {}-token context "
+                         "probe: {}".format(CONTEXT_PROBE_TOKENS, detail)}
 
     if not isinstance(payload, dict):
         return {"ok": False, "accepted_tokens": None,
-                "detail": "server returned no completion for a {}-token request".format(
-                    requested_context)}
+                "detail": "server returned no completion for a {}-token context "
+                         "probe".format(CONTEXT_PROBE_TOKENS)}
     if "error" in payload:
         error = payload["error"]
         if isinstance(error, dict):
@@ -233,13 +306,13 @@ def probe_context_limit(base_url, api_key, model, requested_context, opener=None
         else:
             error_message = str(error)
         return {"ok": False, "accepted_tokens": None,
-                "detail": "server returned an error for a {}-token request: {}".format(
-                    requested_context, _redact(str(error_message), api_key)[:300])}
+                "detail": "server returned an error for a {}-token context probe: {}".format(
+                    CONTEXT_PROBE_TOKENS, _redact(str(error_message), api_key)[:300])}
     choices = payload.get("choices")
     if not isinstance(choices, list) or not choices:
         return {"ok": False, "accepted_tokens": None,
-                "detail": "server returned no completion for a {}-token request".format(
-                    requested_context)}
+                "detail": "server returned no completion for a {}-token context "
+                         "probe".format(CONTEXT_PROBE_TOKENS)}
     choice = choices[0]
     content = None
     if isinstance(choice, dict):
@@ -251,28 +324,58 @@ def probe_context_limit(base_url, api_key, model, requested_context, opener=None
             if isinstance(delta, dict):
                 content = delta.get("content")
     if not isinstance(content, str) or not content.strip():
-        detail = "server returned a completion with no content for a {}-token request".format(
-            requested_context)
+        detail = "server returned a completion with no content for a {}-token context " \
+            "probe".format(CONTEXT_PROBE_TOKENS)
         return {"ok": False, "accepted_tokens": None,
                 "detail": _redact(detail, api_key)}
 
-    accepted_tokens = None
-    reported_field = None
-    usage = payload.get("usage")
-    if isinstance(usage, dict):
-        for field in ("completion_tokens", "total_tokens"):
-            value = usage.get(field)
-            if isinstance(value, int) and not isinstance(value, bool):
-                accepted_tokens = value
-                reported_field = field
-                break
-    if reported_field:
-        detail = "server reported {} {} for a {}-token request".format(
-            accepted_tokens, reported_field, requested_context)
-    else:
-        detail = "server did not reject a {}-token request".format(requested_context)
-    return {"ok": True, "accepted_tokens": accepted_tokens,
-            "detail": _redact(detail, api_key)}
+    detail = ("server accepted a {}-token completion probe; no advertised context "
+              "window was found in /v1/models, so the true window is unverified"
+              ).format(CONTEXT_PROBE_TOKENS)
+    return {"ok": True, "accepted_tokens": None, "detail": _redact(detail, api_key)}
+
+
+def probe_context_limit(base_url, api_key, model, requested_context, opener=None):
+    """Verify the served context window without requesting the whole window as output.
+
+    Output tokens plus prompt must fit inside the window, so requesting the entire
+    window as OUTPUT can never succeed against a correctly-configured server. Instead:
+    prefer the authoritative source (GET /v1/models' advertised max_model_len), and only
+    fall back to a small-max_tokens probe when the server does not advertise it.
+    """
+    models_url = base_url.rstrip("/") + "/v1/models"
+    raw_body = ""
+    try:
+        with _request(models_url, api_key, opener=opener, timeout=15) as response:
+            raw_body = response.read().decode("utf-8", errors="replace")
+            payload = json.loads(raw_body)
+    except urllib.error.HTTPError as exc:
+        detail = _redact(exc.read().decode("utf-8", errors="replace"), api_key)
+        return {"ok": False, "accepted_tokens": None,
+                "detail": "HTTP {} from /v1/models while probing context: {}".format(
+                    exc.code, detail[:200])}
+    except urllib.error.URLError as exc:
+        return {"ok": False, "accepted_tokens": None,
+                "detail": "could not reach {}: {}".format(
+                    models_url, _redact(str(exc.reason), api_key))}
+    except ssl.SSLError:
+        raise
+    except TRANSIENT_CONNECTION_ERRORS as exc:
+        return {"ok": False, "accepted_tokens": None,
+                "detail": _transient_connection_detail(exc)}
+    except ValueError:
+        payload = None
+
+    advertised = _advertised_context_length(payload, model)
+    if advertised is not None:
+        detail = "server advertises a {}-token context window (from /v1/models)".format(
+            advertised)
+        if int(requested_context) != advertised:
+            detail += "; the plan requested {} tokens for this deployment — mismatch".format(
+                requested_context)
+        return {"ok": True, "accepted_tokens": advertised, "detail": _redact(detail, api_key)}
+
+    return _context_probe_completion(base_url, api_key, model, opener=opener)
 
 
 def verify(base_url, api_key, model, expected=None, opener=None, clock=None,
@@ -312,15 +415,30 @@ def verify(base_url, api_key, model, expected=None, opener=None, clock=None,
 
     delta = None
     if expected and expected.get("decode_tok_s_per_stream"):
-        estimated = float(expected["decode_tok_s_per_stream"])
-        actual = float(measured["tokens_per_second"] or 0.0)
-        difference = ((actual - estimated) / estimated * 100) if estimated else 0.0
-        delta = {
-            "estimated": expected["decode_tok_s_per_stream"],
-            "measured": measured["tokens_per_second"],
-            "summary": "measured {:.1f} tok/s vs estimated {:.1f} tok/s ({:+.0f}%)".format(
-                actual, estimated, difference),
-        }
+        measured_rate = measured["tokens_per_second"]
+        if measured_rate is None:
+            # D15: a rate computed from too short a sample is noise, not a measurement.
+            # Comparing it against the sizing estimate would wrongly implicate sizing.py,
+            # so the comparison is skipped rather than printed with a fabricated number.
+            delta = {
+                "estimated": expected["decode_tok_s_per_stream"],
+                "measured": None,
+                "summary": None,
+                "skipped": True,
+                "reason": "the smoke completion sample was too short to measure a "
+                         "decode rate",
+            }
+        else:
+            estimated = float(expected["decode_tok_s_per_stream"])
+            actual = float(measured_rate)
+            difference = ((actual - estimated) / estimated * 100) if estimated else 0.0
+            delta = {
+                "estimated": expected["decode_tok_s_per_stream"],
+                "measured": measured_rate,
+                "summary": "measured {:.1f} tok/s vs estimated {:.1f} tok/s ({:+.0f}%)".format(
+                    actual, estimated, difference),
+                "skipped": False,
+            }
 
     return {
         "ok": all(check["ok"] for check in checks),
@@ -337,12 +455,20 @@ def render(result):
         lines.append("{} {}: {}".format(marker, check["name"], check["detail"]))
     measured = result.get("measured") or {}
     if measured:
+        rate = measured.get("tokens_per_second")
+        rate_text = "{} tok/s".format(rate) if rate is not None else \
+            "unmeasurable (sample too short)"
         lines.append("\nMeasured against the live endpoint just now:")
         lines.append("  time to first token: {} ms".format(measured.get("ttft_ms")))
-        lines.append("  decode rate:         {} tok/s".format(measured.get("tokens_per_second")))
+        lines.append("  decode rate:         {}".format(rate_text))
         lines.append("  sample reply:        {!r}".format(measured.get("sample")))
-    if result.get("estimate_delta"):
-        lines.append("\nSizing model check: {}".format(result["estimate_delta"]["summary"]))
+    delta = result.get("estimate_delta")
+    if delta:
+        if delta.get("skipped"):
+            lines.append("\nSizing model check: skipped — {}".format(
+                delta.get("reason", "measurement unavailable")))
+        else:
+            lines.append("\nSizing model check: {}".format(delta["summary"]))
     return "\n".join(lines)
 
 

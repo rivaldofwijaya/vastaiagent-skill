@@ -7,6 +7,10 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 MODEL_ID = "meta-llama/Llama-3.1-8B-Instruct"
 API_KEY = "sk-test-key"
 
+# Enough words to clear verify_endpoint.MIN_DECODE_SAMPLE_TOKENS, so the default smoke
+# completion produces a measurable decode rate rather than a too-short sample.
+DEFAULT_STREAM_WORDS = ["Hello", " from", " the", " mock", " server", "."] + [" more"] * 40
+
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
@@ -34,11 +38,13 @@ class Handler(BaseHTTPRequestHandler):
             if self.server.mode == "echo_key_error":
                 self._send(500, {"error": "Authorization: Bearer {}".format(self.server.api_key)})
                 return
-            self._send(200, {
-                "object": "list",
-                "data": [{"id": model_id, "object": "model"}
-                         for model_id in self.server.model_ids],
-            })
+            entries = []
+            for model_id in self.server.model_ids:
+                entry = {"id": model_id, "object": "model"}
+                if self.server.context_length is not None:
+                    entry["max_model_len"] = self.server.context_length
+                entries.append(entry)
+            self._send(200, {"object": "list", "data": entries})
             return
         self._send(404, {"error": "not found"})
 
@@ -48,6 +54,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         length = int(self.headers.get("Content-Length", "0"))
         request = json.loads(self.rfile.read(length).decode("utf-8"))
+        self.server.received_requests.append(request)
 
         if request.get("max_tokens", 16) > 32768:
             self._send(400, {"error": {"message": "maximum context length is 32768 tokens"}})
@@ -57,9 +64,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            words = ["Hello", " from", " the", " mock", " server", "."]
+            words = DEFAULT_STREAM_WORDS
             if self.server.mode == "echo_key_stream":
                 words = ["Hello ", self.server.api_key]
+            elif self.server.mode == "short_stream":
+                words = ["Hello", " from", " the", " mock", " server", "."]
             for word in words:
                 chunk = {"choices": [{"delta": {"content": word}, "index": 0}]}
                 self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode("utf-8"))
@@ -67,7 +76,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.server.mode != "no_usage":
                 usage_chunk = {
                     "choices": [],
-                    "usage": {"prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18},
+                    "usage": {"prompt_tokens": 12, "completion_tokens": len(words),
+                             "total_tokens": 12 + len(words)},
                 }
                 self.wfile.write(("data: " + json.dumps(usage_chunk) + "\n\n").encode("utf-8"))
                 self.wfile.flush()
@@ -113,13 +123,17 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class MockServer:
-    def __init__(self, mode=None, model_ids=None, api_key=API_KEY):
+    def __init__(self, mode=None, model_ids=None, api_key=API_KEY, context_length=32768):
         self.httpd = HTTPServer(("127.0.0.1", 0), Handler)
         self.httpd.mode = mode
         if model_ids is None and mode == "blank_models":
             model_ids = [""]
         self.httpd.model_ids = [MODEL_ID] if model_ids is None else model_ids
         self.httpd.api_key = api_key
+        # None means "server does not advertise its context window" — forces callers
+        # of probe_context_limit down the small-max_tokens fallback path.
+        self.httpd.context_length = context_length
+        self.httpd.received_requests = []
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
 
     @property

@@ -1,6 +1,8 @@
 import http.client
+import json
 import socket
 import ssl
+import urllib.error
 
 import pytest
 
@@ -22,6 +24,63 @@ class RaisingOpener:
 
     def open(self, request, timeout=None):
         raise self._exc
+
+
+class FakeResponse:
+    """A canned HTTP response, no sockets involved."""
+
+    def __init__(self, body):
+        self._body = body if isinstance(body, bytes) else json.dumps(body).encode("utf-8")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def read(self):
+        return self._body
+
+
+class ScriptedOpener:
+    """Returns one canned response (or raises one canned exception) per call, in
+    order — no sockets involved. Records every request body it was given."""
+
+    def __init__(self, responses):
+        self._responses = list(responses)
+        self.sent_bodies = []
+
+    def open(self, request, timeout=None):
+        data = request.data
+        if data is not None:
+            self.sent_bodies.append(json.loads(data.decode("utf-8")))
+        response = self._responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+
+class _StreamResponse:
+    """A canned streaming (SSE) HTTP response, no sockets involved."""
+
+    def __init__(self, lines):
+        self._lines = list(lines)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def __iter__(self):
+        return iter(self._lines)
+
+
+def make_http_error(code, body):
+    import io
+    return urllib.error.HTTPError(
+        "http://stub", code, "error",
+        {}, io.BytesIO(json.dumps(body).encode("utf-8")))
 
 
 def test_models_endpoint_reports_the_served_model(server):
@@ -63,7 +122,7 @@ def test_smoke_completion_returns_text_and_measurements(server):
     assert result["ok"] is True
     assert "mock server" in result["text"].lower()
     assert result["ttft_ms"] >= 0
-    assert result["completion_tokens"] == 6
+    assert result["completion_tokens"] == 46
     assert result["tokens_exact"] is True
     assert result["tokens_per_second"] > 0
 
@@ -73,8 +132,57 @@ def test_smoke_completion_marks_chunk_count_as_approximate():
         result = verify_endpoint.smoke_completion(running.base_url, API_KEY, MODEL_ID)
     assert result["ok"] is True
     assert result["tokens_exact"] is False
-    assert result["completion_tokens"] == 6
+    assert result["completion_tokens"] == 46
     assert "counted as streamed chunks" in result["detail"]
+
+
+def test_smoke_completion_reports_none_when_sample_too_short():
+    """D15: a decode rate computed from a handful of tokens is noise, not a
+    measurement. Below MIN_DECODE_SAMPLE_TOKENS, refuse to report a rate."""
+    lines = [
+        b'data: {"choices":[{"delta":{"content":"Hi"},"index":0}]}\n\n',
+        b'data: {"choices":[],"usage":{"completion_tokens":5,"total_tokens":10}}\n\n',
+        b'data: [DONE]\n\n',
+    ]
+    opener = ScriptedOpener([_StreamResponse(lines)])
+    result = verify_endpoint.smoke_completion(
+        "http://stub", API_KEY, MODEL_ID, opener=opener)
+    assert result["tokens_per_second"] is None
+    assert result["completion_tokens"] == 5
+    assert "too short" in result["detail"].lower()
+
+
+def test_smoke_completion_reports_a_real_rate_when_enough_tokens_are_returned():
+    completion_tokens = 64
+    lines = [b'data: {"choices":[{"delta":{"content":"word "},"index":0}]}\n\n'] * 3
+    lines.append(
+        'data: {{"choices":[],"usage":{{"completion_tokens":{},"total_tokens":80}}}}\n\n'
+        .format(completion_tokens).encode("utf-8"))
+    lines.append(b'data: [DONE]\n\n')
+    opener = ScriptedOpener([_StreamResponse(lines)])
+    result = verify_endpoint.smoke_completion(
+        "http://stub", API_KEY, MODEL_ID, opener=opener)
+    assert result["tokens_per_second"] is not None
+    assert result["tokens_per_second"] > 0
+    assert result["completion_tokens"] == completion_tokens
+
+
+def test_ttft_still_reported_when_sample_too_short_for_rate():
+    lines = [
+        b'data: {"choices":[{"delta":{"content":"Hi"},"index":0}]}\n\n',
+        b'data: {"choices":[],"usage":{"completion_tokens":3,"total_tokens":8}}\n\n',
+        b'data: [DONE]\n\n',
+    ]
+    ticks = iter([100.0, 100.25, 100.4])  # start, first chunk, end
+
+    def clock():
+        return next(ticks)
+
+    opener = ScriptedOpener([_StreamResponse(lines)])
+    result = verify_endpoint.smoke_completion(
+        "http://stub", API_KEY, MODEL_ID, opener=opener, clock=clock)
+    assert result["ttft_ms"] == pytest.approx(250.0, abs=1.0)
+    assert result["tokens_per_second"] is None
 
 
 def test_ttft_is_measured_from_the_first_streamed_chunk(server):
@@ -109,27 +217,83 @@ def test_verify_rejects_a_truncated_stream():
     assert "stream ended without a completion marker" in completion["detail"]
 
 
-def test_context_probe_reports_the_servers_own_limit(server):
+def test_probe_context_limit_reads_advertised_window_from_models_payload():
+    """D14: prefer the authoritative source — /v1/models' advertised max_model_len —
+    rather than asking the server to emit its entire context window as output."""
+    models_body = {"object": "list", "data": [
+        {"id": MODEL_ID, "object": "model", "max_model_len": 32768},
+    ]}
+    opener = ScriptedOpener([FakeResponse(models_body)])
     result = verify_endpoint.probe_context_limit(
-        server.base_url, API_KEY, MODEL_ID, requested_context=200000)
-    assert result["ok"] is False
+        "http://stub", API_KEY, MODEL_ID, requested_context=32768, opener=opener)
+    assert result["ok"] is True
+    assert result["accepted_tokens"] == 32768
     assert "32768" in result["detail"]
+
+
+def test_probe_context_limit_falls_back_to_small_probe_without_advertised_window():
+    models_body = {"object": "list", "data": [{"id": MODEL_ID, "object": "model"}]}
+    completion_body = {
+        "choices": [{"message": {"role": "assistant", "content": "ready"},
+                     "finish_reason": "stop"}],
+    }
+    opener = ScriptedOpener([FakeResponse(models_body), FakeResponse(completion_body)])
+    result = verify_endpoint.probe_context_limit(
+        "http://stub", API_KEY, MODEL_ID, requested_context=8192, opener=opener)
+    assert result["ok"] is True
+    assert result["accepted_tokens"] is None
+    assert len(opener.sent_bodies) == 1
+    assert opener.sent_bodies[0]["max_tokens"] == verify_endpoint.CONTEXT_PROBE_TOKENS
+
+
+def test_probe_context_limit_never_sends_max_tokens_equal_to_the_requested_context():
+    models_body = {"object": "list", "data": [{"id": MODEL_ID, "object": "model"}]}
+    completion_body = {"choices": [{"message": {"content": "ready"}}]}
+    opener = ScriptedOpener([FakeResponse(models_body), FakeResponse(completion_body)])
+    verify_endpoint.probe_context_limit(
+        "http://stub", API_KEY, MODEL_ID, requested_context=8192, opener=opener)
+    assert all(body.get("max_tokens") != 8192 for body in opener.sent_bodies)
+
+
+def test_probe_context_limit_reports_a_mismatch_with_the_plans_requested_context():
+    models_body = {"object": "list", "data": [
+        {"id": MODEL_ID, "object": "model", "max_model_len": 32768},
+    ]}
+    opener = ScriptedOpener([FakeResponse(models_body)])
+    result = verify_endpoint.probe_context_limit(
+        "http://stub", API_KEY, MODEL_ID, requested_context=8192, opener=opener)
+    assert result["ok"] is True
+    assert "8192" in result["detail"]
+    assert "32768" in result["detail"]
+    assert "mismatch" in result["detail"].lower()
+
+
+def test_probe_context_limit_reports_no_mismatch_when_windows_agree():
+    models_body = {"object": "list", "data": [
+        {"id": MODEL_ID, "object": "model", "max_model_len": 32768},
+    ]}
+    opener = ScriptedOpener([FakeResponse(models_body)])
+    result = verify_endpoint.probe_context_limit(
+        "http://stub", API_KEY, MODEL_ID, requested_context=32768, opener=opener)
+    assert "mismatch" not in result["detail"].lower()
 
 
 def test_context_probe_passes_within_the_limit(server):
     result = verify_endpoint.probe_context_limit(
         server.base_url, API_KEY, MODEL_ID, requested_context=1024)
     assert result["ok"] is True
+    assert result["accepted_tokens"] == 32768
 
 
 def test_context_probe_accepts_the_advertised_boundary(server):
     result = verify_endpoint.probe_context_limit(
         server.base_url, API_KEY, MODEL_ID, requested_context=32768)
     assert result["ok"] is True
+    assert result["accepted_tokens"] == 32768
 
 
 def test_context_probe_rejects_a_200_error_body():
-    with MockServer(mode="context_error") as running:
+    with MockServer(mode="context_error", context_length=None) as running:
         result = verify_endpoint.probe_context_limit(
             running.base_url, API_KEY, MODEL_ID, requested_context=1024)
     assert result["ok"] is False
@@ -138,7 +302,7 @@ def test_context_probe_rejects_a_200_error_body():
 
 
 def test_context_probe_rejects_a_structurally_valid_but_empty_completion():
-    with MockServer(mode="empty_context_choice") as running:
+    with MockServer(mode="empty_context_choice", context_length=None) as running:
         result = verify_endpoint.probe_context_limit(
             running.base_url, API_KEY, MODEL_ID, requested_context=1024)
     assert result["ok"] is False
@@ -146,29 +310,23 @@ def test_context_probe_rejects_a_structurally_valid_but_empty_completion():
 
 
 def test_context_probe_rejects_a_completion_with_empty_content():
-    with MockServer(mode="empty_context_content") as running:
+    with MockServer(mode="empty_context_content", context_length=None) as running:
         result = verify_endpoint.probe_context_limit(
             running.base_url, API_KEY, MODEL_ID, requested_context=1024)
     assert result["ok"] is False
     assert "no content" in result["detail"]
 
 
-def test_context_probe_reports_server_usage_when_present():
-    with MockServer(mode="context_usage") as running:
+def test_context_probe_fallback_never_sends_the_full_requested_context():
+    with MockServer(context_length=None) as running:
         result = verify_endpoint.probe_context_limit(
-            running.base_url, API_KEY, MODEL_ID, requested_context=1024)
-    assert result["ok"] is True
-    assert result["accepted_tokens"] == 7
-    assert "server reported" in result["detail"]
-
-
-def test_context_probe_does_not_claim_a_limit_without_usage():
-    with MockServer(mode="context_no_usage") as running:
-        result = verify_endpoint.probe_context_limit(
-            running.base_url, API_KEY, MODEL_ID, requested_context=1024)
+            running.base_url, API_KEY, MODEL_ID, requested_context=8192)
     assert result["ok"] is True
     assert result["accepted_tokens"] is None
-    assert "did not reject" in result["detail"]
+    post_requests = [r for r in running.httpd.received_requests if "max_tokens" in r]
+    assert post_requests
+    assert all(r["max_tokens"] != 8192 for r in post_requests)
+    assert post_requests[-1]["max_tokens"] == verify_endpoint.CONTEXT_PROBE_TOKENS
 
 
 def test_served_model_ids_are_redacted():

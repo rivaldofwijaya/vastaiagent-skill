@@ -390,12 +390,19 @@ def render_report(row, verification, plan, secrets_to_hide=()):
         float(row["dph_total"]), float(row["dph_total"]) * HOURS_PER_DAY,
         float(row["dph_total"]) * HOURS_PER_DAY * DAYS_PER_MONTH))
     if measured:
+        rate = measured.get("tokens_per_second")
+        rate_text = "{} tok/s".format(rate) if rate is not None else \
+            "unmeasurable (sample too short)"
         lines.append("\nMeasured just now against this endpoint:")
         lines.append("  time to first token : {} ms".format(measured.get("ttft_ms")))
-        lines.append("  decode rate         : {} tok/s".format(measured.get("tokens_per_second")))
-    if (verification or {}).get("estimate_delta"):
-        lines.append("  vs sizing model     : {}".format(
-            verification["estimate_delta"]["summary"]))
+        lines.append("  decode rate         : {}".format(rate_text))
+    delta = (verification or {}).get("estimate_delta")
+    if delta:
+        if delta.get("skipped"):
+            lines.append("  vs sizing model     : skipped — {}".format(
+                delta.get("reason", "measurement unavailable")))
+        else:
+            lines.append("  vs sizing model     : {}".format(delta["summary"]))
 
     lines.append(
         "\nSECURITY: this endpoint is exposed over vast.ai's mapped public port, which is "
