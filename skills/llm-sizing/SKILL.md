@@ -1,6 +1,6 @@
 ---
 name: llm-sizing
-description: Use when a user asks which GPU or how much VRAM is needed to serve a specific LLM, or asks for the cheapest way to host a model at a given context length and concurrency. Reads the model's real config from Hugging Face, computes the memory and throughput math in a script, checks live vast.ai prices, and produces up to three costed options plus a deploy plan.
+description: Use when a user asks which GPU or how much VRAM is needed to serve a specific LLM, or asks for the cheapest way to host a model at a given context length and concurrency. Reads the model's real config from Hugging Face, computes the memory and throughput math in a script, renders up to three candidate configurations, checks live vast.ai prices for the recommended configuration, and produces a deploy plan.
 ---
 
 # LLM sizing consultation
@@ -83,7 +83,7 @@ default is the native maximum capped at 32768), `--concurrency` (default `4`),
 supported quantization values are `fp32`, `bf16`, `fp16`, `fp8`, `int8`, `awq-int4`,
 `gptq-int4`, and `gguf-q4_k_m`.
 
-## Step 3 — ground the options in live prices
+## Step 3 — ground the recommended configuration in live prices
 
 ```
 <PY> <BUNDLE>/scripts/find_offers.py --plan <short-name>
@@ -95,37 +95,49 @@ first ten). Add `--json` for the ranked result object, including `daily_usd`, `m
 and `over_budget` fields. Relaxations are on by default. Add `--no-relaxations` to search
 only the original requirements; this flag opts out of the fallback searches.
 
-If a configuration has no rentable offers, drop it or flag it — do not recommend it. When
-relaxations are enabled, the script tries halved context, fp8 quantization, and interruptible
-instances in that order, and reports the first relaxation that finds an offer. If no offer
-matches after every attempted relaxation, the script says so and exits non-zero. Successful
-text output states **“Ranked cheapest first”** and shows live hourly, daily, and monthly
-values. If the script applied a relaxation, tell the user which one and what it cost them.
+`find_offers.py` prices the recommended configuration recorded in `deploy-plan.json`: its
+`gpu.min_vram_gb` and `tensor_parallel` values are the requirements sent to the live API. It
+does not price every row rendered by the sizing report. If a configuration has no rentable
+offers, flag it — do not invent a price or availability claim. When relaxations are enabled,
+the script tries halved context, fp8 quantization, and interruptible instances in that order,
+and reports the first relaxation that finds an offer. If no offer matches after every
+attempted relaxation, the script says so and exits non-zero. Successful text output states
+**“Ranked cheapest first”** and shows live hourly, daily, and monthly values. If the script
+applied a relaxation, tell the user which one and what it cost them.
 
-## Step 4 — present the options
+To price a different candidate from the sizing report, re-run `size_model.py` with that
+candidate's parameters, such as a different `--quant` or `--context`, then run
+`find_offers.py` against the resulting plan. Those are supported sizing CLI flags; there is
+no separate offer-search flag for selecting a rendered candidate row.
+
+## Step 4 — present the candidate configurations
 
 Use the sizing report's labels: cheapest, best-value, and headroom. The report can contain
 fewer than three options when fewer viable GPU configurations exist. Sizing's “cheapest” is
-the smallest total-VRAM configuration that fits, not a rental-price claim; use the matching
-live offer to identify the cheapest rentable option. The sizing report prints one formula
-breakdown for its first option and per-option VRAM/used/throughput rows. Do not present that
-single breakdown as if it were independently rendered for every option.
+the smallest total-VRAM configuration that fits, not a rental-price claim. The sizing report
+prints one formula breakdown for its first option and per-option VRAM/used/throughput rows. Do
+not present that single breakdown as if it were independently rendered for every option.
 
-For each rentable option, combine the verified sizing values with a matching live offer:
-VRAM breakdown, live $/hr, projected daily and monthly cost, throughput estimate, and the
-tradeoff in one line. Then recommend one and say why. If there is no matching live offer,
-drop the option or flag it instead of inventing a price or availability claim.
+The sizing report renders up to three candidate configurations — cheapest, best-value, and
+headroom — so the user can compare memory headroom and estimated throughput. Present each
+candidate's VRAM, used/headroom, throughput estimate, and tradeoff. The recommended
+configuration is the one persisted in `deploy-plan.json`; show its live $/hr and projected
+daily/monthly cost from `find_offers.py`, then recommend it and say why. Do not describe the
+other rendered candidates as costed unless you have re-run sizing and offer search for one of
+them as described above.
 
 The plan file the script wrote is the input to the `vastai-deploy` skill. Name its path.
 
 ## Grounding rules — these are not negotiable
 
-1. **Never state a price, GPU model, or availability figure that did not come from a live API
-   response in this session.** GPU prices move weekly. If you did not run the offer search,
+1. **Never state a price, GPU model, or availability figure that did not come from a live API response
+   in this session.** GPU prices move weekly. If you did not run the offer search,
    you do not know the price.
-2. **Never state a parameter count, layer count, or head count that was not read from the
-   model's `config.json`** by the script. This is the difference between "fits on one card"
-   and "needs four".
+2. **Never state a parameter count recalled from memory.** The script reads it from the
+   repository's `model.safetensors.index.json` when that index is present, and falls back to a
+   geometry-derived estimate otherwise. The report names which source was used in
+   `param_count_source`. Layer count and head counts come from the repository's `config.json`.
+   If a required repository value is missing, report the script's failure instead of guessing.
 3. **Show the formula inputs** so the arithmetic can be audited. The script's report already
    does this; keep it in your answer.
 4. **Label every throughput and latency number an estimate**, with its basis and error band.
