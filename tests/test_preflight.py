@@ -117,6 +117,21 @@ def test_main_returns_nonzero_on_failure(monkeypatch, tmp_path, capsys):
     assert "VASTAI_API_KEY" in capsys.readouterr().out
 
 
+def test_json_output_does_not_leak_the_raw_user_object(monkeypatch, capsys):
+    monkeypatch.setenv("VASTAI_API_KEY", "k")
+    user = {
+        "email": "a@b.c",
+        "balance": 25.0,
+        "ssh_key": "SENTINEL-SHOULD-NOT-APPEAR",
+    }
+    monkeypatch.setattr(
+        preflight.api, "VastClient", lambda key: StubClient(user=user)
+    )
+
+    assert preflight.main(["--json"]) == 0
+    assert "SENTINEL-SHOULD-NOT-APPEAR" not in capsys.readouterr().out
+
+
 def test_env_set_command_covers_three_dialects():
     text = preflight.env_set_command("HF_TOKEN", "hf_xxx")
     assert "export HF_TOKEN=hf_xxx" in text

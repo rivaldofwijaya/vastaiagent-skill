@@ -116,11 +116,12 @@ def run_all(projected_usd=0.0, client=None):
 
     live_client = client or api.VastClient(api.load_api_key())
     auth = check_auth(live_client)
+    user = auth.pop("user", None)
     checks.append(auth)
     if not auth["ok"]:
         return {"ok": False, "checks": checks}
 
-    balance = check_balance(auth["user"], projected_usd)
+    balance = check_balance(user, projected_usd)
     checks.append(balance)
     return {"ok": balance["ok"], "checks": checks}
 
