@@ -22,6 +22,13 @@ class VerificationError(Exception):
     pass
 
 
+def _redact(text, api_key):
+    """Never echo a bearer token back to the user, even if the server does."""
+    if api_key and text:
+        text = text.replace(api_key, "***redacted***")
+    return text
+
+
 def _request(url, api_key, body=None, method="GET", opener=None, timeout=DEFAULT_TIMEOUT):
     headers = {"Authorization": "Bearer {}".format(api_key), "Accept": "application/json"}
     data = None
@@ -35,19 +42,31 @@ def _request(url, api_key, body=None, method="GET", opener=None, timeout=DEFAULT
 
 def check_models(base_url, api_key, opener=None):
     url = base_url.rstrip("/") + "/v1/models"
+    raw_body = ""
     try:
         with _request(url, api_key, opener=opener, timeout=15) as response:
-            payload = json.loads(response.read().decode("utf-8"))
+            raw_body = response.read().decode("utf-8", errors="replace")
+            payload = json.loads(raw_body)
     except urllib.error.HTTPError as exc:
+        detail = _redact(exc.read().decode("utf-8", errors="replace"), api_key)
         return {"ok": False, "models": [],
                 "detail": "HTTP {} from /v1/models: {}".format(
-                    exc.code, exc.read().decode("utf-8", errors="replace")[:200])}
+                    exc.code, detail[:200])}
     except urllib.error.URLError as exc:
         return {"ok": False, "models": [],
-                "detail": "could not reach {}: {}".format(url, exc.reason)}
-    models = [entry.get("id") for entry in payload.get("data", [])]
+                "detail": "could not reach {}: {}".format(
+                    url, _redact(str(exc.reason), api_key))}
+    except ValueError:
+        excerpt = _redact(raw_body, api_key)[:200]
+        return {"ok": False, "models": [],
+                "detail": "endpoint returned a non-JSON response: {}".format(excerpt)}
+    entries = payload.get("data", []) if isinstance(payload, dict) else []
+    entries = entries or []
+    models = [entry.get("id") for entry in entries
+              if isinstance(entry, dict) and entry.get("id")]
     return {"ok": bool(models), "models": models,
-            "detail": "serving: {}".format(", ".join(models) or "nothing")}
+            "detail": "serving: {}".format(
+                ", ".join(str(model_id) for model_id in models) or "nothing")}
 
 
 def smoke_completion(base_url, api_key, model, opener=None, clock=None, max_tokens=32):
@@ -59,11 +78,14 @@ def smoke_completion(base_url, api_key, model, opener=None, clock=None, max_toke
         "messages": [{"role": "user", "content": PROMPT}],
         "max_tokens": max_tokens,
         "stream": True,
+        "stream_options": {"include_usage": True},
         "temperature": 0.0,
     }
     started = clock()
     first_token_at = None
     pieces = []
+    reported_tokens = None
+    terminated = False
     try:
         with _request(url, api_key, body=body, method="POST", opener=opener) as response:
             for raw_line in response:
@@ -72,62 +94,113 @@ def smoke_completion(base_url, api_key, model, opener=None, clock=None, max_toke
                     continue
                 payload = line[len("data:"):].strip()
                 if payload == "[DONE]":
+                    terminated = True
                     break
                 try:
                     chunk = json.loads(payload)
                 except ValueError:
                     continue
-                delta = (chunk.get("choices") or [{}])[0].get("delta") or {}
+                usage = chunk.get("usage")
+                if isinstance(usage, dict) and usage.get("completion_tokens") is not None:
+                    reported_tokens = usage["completion_tokens"]
+                choices = chunk.get("choices") or []
+                choice = choices[0] if choices and isinstance(choices[0], dict) else {}
+                if choice.get("finish_reason") is not None:
+                    terminated = True
+                delta = choice.get("delta") or {}
                 content = delta.get("content")
                 if content:
                     if first_token_at is None:
                         first_token_at = clock()
                     pieces.append(content)
     except urllib.error.HTTPError as exc:
+        detail = _redact(exc.read().decode("utf-8", errors="replace"), api_key)
         return {"ok": False, "text": "", "ttft_ms": None, "total_ms": None,
                 "completion_tokens": 0, "tokens_per_second": 0.0,
+                "tokens_exact": False,
                 "detail": "HTTP {}: {}".format(
-                    exc.code, exc.read().decode("utf-8", errors="replace")[:300])}
+                    exc.code, detail[:300])}
     except urllib.error.URLError as exc:
         return {"ok": False, "text": "", "ttft_ms": None, "total_ms": None,
                 "completion_tokens": 0, "tokens_per_second": 0.0,
-                "detail": "could not reach {}: {}".format(url, exc.reason)}
+                "tokens_exact": False,
+                "detail": "could not reach {}: {}".format(
+                    url, _redact(str(exc.reason), api_key))}
 
     ended = clock()
     text = "".join(pieces)
-    ttft_ms = (first_token_at - started) * 1000 if first_token_at else None
+    ttft_ms = ((first_token_at - started) * 1000
+               if first_token_at is not None else None)
     total_ms = (ended - started) * 1000
-    tokens = len(pieces)
-    decode_seconds = max((ended - (first_token_at or started)), 1e-6)
+    tokens_exact = reported_tokens is not None
+    tokens = reported_tokens if tokens_exact else len(pieces)
+    decode_start = first_token_at if first_token_at is not None else started
+    decode_seconds = max(ended - decode_start, 1e-6)
+    if tokens_exact:
+        detail = "streamed {} tokens (reported by server)".format(tokens)
+    else:
+        detail = "approximately {} tokens (counted as streamed chunks)".format(tokens)
+    if not terminated:
+        detail += "; stream ended without a completion marker"
     return {
-        "ok": bool(text),
+        "ok": bool(text) and terminated,
         "text": text,
         "ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None,
         "total_ms": round(total_ms, 1),
         "completion_tokens": tokens,
         "tokens_per_second": round(tokens / decode_seconds, 1),
-        "detail": "streamed {} chunks".format(tokens),
+        "tokens_exact": tokens_exact,
+        "detail": detail,
     }
 
 
 def probe_context_limit(base_url, api_key, model, requested_context, opener=None):
-    """Ask for more than the configured window and read the server's own answer."""
+    """Send exactly requested_context as max_tokens and inspect the completion."""
     url = base_url.rstrip("/") + "/v1/chat/completions"
     body = {
         "model": model,
         "messages": [{"role": "user", "content": PROMPT}],
         "max_tokens": int(requested_context),
     }
+    raw_body = ""
     try:
         with _request(url, api_key, body=body, method="POST", opener=opener) as response:
-            response.read()
+            raw_body = response.read().decode("utf-8", errors="replace")
+            payload = json.loads(raw_body)
     except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")
+        detail = _redact(exc.read().decode("utf-8", errors="replace"), api_key)
         return {"ok": False, "accepted_tokens": None,
                 "detail": "server rejected {} tokens: {}".format(requested_context, detail[:300])}
     except urllib.error.URLError as exc:
         return {"ok": False, "accepted_tokens": None,
-                "detail": "could not reach {}: {}".format(url, exc.reason)}
+                "detail": "could not reach {}: {}".format(
+                    url, _redact(str(exc.reason), api_key))}
+    except ValueError:
+        detail = _redact(raw_body, api_key)[:300]
+        return {"ok": False, "accepted_tokens": None,
+                "detail": "server returned a non-JSON response for a {}-token request: {}".format(
+                    requested_context, detail)}
+
+    if not isinstance(payload, dict):
+        return {"ok": False, "accepted_tokens": None,
+                "detail": "server returned no completion for a {}-token request".format(
+                    requested_context)}
+    if "error" in payload:
+        error = payload["error"]
+        if isinstance(error, dict):
+            error_message = error.get("message")
+            if error_message is None:
+                error_message = json.dumps(error, ensure_ascii=False)
+        else:
+            error_message = str(error)
+        return {"ok": False, "accepted_tokens": None,
+                "detail": "server returned an error for a {}-token request: {}".format(
+                    requested_context, _redact(str(error_message), api_key)[:300])}
+    choices = payload.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return {"ok": False, "accepted_tokens": None,
+                "detail": "server returned no completion for a {}-token request".format(
+                    requested_context)}
     return {"ok": True, "accepted_tokens": int(requested_context),
             "detail": "accepted a {}-token request".format(requested_context)}
 
@@ -137,8 +210,16 @@ def verify(base_url, api_key, model, expected=None, opener=None, clock=None,
     checks = []
 
     models = check_models(base_url, api_key, opener=opener)
-    checks.append({"name": "models", "ok": models["ok"], "detail": models["detail"]})
+    models_check = {"name": "models", "ok": models["ok"], "detail": models["detail"]}
+    checks.append(models_check)
     if not models["ok"]:
+        return {"ok": False, "checks": checks, "measured": {}, "estimate_delta": None}
+    if model not in models["models"]:
+        served = ", ".join(str(model_id) for model_id in models["models"]) or "nothing"
+        models_check["ok"] = False
+        models_check["detail"] = (
+            "requested model {!r} is not served; endpoint serves: {}".format(model, served)
+        )
         return {"ok": False, "checks": checks, "measured": {}, "estimate_delta": None}
 
     completion = smoke_completion(base_url, api_key, model, opener=opener, clock=clock)
@@ -153,6 +234,7 @@ def verify(base_url, api_key, model, expected=None, opener=None, clock=None,
         "ttft_ms": completion["ttft_ms"],
         "tokens_per_second": completion["tokens_per_second"],
         "completion_tokens": completion["completion_tokens"],
+        "tokens_exact": completion["tokens_exact"],
         "sample": completion["text"][:120],
     }
 

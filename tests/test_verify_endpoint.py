@@ -22,6 +22,22 @@ def test_models_endpoint_rejects_a_bad_key(server):
     assert "401" in result["detail"] or "unauthorized" in result["detail"].lower()
 
 
+def test_models_error_detail_redacts_the_api_key():
+    with MockServer(mode="echo_key_error") as running:
+        result = verify_endpoint.check_models(running.base_url, API_KEY)
+    assert result["ok"] is False
+    assert API_KEY not in result["detail"]
+    assert "***redacted***" in result["detail"]
+
+
+def test_models_endpoint_rejects_a_non_json_success_response():
+    with MockServer(mode="malformed_models") as running:
+        result = verify_endpoint.check_models(running.base_url, API_KEY)
+    assert result["ok"] is False
+    assert "non-json" in result["detail"].lower()
+    assert "not-json" in result["detail"]
+
+
 def test_models_endpoint_reports_unreachable_host_clearly():
     result = verify_endpoint.check_models("http://127.0.0.1:1", "k")
     assert result["ok"] is False
@@ -33,8 +49,18 @@ def test_smoke_completion_returns_text_and_measurements(server):
     assert result["ok"] is True
     assert "mock server" in result["text"].lower()
     assert result["ttft_ms"] >= 0
-    assert result["completion_tokens"] >= 5
+    assert result["completion_tokens"] == 6
+    assert result["tokens_exact"] is True
     assert result["tokens_per_second"] > 0
+
+
+def test_smoke_completion_marks_chunk_count_as_approximate():
+    with MockServer(mode="no_usage") as running:
+        result = verify_endpoint.smoke_completion(running.base_url, API_KEY, MODEL_ID)
+    assert result["ok"] is True
+    assert result["tokens_exact"] is False
+    assert result["completion_tokens"] == 6
+    assert "counted as streamed chunks" in result["detail"]
 
 
 def test_ttft_is_measured_from_the_first_streamed_chunk(server):
@@ -49,6 +75,26 @@ def test_ttft_is_measured_from_the_first_streamed_chunk(server):
     assert result["total_ms"] == pytest.approx(900.0, abs=1.0)
 
 
+def test_ttft_at_zero_is_still_reported(server):
+    ticks = iter([0.0, 0.0, 1.0])  # start, first chunk, end
+
+    def clock():
+        return next(ticks)
+
+    result = verify_endpoint.smoke_completion(
+        server.base_url, API_KEY, MODEL_ID, clock=clock)
+    assert result["ttft_ms"] == 0.0
+
+
+def test_verify_rejects_a_truncated_stream():
+    with MockServer(mode="truncated_stream") as running:
+        result = verify_endpoint.verify(running.base_url, API_KEY, MODEL_ID)
+    completion = result["checks"][1]
+    assert result["ok"] is False
+    assert completion["ok"] is False
+    assert "stream ended without a completion marker" in completion["detail"]
+
+
 def test_context_probe_reports_the_servers_own_limit(server):
     result = verify_endpoint.probe_context_limit(
         server.base_url, API_KEY, MODEL_ID, requested_context=200000)
@@ -60,6 +106,38 @@ def test_context_probe_passes_within_the_limit(server):
     result = verify_endpoint.probe_context_limit(
         server.base_url, API_KEY, MODEL_ID, requested_context=1024)
     assert result["ok"] is True
+
+
+def test_context_probe_accepts_the_advertised_boundary(server):
+    result = verify_endpoint.probe_context_limit(
+        server.base_url, API_KEY, MODEL_ID, requested_context=32768)
+    assert result["ok"] is True
+
+
+def test_context_probe_rejects_a_200_error_body():
+    with MockServer(mode="context_error") as running:
+        result = verify_endpoint.probe_context_limit(
+            running.base_url, API_KEY, MODEL_ID, requested_context=1024)
+    assert result["ok"] is False
+    assert "context probe failed" in result["detail"]
+    assert API_KEY not in result["detail"]
+
+
+def test_verify_rejects_a_models_list_with_only_blank_ids():
+    with MockServer(mode="blank_models") as running:
+        result = verify_endpoint.verify(running.base_url, API_KEY, MODEL_ID)
+    assert result["ok"] is False
+    assert result["checks"][0]["ok"] is False
+
+
+def test_verify_rejects_a_requested_model_not_served():
+    served_model = "different-model"
+    with MockServer(model_ids=[served_model]) as running:
+        result = verify_endpoint.verify(running.base_url, API_KEY, MODEL_ID)
+    assert result["ok"] is False
+    detail = result["checks"][0]["detail"]
+    assert MODEL_ID in detail
+    assert served_model in detail
 
 
 def test_verify_runs_all_checks_and_reports_measured_values(server):

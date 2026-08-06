@@ -13,7 +13,7 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _authorized(self):
-        return self.headers.get("Authorization") == "Bearer {}".format(API_KEY)
+        return self.headers.get("Authorization") == "Bearer {}".format(self.server.api_key)
 
     def _send(self, status, payload, content_type="application/json"):
         body = payload if isinstance(payload, bytes) else json.dumps(payload).encode("utf-8")
@@ -28,7 +28,17 @@ class Handler(BaseHTTPRequestHandler):
             self._send(401, {"error": "unauthorized"})
             return
         if self.path.endswith("/v1/models"):
-            self._send(200, {"object": "list", "data": [{"id": MODEL_ID, "object": "model"}]})
+            if self.server.mode == "malformed_models":
+                self._send(200, b"not-json", content_type="text/plain")
+                return
+            if self.server.mode == "echo_key_error":
+                self._send(500, {"error": "Authorization: Bearer {}".format(self.server.api_key)})
+                return
+            self._send(200, {
+                "object": "list",
+                "data": [{"id": model_id, "object": "model"}
+                         for model_id in self.server.model_ids],
+            })
             return
         self._send(404, {"error": "not found"})
 
@@ -39,7 +49,7 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         request = json.loads(self.rfile.read(length).decode("utf-8"))
 
-        if request.get("max_tokens", 16) > 100000:
+        if request.get("max_tokens", 16) > 32768:
             self._send(400, {"error": {"message": "maximum context length is 32768 tokens"}})
             return
 
@@ -51,12 +61,26 @@ class Handler(BaseHTTPRequestHandler):
                 chunk = {"choices": [{"delta": {"content": word}, "index": 0}]}
                 self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode("utf-8"))
                 self.wfile.flush()
+            if self.server.mode != "no_usage":
+                usage_chunk = {
+                    "choices": [],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 6, "total_tokens": 18},
+                }
+                self.wfile.write(("data: " + json.dumps(usage_chunk) + "\n\n").encode("utf-8"))
+                self.wfile.flush()
+            if self.server.mode == "truncated_stream":
+                return
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
             return
 
+        if self.server.mode == "context_error":
+            self._send(200, {"error": {"message": "context probe failed for {}".format(
+                self.server.api_key)}})
+            return
+
         self._send(200, {
-            "id": "chatcmpl-1", "object": "chat.completion", "model": MODEL_ID,
+            "id": "chatcmpl-1", "object": "chat.completion", "model": self.server.model_ids[0],
             "choices": [{"index": 0, "message": {"role": "assistant",
                                                  "content": "Hello from the mock server."},
                          "finish_reason": "stop"}],
@@ -65,8 +89,13 @@ class Handler(BaseHTTPRequestHandler):
 
 
 class MockServer:
-    def __init__(self):
+    def __init__(self, mode=None, model_ids=None, api_key=API_KEY):
         self.httpd = HTTPServer(("127.0.0.1", 0), Handler)
+        self.httpd.mode = mode
+        if model_ids is None and mode == "blank_models":
+            model_ids = [""]
+        self.httpd.model_ids = [MODEL_ID] if model_ids is None else model_ids
+        self.httpd.api_key = api_key
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
 
     @property

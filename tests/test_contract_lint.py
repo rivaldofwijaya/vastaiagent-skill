@@ -156,7 +156,9 @@ def check_source(path, source):
                 if isinstance(side, ast.Constant) and isinstance(side.value, str):
                     if side.value.startswith(("/", "\\")) or side.value.endswith(("/", "\\")):
                         root_identifier = _root_identifier(other).lower()
-                        if any(hint in root_identifier for hint in URL_OPERAND_HINTS):
+                        if (root_identifier in URL_OPERAND_HINTS or
+                                any(root_identifier.endswith("_" + hint)
+                                    for hint in URL_OPERAND_HINTS)):
                             continue
                         violations.append(
                             "{}:{}: path built by string concatenation".format(rel, node.lineno)
@@ -245,5 +247,11 @@ def test_lint_allows_url_path_concatenation():
 
 def test_lint_still_catches_filesystem_path_concatenation():
     bad = 'p = cache_dir + "/models"\n'
+    found = check_source(Path("sample.py"), bad)
+    assert any("string concatenation" in v for v in found)
+
+
+def test_lint_catches_path_concatenation_under_url_like_name():
+    bad = 'p = endpoint_path + "/models"\n'
     found = check_source(Path("sample.py"), bad)
     assert any("string concatenation" in v for v in found)
