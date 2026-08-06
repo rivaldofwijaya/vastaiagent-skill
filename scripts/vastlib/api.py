@@ -1,0 +1,229 @@
+"""vast.ai REST client built on urllib only.
+
+The official CLI is deliberately not used: it is a pip-installed binary that must
+be on PATH (fragile on Windows) and its output format drifts between versions.
+Every operation the bundle needs has a REST equivalent here.
+
+urllib honors HTTP_PROXY / HTTPS_PROXY automatically, which matters on corporate
+networks. TLS verification is never disabled (spec section 4 rule 10).
+"""
+
+import json
+import ssl
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+DEFAULT_BASE_URL = "https://console.vast.ai"
+API_KEY_ENV = "VASTAI_API_KEY"
+API_KEY_FILE = ".vast_api_key"
+DEFAULT_TIMEOUT = 60
+
+
+class ApiError(Exception):
+    def __init__(self, message, status=None, body=""):
+        super().__init__(message)
+        self.status = status
+        self.body = body
+
+
+class AuthError(ApiError):
+    pass
+
+
+class TlsError(ApiError):
+    pass
+
+
+def _tls_remediation():
+    if sys.platform == "darwin":
+        return (
+            "TLS certificate verification failed and this interpreter has no usable CA "
+            "bundle. Run the certificate installer that ships with your Python: "
+            '"/Applications/Python 3.x/Install Certificates.command" '
+            "(replace 3.x with your version). The connection was NOT downgraded."
+        )
+    return (
+        "TLS certificate verification failed and this interpreter has no usable CA "
+        "bundle. Install or repair your system CA certificates (Debian/Ubuntu: "
+        "`sudo apt-get install --reinstall ca-certificates`; Windows: run Windows Update, "
+        "or set SSL_CERT_FILE to a valid bundle). The connection was NOT downgraded."
+    )
+
+
+def load_api_key():
+    """Return the vast.ai API key from the environment or the official CLI's key file."""
+    import os
+
+    from_env = os.environ.get(API_KEY_ENV)
+    if from_env and from_env.strip():
+        return from_env.strip()
+    key_file = Path.home() / API_KEY_FILE
+    if key_file.is_file():
+        content = key_file.read_text(encoding="utf-8").strip()
+        if content:
+            return content
+    return None
+
+
+def external_port(instance, container_port=8000):
+    """Read the host port vast.ai mapped to `container_port`, or None."""
+    ports = (instance or {}).get("ports") or {}
+    mappings = ports.get("{}/tcp".format(container_port)) or []
+    if not mappings:
+        return None
+    host_port = mappings[0].get("HostPort")
+    return int(host_port) if host_port else None
+
+
+def build_offer_query(plan):
+    """Translate a deploy plan into a vast.ai search-offers query."""
+    gpu = plan.get("gpu", {})
+    requirements = plan.get("requirements", {})
+    min_vram_mb = int(gpu.get("min_vram_gb", 24)) * 1024
+    offer_type = "bid" if requirements.get("interruptible") else "on-demand"
+    return {
+        "gpu_ram": {"gte": min_vram_mb},
+        "num_gpus": {"eq": int(gpu.get("tensor_parallel", 1))},
+        "disk_space": {"gte": int(plan.get("disk_gb", 40))},
+        "direct_port_count": {"gte": 2},
+        "reliability2": {"gt": 0.98},
+        "inet_down": {"gte": 200},
+        "rentable": {"eq": True},
+        "verified": {"eq": True},
+        "type": {"eq": offer_type},
+    }
+
+
+def relaxations(plan):
+    """Ordered fallbacks to offer when no offer matches, cheapest change first."""
+    copy_module = __import__("copy")
+
+    options = []
+
+    halved = copy_module.deepcopy(plan)
+    current_context = int(halved.get("requirements", {}).get("max_context", 8192))
+    halved.setdefault("requirements", {})["max_context"] = max(2048, current_context // 2)
+    options.append({
+        "name": "halve_context",
+        "description": "Halve max context to {} tokens, shrinking the KV cache".format(
+            halved["requirements"]["max_context"]
+        ),
+        "plan": halved,
+    })
+
+    quantized = copy_module.deepcopy(plan)
+    quantized["quantization"] = "fp8"
+    options.append({
+        "name": "quantize_fp8",
+        "description": "Serve at fp8 instead of {}, roughly halving weight memory".format(
+            plan.get("quantization", "bf16")
+        ),
+        "plan": quantized,
+    })
+
+    interruptible = copy_module.deepcopy(plan)
+    interruptible.setdefault("requirements", {})["interruptible"] = True
+    options.append({
+        "name": "interruptible",
+        "description": "Allow interruptible (bid) instances - cheaper, can be evicted",
+        "plan": interruptible,
+    })
+
+    return options
+
+
+class VastClient:
+    def __init__(self, api_key, base_url=DEFAULT_BASE_URL, opener=None, timeout=DEFAULT_TIMEOUT):
+        self.api_key = api_key
+        self.base_url = base_url.rstrip("/")
+        self.timeout = timeout
+        self._opener = opener or urllib.request.build_opener(
+            urllib.request.ProxyHandler(),
+            urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+        )
+
+    def _request(self, method, path, params=None, body=None):
+        url = self.base_url + path
+        if params:
+            url = url + "?" + urllib.parse.urlencode(params)
+        data = None
+        headers = {
+            "Authorization": "Bearer {}".format(self.api_key),
+            "Accept": "application/json",
+        }
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            opener_open = getattr(self._opener, "open")
+            with opener_open(request, timeout=self.timeout) as response:
+                raw = response.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            message = "{} {} -> HTTP {}: {}".format(method, path, exc.code, detail.strip())
+            if exc.code in (401, 403):
+                raise AuthError(message, status=exc.code, body=detail)
+            raise ApiError(message, status=exc.code, body=detail)
+        except urllib.error.URLError as exc:
+            reason = exc.reason
+            if isinstance(reason, ssl.SSLError):
+                raise TlsError(_tls_remediation(), body=str(reason))
+            raise ApiError("{} {} -> connection failed: {}".format(method, path, reason))
+        if not raw.strip():
+            return {}
+        try:
+            return json.loads(raw)
+        except ValueError:
+            raise ApiError("{} {} -> response was not JSON: {}".format(method, path, raw[:400]))
+
+    def current_user(self):
+        return self._request("GET", "/api/v0/users/current")
+
+    def search_offers(self, query, order="dph_total", limit=20):
+        body = dict(query)
+        body["order"] = [[order, "asc"]]
+        body["limit"] = limit
+        payload = self._request("PUT", "/api/v0/bundles/", body={"q": body})
+        return payload.get("offers", [])
+
+    def create_instance(self, offer_id, body):
+        payload = self._request("PUT", "/api/v0/asks/{}/".format(offer_id), body=body)
+        instance_id = payload.get("new_contract")
+        if instance_id is None:
+            raise ApiError(
+                "instance creation response had no `new_contract` field (the instance id "
+                "is returned as `new_contract`, not `id`): {}".format(json.dumps(payload)[:400])
+            )
+        return int(instance_id)
+
+    def list_instances(self):
+        payload = self._request("GET", "/api/v0/instances", params={"owner": "me"})
+        return payload.get("instances", [])
+
+    def get_instance(self, instance_id):
+        for instance in self.list_instances():
+            if int(instance.get("id", -1)) == int(instance_id):
+                return instance
+        return None
+
+    def instance_logs(self, instance_id):
+        payload = self._request(
+            "PUT", "/api/v0/instances/request_logs/{}/".format(instance_id), body={"tail": "200"}
+        )
+        url = payload.get("result_url")
+        if not url:
+            return json.dumps(payload)
+        request = urllib.request.Request(url, method="GET")
+        try:
+            opener_open = getattr(self._opener, "open")
+            with opener_open(request, timeout=self.timeout) as response:
+                return response.read().decode("utf-8", errors="replace")
+        except urllib.error.URLError as exc:
+            raise ApiError("could not fetch container logs: {}".format(exc.reason))
+
+    def destroy_instance(self, instance_id):
+        self._request("DELETE", "/api/v0/instances/{}/".format(instance_id), body={})

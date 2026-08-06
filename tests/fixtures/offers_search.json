@@ -1,0 +1,10 @@
+{"offers": [
+  {"id": 111, "gpu_name": "RTX 4090", "num_gpus": 1, "gpu_ram": 24576,
+   "dph_total": 0.34, "dlperf_per_dphtotal": 42.5, "reliability2": 0.995,
+   "disk_space": 200.0, "inet_down": 850.0, "direct_port_count": 8,
+   "geolocation": "Poland, PL", "rentable": true, "verified": true},
+  {"id": 222, "gpu_name": "L40S", "num_gpus": 1, "gpu_ram": 46068,
+   "dph_total": 0.85, "dlperf_per_dphtotal": 31.0, "reliability2": 0.999,
+   "disk_space": 500.0, "inet_down": 1200.0, "direct_port_count": 16,
+   "geolocation": "United States, US", "rentable": true, "verified": true}
+]}
