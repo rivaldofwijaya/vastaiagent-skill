@@ -2,8 +2,8 @@
 
 Two invariants:
   - No instance is created without explicit approval (--yes, after the cost is shown).
-  - The registry row is written before the wait loop starts, so a timeout or a crash
-    can never leave a billing instance untracked.
+  - A pre-create breadcrumb remains until the registry row is durably written, so a
+    timeout, dropped response, or crash cannot silently lose a billing instance.
 """
 
 import argparse
@@ -43,6 +43,71 @@ def _redact(text, *secrets_to_hide):
     return redacted
 
 
+def _safe_filename_label(label):
+    """Keep a user label in the state directory without allowing path separators."""
+    return "".join(character if character.isalnum() or character in "._-" else "_"
+                   for character in str(label)) or "deployment"
+
+
+def deploy_attempt_path(label, started_at=None):
+    """Return a unique breadcrumb path for one deployment attempt."""
+    started_at = int(time.time()) if started_at is None else int(started_at)
+    nonce = secrets.token_hex(4)
+    filename = "deploy-attempt-{}-{}-{}.json".format(
+        _safe_filename_label(label), started_at, nonce)
+    return paths.state_dir() / filename
+
+
+def _warn_leftover_attempts():
+    for breadcrumb in sorted(paths.state_dir().glob("deploy-attempt-*.json")):
+        if not breadcrumb.is_file():
+            continue
+        console.warn(
+            "leftover deployment breadcrumb {} means an instance may exist and still be "
+            "billing. Check it with status.py or in the vast.ai console before retrying."
+            .format(breadcrumb.name)
+        )
+
+
+def _active_row_for_label(label):
+    for row in registry.load().get("deployments", []):
+        if row.get("label") != label:
+            continue
+        if row.get("destroyed_at") is not None:
+            continue
+        if str(row.get("status") or "").lower() == "destroyed":
+            continue
+        return row
+    return None
+
+
+def _format_rate(dph, secrets_to_hide=()):
+    try:
+        return "${:.3f}/hr".format(float(dph))
+    except (TypeError, ValueError):
+        return _redact("{}/hr".format(dph), *secrets_to_hide)
+
+
+def _emit_duplicate_label_refusal(row, label, secrets_to_hide):
+    instance_id = _redact(row.get("instance_id"), *secrets_to_hide)
+    status = _redact(row.get("status") or "unknown", *secrets_to_hide)
+    rate = _format_rate(row.get("dph_total"), secrets_to_hide)
+    console.error(_redact(
+        "label {!r} already has a non-destroyed instance: id {}, status {}, rate {}. "
+        "Destroy it first with destroy.py --instance {}, or choose a different --label. "
+        "Use --force only when you intentionally want a second billing instance."
+        .format(label, instance_id, status, rate, instance_id),
+        *secrets_to_hide))
+
+
+def _warn_uncertain_creation(breadcrumb):
+    console.warn(
+        "the create request may have been accepted even though its response failed; an "
+        "instance may be running and billing. Check status.py or the vast.ai console. "
+        "Retained breadcrumb: {}".format(breadcrumb.name)
+    )
+
+
 def dry_run_payload(plan, offer_id, api_key, hf_token):
     body = stacks.create_body(plan, api_key, hf_token, plan.get("disk_gb", 40))
     redacted = dict(body)
@@ -54,9 +119,24 @@ def dry_run_payload(plan, offer_id, api_key, hf_token):
 
 
 def create(client, plan, offer, api_key, hf_token, label):
-    """Create the instance, then register it immediately - before any waiting."""
+    """Create and register an instance, retaining a breadcrumb until registration commits."""
     body = stacks.create_body(plan, api_key, hf_token, plan.get("disk_gb", 40))
-    instance_id = client.create_instance(int(offer["id"]), body)
+    creation_secrets = (getattr(client, "api_key", None), api_key, hf_token)
+    started_at = int(time.time())
+    breadcrumb = deploy_attempt_path(label, started_at=started_at)
+    paths.write_json_atomic(breadcrumb, {
+        "label": label,
+        "offer_id": int(offer["id"]),
+        "model": plan["model"],
+        "started_at": started_at,
+        "dph": offer.get("dph_total"),
+        "dph_total": offer.get("dph_total"),
+    })
+    try:
+        instance_id = client.create_instance(int(offer["id"]), body)
+    except Exception:
+        _warn_uncertain_creation(breadcrumb)
+        raise
     try:
         registry.add({
             "instance_id": instance_id,
@@ -76,76 +156,111 @@ def create(client, plan, offer, api_key, hf_token, label):
             "plan_ref": "deploy-plan-{}.json".format(label),
         })
     except Exception as exc:
-        detail = _redact(str(exc), api_key, hf_token)
-        console.error(
-            "INSTANCE {} CREATED BUT REGISTRATION FAILED: {}".format(instance_id, detail)
+        detail = _redact(str(exc), *creation_secrets)
+        console.error(_redact(
+            "INSTANCE {} CREATED BUT REGISTRATION FAILED: {}".format(instance_id, detail),
+            *creation_secrets))
+        console.warn(
+            "Retained deployment breadcrumb {}. The instance may be running and billing; "
+            "check status.py or the vast.ai console.".format(breadcrumb.name)
         )
-        console.emit("Destroy this billing instance by hand: destroy.py --instance {}".format(
-            instance_id))
+        console.emit(_redact(
+            "Destroy this billing instance by hand: destroy.py --instance {}".format(
+                instance_id), *creation_secrets))
         raise RuntimeError(
             "instance {} was created but registry registration failed: {}".format(
                 instance_id, detail)
         ) from exc
+    try:
+        breadcrumb.unlink()
+    except OSError as exc:
+        console.warn(
+            "registry row for instance {} is committed, but could not remove deployment "
+            "breadcrumb {}: {}".format(
+                _redact(instance_id, *creation_secrets), breadcrumb.name,
+                _redact(str(exc), *creation_secrets))
+        )
     return instance_id
 
 
-def _instance_detail(instance):
+def _instance_detail(instance, secrets_to_hide=()):
     if not instance:
         return "no instance state returned"
     state = instance.get("actual_status") or instance.get("cur_state") or "unknown"
     reason = (instance.get("status_msg") or instance.get("error") or
               instance.get("error_msg"))
+    safe_state = _redact(state, *secrets_to_hide)
+    safe_reason = _redact(reason, *secrets_to_hide) if reason else reason
     if reason and str(reason) != str(state):
-        return "{} ({})".format(state, reason)
-    return state
+        return "{} ({})".format(safe_state, safe_reason)
+    return safe_state
 
 
 def wait_for_running(client, instance_id, timeout_s=DEFAULT_WAIT_S, poll_s=DEFAULT_POLL_S,
-                     sleeper=None, clock=None):
+                     sleeper=None, clock=None, secrets_to_hide=()):
     sleeper = sleeper or time.sleep
     clock = clock or time.monotonic
     started = clock()
     last = None
     last_detail = "no instance state returned"
+    last_error = None
+    instance = None
     while True:
-        instance = client.get_instance(instance_id)
-        if instance:
-            last = instance.get("actual_status") or instance.get("cur_state")
-            last_detail = _instance_detail(instance)
-            if last == "running":
-                return {"ok": True, "instance": instance, "detail": "running"}
-            if last in ("exited", "error"):
-                return {"ok": False, "instance": instance,
-                        "detail": "instance entered state {!r}: {}".format(last, last_detail)}
+        try:
+            instance = client.get_instance(instance_id)
+        except api.ApiError as exc:
+            last_error = _redact(str(exc), *secrets_to_hide)
+            instance = None
+            last_detail = "API error: {}".format(last_error)
+        else:
+            if instance:
+                last_error = None
+                last = instance.get("actual_status") or instance.get("cur_state")
+                last_detail = _instance_detail(instance, secrets_to_hide)
+                if last == "running":
+                    return {"ok": True, "instance": instance, "detail": "running"}
+                if last in ("exited", "error"):
+                    return {"ok": False, "instance": instance,
+                            "detail": "instance entered state {!r}: {}".format(
+                                _redact(last, *secrets_to_hide), last_detail)}
         if clock() - started >= timeout_s:
+            if last_error is not None and last is None:
+                detail = "timed out after {}s; last API error: {}".format(
+                    timeout_s, last_error)
+            else:
+                detail = "timed out after {}s; last state was {!r}: {}".format(
+                    timeout_s, _redact(last, *secrets_to_hide), last_detail)
             return {"ok": False, "instance": instance,
-                    "detail": "timed out after {}s; last state was {!r}: {}".format(
-                        timeout_s, last, last_detail)}
-        console.emit("  waiting for instance {} (state: {})...".format(instance_id, last_detail))
+                    "detail": detail}
+        console.emit(_redact(
+            "  waiting for instance {} (state: {})...".format(instance_id, last_detail),
+            *secrets_to_hide))
         sleeper(poll_s)
 
 
 def wait_for_server(base_url, api_key, timeout_s=DEFAULT_WAIT_S, poll_s=DEFAULT_POLL_S,
-                    sleeper=None, clock=None, opener=None):
+                    sleeper=None, clock=None, opener=None, secrets_to_hide=None):
     """Weight download routinely exceeds ten minutes. Report progress, do not guess."""
     sleeper = sleeper or time.sleep
     clock = clock or time.monotonic
     started = clock()
     last_detail = ""
+    secrets_to_hide = tuple(secrets_to_hide or (api_key,))
     while True:
         result = verify_endpoint.check_models(base_url, api_key, opener=opener)
         if result["ok"]:
-            return {"ok": True, "detail": result["detail"]}
-        last_detail = _redact(result["detail"], api_key)
+            return {"ok": True, "detail": _redact(result["detail"], *secrets_to_hide)}
+        last_detail = _redact(result["detail"], *secrets_to_hide)
         if clock() - started >= timeout_s:
             return {"ok": False, "detail": "server never answered /v1/models within {}s: "
                                            "{}".format(timeout_s, last_detail)}
-        console.emit("  waiting for the model server (downloading weights?): {}".format(
-            last_detail))
+        console.emit(_redact(
+            "  waiting for the model server (downloading weights?): {}".format(last_detail),
+            *secrets_to_hide))
         sleeper(poll_s)
 
 
-def render_report(row, verification, plan):
+def render_report(row, verification, plan, secrets_to_hide=()):
     base_url = "http://{}:{}/v1".format(row["public_ipaddr"], row["external_port"])
     measured = (verification or {}).get("measured") or {}
     lines = [console.heading("Deployment ready: {}".format(row["label"]))]
@@ -176,7 +291,7 @@ def render_report(row, verification, plan):
         "\nThis instance bills at ${:.3f}/hr until you destroy it:".format(
             float(row["dph_total"])))
     lines.append("  destroy.py --instance {}".format(row["instance_id"]))
-    return "\n".join(lines)
+    return _redact("\n".join(lines), *secrets_to_hide)
 
 
 def _load_plan(reference):
@@ -217,10 +332,122 @@ def _emit_instance_failure(client, instance_id, detail, secrets_to_hide, still_r
                      "billing. Destroy it with:")
     else:
         console.emit("The instance is registered and still billing. Destroy it with:")
-    console.emit("  destroy.py --instance {}".format(instance_id))
+    console.emit(_redact("  destroy.py --instance {}".format(instance_id),
+                         *secrets_to_hide))
+
+
+def _post_creation(client, instance_id, plan, timeout_s, json_output, generated_key,
+                   secrets_to_hide):
+    """Run every operation after creation behind a billing-safe exception backstop."""
+    try:
+        console.ok(_redact("instance {} created and registered".format(instance_id),
+                           *secrets_to_hide))
+
+        try:
+            running = wait_for_running(
+                client, instance_id, timeout_s=timeout_s,
+                secrets_to_hide=secrets_to_hide)
+        except Exception as exc:
+            _emit_instance_failure(
+                client, instance_id, "waiting for the instance failed: {}".format(exc),
+                secrets_to_hide, still_running=True)
+            return 1
+        if not running["ok"]:
+            _emit_instance_failure(
+                client, instance_id, running["detail"], secrets_to_hide)
+            return 1
+
+        instance = running["instance"]
+        port = api.external_port(instance, stacks.CONTAINER_PORT)
+        public_ipaddr = instance.get("public_ipaddr")
+        if not port or not public_ipaddr:
+            _emit_instance_failure(
+                client, instance_id,
+                _redact(
+                    "instance is running but has no public endpoint mapping "
+                    "(address={!r}, port={!r})".format(public_ipaddr, port),
+                    *secrets_to_hide),
+                secrets_to_hide)
+            return 1
+        try:
+            updated = registry.update(instance_id, status="running", external_port=port,
+                                      public_ipaddr=public_ipaddr)
+        except Exception as exc:
+            _emit_instance_failure(
+                client, instance_id,
+                "instance is running but registry update failed: {}".format(exc),
+                secrets_to_hide, still_running=True)
+            return 1
+        if updated is None:
+            _emit_instance_failure(
+                client, instance_id,
+                "instance is running but its registry row disappeared before endpoint setup",
+                secrets_to_hide, still_running=True)
+            return 1
+        row = registry.get(instance_id)
+        base_url = "http://{}:{}".format(row["public_ipaddr"], port)
+
+        try:
+            served = wait_for_server(
+                base_url, generated_key, timeout_s=timeout_s,
+                secrets_to_hide=secrets_to_hide)
+        except Exception as exc:
+            _emit_instance_failure(
+                client, instance_id, "waiting for the model server failed: {}".format(exc),
+                secrets_to_hide, still_running=True)
+            return 1
+        if not served["ok"]:
+            _emit_instance_failure(
+                client, instance_id, served["detail"], secrets_to_hide, still_running=True)
+            return 1
+
+        try:
+            verification = verify_endpoint.verify(
+                base_url, generated_key, plan["model"], expected=plan.get("estimates"),
+                requested_context=plan["requirements"]["max_context"])
+        except Exception as exc:
+            _emit_instance_failure(
+                client, instance_id, "endpoint verification could not complete: {}".format(exc),
+                secrets_to_hide, still_running=True)
+            return 1
+        try:
+            registry.update(instance_id, last_verified_at=int(time.time()))
+        except Exception as exc:
+            _emit_instance_failure(
+                client, instance_id, "verification completed but registry update failed: {}".
+                format(exc), secrets_to_hide, still_running=True)
+            return 1
+        row = registry.get(instance_id)
+
+        if not verification["ok"]:
+            console.error("DEPLOYMENT VERIFICATION FAILED")
+            console.emit(_redact(verify_endpoint.render(verification), *secrets_to_hide))
+            console.emit("The instance is still running and still billing. Destroy it with:")
+            console.emit(_redact("  destroy.py --instance {}".format(instance_id),
+                                 *secrets_to_hide))
+            if json_output:
+                payload = {"row": _public_row(row), "verification": verification}
+                console.emit(_redact(json.dumps(payload, indent=2, ensure_ascii=False),
+                                     *secrets_to_hide))
+            return 1
+
+        if json_output:
+            payload = {"row": _public_row(row), "verification": verification}
+            console.emit(_redact(json.dumps(payload, indent=2, ensure_ascii=False),
+                                 *secrets_to_hide))
+        else:
+            console.emit(render_report(row, verification, plan, secrets_to_hide))
+        return 0
+    except Exception as exc:
+        _emit_instance_failure(
+            client, instance_id,
+            "unexpected failure after instance creation: {}".format(exc),
+            secrets_to_hide, still_running=True)
+        return 1
 
 
 def main(argv=None):
+    _warn_leftover_attempts()
     import os
 
     parser = argparse.ArgumentParser(description="Deploy a plan to vast.ai.")
@@ -230,6 +457,8 @@ def main(argv=None):
     parser.add_argument("--dry-run", action="store_true",
                         help="print the exact API call and exit without creating anything")
     parser.add_argument("--yes", action="store_true", help="approve creation and billing")
+    parser.add_argument("--force", action="store_true",
+                        help="permit a second billing instance with an existing label")
     parser.add_argument("--timeout", type=int, default=DEFAULT_WAIT_S)
     parser.add_argument("--json", action="store_true")
     options = parser.parse_args(argv)
@@ -250,6 +479,11 @@ def main(argv=None):
         return 0
 
     key = api.load_api_key()
+    secrets_to_hide = (key, generated_key, hf_token)
+    existing = _active_row_for_label(label)
+    if existing is not None and not options.force:
+        _emit_duplicate_label_refusal(existing, label, secrets_to_hide)
+        return 1
     if not key:
         console.error("no vast.ai API key. Run preflight.py for setup instructions.")
         return 1
@@ -267,119 +501,43 @@ def main(argv=None):
         return 1
 
     projection = plan_projection(plan, offer)
-    console.emit(console.heading("About to create a billing instance"))
-    console.emit("  model : {} ({})".format(plan["model"], plan.get("quantization")))
-    console.emit("  gpu   : {} x{}".format(offer.get("gpu_name"), offer.get("num_gpus")))
-    console.emit("  cost  : ${:.3f}/hr = ${:.2f}/day = ${:.2f}/month".format(
-        projection["hourly"], projection["daily"], projection["monthly"]))
+    console.emit(_redact(console.heading("About to create a billing instance"),
+                         *secrets_to_hide))
+    console.emit(_redact(
+        "  model : {} ({})".format(plan["model"], plan.get("quantization")),
+        *secrets_to_hide))
+    console.emit(_redact(
+        "  gpu   : {} x{}".format(offer.get("gpu_name"), offer.get("num_gpus")),
+        *secrets_to_hide))
+    console.emit(_redact(
+        "  cost  : ${:.3f}/hr = ${:.2f}/day = ${:.2f}/month".format(
+            projection["hourly"], projection["daily"], projection["monthly"]),
+        *secrets_to_hide))
     if not options.yes:
         console.emit("\nNothing was created. Re-run with --yes to approve this cost.")
         return 2
 
+    if existing is not None:
+        console.emit(_redact(
+            "FORCE: a second billing instance is being created under existing label {!r}."
+            .format(label), *secrets_to_hide))
+
     try:
         instance_id = create(client, plan, offer, generated_key, hf_token, label)
     except api.ApiError as exc:
-        console.error("vast.ai rejected the request: {}".format(
-            _redact(str(exc), key, generated_key, hf_token)))
-        console.emit("Nothing was created. Do not retry against a different offer without "
-                     "checking why this one failed.")
+        console.error("vast.ai create request failed: {}".format(
+            _redact(str(exc), *secrets_to_hide)))
+        console.emit("The request may have been accepted. Check the retained deployment "
+                     "breadcrumb, status.py, or the vast.ai console before retrying.")
         return 1
     except Exception as exc:
         console.error("deployment failed: {}".format(
-            _redact(str(exc), key, generated_key, hf_token)))
+            _redact(str(exc), *secrets_to_hide)))
         return 1
 
-    console.ok("instance {} created and registered".format(instance_id))
-
-    try:
-        running = wait_for_running(client, instance_id, timeout_s=options.timeout)
-    except Exception as exc:
-        _emit_instance_failure(
-            client, instance_id, "waiting for the instance failed: {}".format(exc),
-            (key, generated_key, hf_token))
-        return 1
-    if not running["ok"]:
-        _emit_instance_failure(
-            client, instance_id, running["detail"], (key, generated_key, hf_token))
-        return 1
-
-    instance = running["instance"]
-    port = api.external_port(instance, stacks.CONTAINER_PORT)
-    public_ipaddr = instance.get("public_ipaddr")
-    if not port or not public_ipaddr:
-        _emit_instance_failure(
-            client, instance_id,
-            "instance is running but has no public endpoint mapping (address={!r}, port={!r})".format(
-                public_ipaddr, port),
-            (key, generated_key, hf_token))
-        return 1
-    try:
-        updated = registry.update(instance_id, status="running", external_port=port,
-                                  public_ipaddr=public_ipaddr)
-    except Exception as exc:
-        _emit_instance_failure(
-            client, instance_id,
-            "instance is running but registry update failed: {}".format(exc),
-            (key, generated_key, hf_token))
-        return 1
-    if updated is None:
-        _emit_instance_failure(
-            client, instance_id,
-            "instance is running but its registry row disappeared before endpoint setup",
-            (key, generated_key, hf_token))
-        return 1
-    row = registry.get(instance_id)
-    base_url = "http://{}:{}".format(row["public_ipaddr"], port)
-
-    try:
-        served = wait_for_server(base_url, generated_key, timeout_s=options.timeout)
-    except Exception as exc:
-        _emit_instance_failure(
-            client, instance_id, "waiting for the model server failed: {}".format(exc),
-            (key, generated_key, hf_token))
-        return 1
-    if not served["ok"]:
-        _emit_instance_failure(
-            client, instance_id, served["detail"], (key, generated_key, hf_token))
-        return 1
-
-    try:
-        verification = verify_endpoint.verify(
-            base_url, generated_key, plan["model"], expected=plan.get("estimates"),
-            requested_context=plan["requirements"]["max_context"])
-    except Exception as exc:
-        _emit_instance_failure(
-            client, instance_id, "endpoint verification could not complete: {}".format(exc),
-            (key, generated_key, hf_token), still_running=True)
-        return 1
-    try:
-        registry.update(instance_id, last_verified_at=int(time.time()))
-    except Exception as exc:
-        _emit_instance_failure(
-            client, instance_id, "verification completed but registry update failed: {}".format(
-                exc), (key, generated_key, hf_token), still_running=True)
-        return 1
-    row = registry.get(instance_id)
-
-    if not verification["ok"]:
-        console.error("DEPLOYMENT VERIFICATION FAILED")
-        console.emit(_redact(verify_endpoint.render(verification), generated_key, hf_token, key))
-        console.emit("The instance is still running and still billing. Destroy it with:")
-        console.emit("  destroy.py --instance {}".format(instance_id))
-        if options.json:
-            payload = {"row": _public_row(row), "verification": verification}
-            console.emit(_redact(json.dumps(payload, indent=2, ensure_ascii=False),
-                                 generated_key, hf_token, key))
-        return 1
-
-    if options.json:
-        payload = {"row": _public_row(row), "verification": verification}
-        console.emit(_redact(json.dumps(payload, indent=2, ensure_ascii=False),
-                             generated_key, hf_token, key))
-    else:
-        console.emit(render_report(row, verification, plan))
-    return 0
-
+    return _post_creation(
+        client, instance_id, plan, options.timeout, options.json, generated_key,
+        secrets_to_hide)
 
 if __name__ == "__main__":
     sys.exit(main())

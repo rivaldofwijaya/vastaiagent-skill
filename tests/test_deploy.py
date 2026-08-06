@@ -4,7 +4,7 @@ import pytest
 
 import deploy
 from fixtures import load
-from vastlib import registry
+from vastlib import api, paths, registry
 
 
 @pytest.fixture(autouse=True)
@@ -28,23 +28,29 @@ def offer():
 
 
 class StubClient:
-    def __init__(self, instance_states=None, create_error=None):
+    def __init__(self, instance_states=None, create_error=None, on_create=None):
         self.created = []
         self.create_error = create_error
         self.instance_states = list(instance_states or [])
         self.destroyed = []
+        self.on_create = on_create
 
     def create_instance(self, offer_id, body):
         if self.create_error:
             raise self.create_error
         self.created.append((offer_id, body))
+        if self.on_create:
+            self.on_create()
         return 12345678
 
     def list_instances(self):
         return [self.instance_states.pop(0)] if self.instance_states else []
 
     def get_instance(self, instance_id):
-        return self.instance_states.pop(0) if self.instance_states else None
+        state = self.instance_states.pop(0) if self.instance_states else None
+        if isinstance(state, BaseException):
+            raise state
+        return state
 
     def instance_logs(self, instance_id):
         return "CUDA out of memory"
@@ -101,13 +107,187 @@ def test_create_uses_new_contract_as_the_instance_id():
 
 
 def test_create_error_is_surfaced_verbatim_and_nothing_registered():
-    from vastlib import api
-
     client = StubClient(create_error=api.ApiError("offer no longer rentable"))
     with pytest.raises(api.ApiError) as excinfo:
         deploy.create(client, plan(), offer(), "k", None, "l")
     assert "no longer rentable" in str(excinfo.value)
     assert registry.load()["deployments"] == []
+
+
+def test_breadcrumb_exists_during_creation_and_is_removed_after_registration():
+    observed = []
+
+    def during_creation():
+        breadcrumbs = list(paths.state_dir().glob("deploy-attempt-*.json"))
+        assert len(breadcrumbs) == 1
+        observed.append((breadcrumbs[0], paths.read_json(breadcrumbs[0])))
+
+    client = StubClient(on_create=during_creation)
+    instance_id = deploy.create(client, plan(), offer(), "k", "hf", "attempt")
+
+    assert instance_id == 12345678
+    breadcrumb, payload = observed[0]
+    assert payload["label"] == "attempt"
+    assert payload["offer_id"] == int(offer()["id"])
+    assert payload["model"] == plan()["model"]
+    assert isinstance(payload["started_at"], int)
+    assert payload["dph"] == offer()["dph_total"]
+    assert not breadcrumb.exists()
+
+
+def test_create_error_retains_breadcrumb_and_names_it_in_warning(capsys):
+    client = StubClient(create_error=api.ApiError("response read failed"))
+
+    with pytest.raises(api.ApiError):
+        deploy.create(client, plan(), offer(), "k", "hf", "uncertain")
+
+    breadcrumbs = list(paths.state_dir().glob("deploy-attempt-*.json"))
+    assert len(breadcrumbs) == 1
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert breadcrumbs[0].name in output
+    assert "may have been accepted" in output
+    assert "running and billing" in output
+    assert "status.py" in output
+
+
+def test_leftover_breadcrumb_at_startup_warns_without_deleting(monkeypatch, capsys):
+    breadcrumb = paths.state_dir() / "deploy-attempt-leftover-123.json"
+    paths.write_json_atomic(breadcrumb, {"label": "leftover"}, restrict=False)
+
+    exit_code = deploy.main(["--plan", "missing-plan", "--offer", "111"])
+
+    assert exit_code == 1
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert breadcrumb.name in output
+    assert "status.py" in output
+    assert breadcrumb.exists()
+
+
+def test_unexpected_post_creation_exception_warns_instance_is_still_billing(
+        monkeypatch, capsys):
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    client = StubClient()
+    running = {"id": 12345678, "actual_status": "running",
+               "ports": {"8000/tcp": [{"HostPort": "41234"}]},
+               "public_ipaddr": "1.2.3.4"}
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "vast-secret")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+    monkeypatch.setattr(deploy, "_search_offer", lambda *a, **k: offer())
+    monkeypatch.setattr(deploy, "wait_for_running",
+                        lambda *a, **k: {"ok": True, "instance": running})
+
+    def fail_endpoint(*args, **kwargs):
+        raise RuntimeError("endpoint extraction exploded")
+
+    monkeypatch.setattr(deploy.api, "external_port", fail_endpoint)
+    exit_code = deploy.main([
+        "--plan", "llama31-8b-fp8", "--offer", "111", "--yes"
+    ])
+
+    assert exit_code == 1
+    assert client.created
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "still running and still billing" in output
+    assert "destroy.py --instance 12345678" in output
+
+
+def test_wait_for_running_survives_transient_api_error():
+    running = {"id": 12345678, "actual_status": "running", "ports": {}}
+    client = StubClient(instance_states=[api.ApiError("temporary outage"), running])
+    sleeps = []
+    result = deploy.wait_for_running(
+        client, 12345678, timeout_s=300, poll_s=5, sleeper=sleeps.append,
+        clock=iter([0, 5]).__next__)
+
+    assert result["ok"] is True
+    assert result["instance"] == running
+    assert sleeps == [5]
+
+
+def test_wait_for_running_error_only_timeout_reports_last_error():
+    client = StubClient(instance_states=[api.ApiError("last outage HF_TOKEN")])
+    result = deploy.wait_for_running(
+        client, 12345678, timeout_s=10, poll_s=5, sleeper=lambda s: None,
+        clock=iter([0, 11]).__next__,
+        secrets_to_hide=("vast-key", "endpoint-key", "HF_TOKEN"))
+
+    assert result["ok"] is False
+    assert "last API error" in result["detail"]
+    assert "last outage" in result["detail"]
+    assert "HF_TOKEN" not in result["detail"]
+
+
+def test_server_supplied_status_text_redacts_all_secrets(capsys):
+    state = {"id": 12345678, "actual_status": "loading",
+             "status_msg": "download failed with HF_TOKEN", "ports": {}}
+    client = StubClient(instance_states=[state, state])
+    deploy.wait_for_running(
+        client, 12345678, timeout_s=10, poll_s=5, sleeper=lambda s: None,
+        clock=iter([0, 0, 11]).__next__,
+        secrets_to_hide=("vast-key", "endpoint-key", "HF_TOKEN"))
+
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "HF_TOKEN" not in output
+    assert "***redacted***" in output
+
+
+def test_existing_label_refuses_before_creating(monkeypatch, capsys):
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    registry.add({"instance_id": 87654321, "label": plan()["label"],
+                  "model": plan()["model"], "stack": "vllm", "status": "running",
+                  "dph_total": 0.34})
+    client = StubClient()
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "vast-key")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+
+    exit_code = deploy.main([
+        "--plan", "llama31-8b-fp8", "--offer", "111", "--yes"
+    ])
+
+    assert exit_code != 0
+    assert client.created == []
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "87654321" in output
+    assert "running" in output
+    assert "$0.340/hr" in output
+    assert "destroy.py --instance 87654321" in output
+    assert "different --label" in output
+
+
+def test_force_with_existing_label_creates_second_instance(monkeypatch, capsys):
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    registry.add({"instance_id": 87654321, "label": plan()["label"],
+                  "model": plan()["model"], "stack": "vllm", "status": "running",
+                  "dph_total": 0.34})
+    client = StubClient()
+    running = {"id": 12345678, "actual_status": "running",
+               "ports": {"8000/tcp": [{"HostPort": "41234"}]},
+               "public_ipaddr": "1.2.3.4"}
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "vast-key")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+    monkeypatch.setattr(deploy, "_search_offer", lambda *a, **k: offer())
+    monkeypatch.setattr(deploy, "wait_for_running",
+                        lambda *a, **k: {"ok": True, "instance": running})
+    monkeypatch.setattr(deploy, "wait_for_server",
+                        lambda *a, **k: {"ok": True, "detail": "serving"})
+    monkeypatch.setattr(deploy.verify_endpoint, "verify",
+                        lambda *a, **k: {"ok": True, "checks": [], "measured": {},
+                                         "estimate_delta": None})
+
+    exit_code = deploy.main([
+        "--plan", "llama31-8b-fp8", "--offer", "111", "--yes", "--force", "--json"
+    ])
+
+    assert exit_code == 0
+    assert len(client.created) == 1
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "a second billing instance is being created" in output
 
 
 def test_wait_for_running_polls_until_status_is_running():
