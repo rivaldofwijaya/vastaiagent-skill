@@ -5,7 +5,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SKILLS_DIR = REPO_ROOT / "skills"
-EXPECTED_SKILLS = ["llm-sizing"]  # extended as later skills land
+EXPECTED_SKILLS = ["llm-sizing", "vastai-deploy"]
 
 FORBIDDEN_PHRASES = [
     "CLAUDE_PLUGIN_ROOT", "Bash tool", "Read tool", "Write tool", "Edit tool",
@@ -136,6 +136,26 @@ def test_sizing_skill_describes_one_plan_and_candidate_pricing_workflow():
     assert "find_offers.py" in text
     assert "different `--quant` or `--context`" in text
     assert "resulting plan" in text
+
+
+def test_deploy_skill_requires_explicit_approval_before_creating():
+    text = (SKILLS_DIR / "vastai-deploy" / "SKILL.md").read_text(encoding="utf-8")
+    lowered = text.lower()
+    assert "never create an instance without explicit user approval" in lowered
+    assert "--dry-run" in text
+    assert "--yes" in text
+
+
+def test_deploy_skill_states_the_plain_http_caveat():
+    text = (SKILLS_DIR / "vastai-deploy" / "SKILL.md").read_text(encoding="utf-8")
+    assert "plain HTTP" in text
+    assert "ssh -L" in text
+
+
+def test_troubleshooting_reference_covers_the_known_failures():
+    text = read_text(SKILLS_DIR / "vastai-deploy" / "references" / "troubleshooting.md").lower()
+    for topic in ["out of memory", "401", "direct port", "head", "disk", "image pull"]:
+        assert topic in text
 
 
 def test_gpu_catalog_reference_contains_no_prices():

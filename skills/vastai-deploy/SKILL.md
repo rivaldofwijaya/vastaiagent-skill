@@ -1,0 +1,152 @@
+---
+name: vastai-deploy
+description: Use when a user wants to actually deploy an LLM to a vast.ai GPU instance and get a working OpenAI-compatible endpoint. Runs preflight checks, searches live offers, gets explicit cost approval, creates and registers the instance, waits for the model server, verifies it with a real completion, and reports the connection details.
+---
+
+# Deploy an LLM to vast.ai
+
+## Step 0 — resolve the bundle and the interpreter (do this once per session)
+
+**Bundle root.** Find it in this order and stop at the first that works:
+
+1. If the environment variable `VASTAI_LLM_ROOT` is set, that is the root.
+2. Otherwise, starting from the directory containing this file, walk upward until you
+   reach a directory containing `scripts/vastlib/`. That directory is the root.
+3. Otherwise, ask the user for the path to their checkout. Do not guess.
+
+Call the resolved root `<BUNDLE>` below.
+
+**Interpreter.** Try these in order and use the first that reports version 3.9 or later:
+
+```
+python3 --version
+python --version
+py -3 --version
+```
+
+Call the working one `<PY>` below.
+
+**State it back.** Tell the user once, in one line: the bundle root you resolved and the
+interpreter you will use. A wrong resolution must be visible, not silent.
+
+## Step 1 — preflight
+
+Before an operation that could spend money, run:
+
+```
+<PY> <BUNDLE>/scripts/preflight.py --projected-usd <estimated-cost-of-this-run>
+```
+
+The CLI also accepts `--json` for machine-readable checks and `--offline` to skip live
+authentication and balance checks intentionally. If any check fails, relay its remediation
+exactly as printed — it is already written for the user's platform. Do not continue in a
+degraded mode and do not work around a TLS failure.
+
+## Step 2 — get a plan
+
+If the user does not already have a deploy plan, run the `llm-sizing` skill first. A plan
+lives in the state directory as `deploy-plan-<label>.json`. The sizing script is
+`size_model.py`; it reads the model's real configuration, writes the plan, and reports
+estimates without prices. Do not invent a plan or a price.
+
+## Step 3 — find live offers
+
+```
+<PY> <BUNDLE>/scripts/find_offers.py --plan <label>
+```
+
+`--plan` accepts a plan label or a path to a deploy-plan JSON file. Add `--limit <n>` to
+control how many offers the API query may return, `--json` for the ranked result object, or
+`--no-relaxations` to search only the original requirements. Relaxations are enabled by
+default and are tried in this order: halve context, quantize to fp8, then allow interruptible
+instances.
+
+Present the top candidates with live $/hr, projected daily and monthly cost, location,
+reliability, and the other fields shown by the script. If an offer was found only after a
+relaxation, say which one and what the user gave up. If nothing matched after all attempted
+relaxations, say so and include the script's non-zero result; do not present an unavailable
+price.
+
+## Step 4 — approval gate
+
+**Never create an instance without explicit user approval.** Show the total cost per hour, per
+day, and per month, and wait for a clear yes.
+
+To show exactly what would happen without creating anything:
+
+```
+<PY> <BUNDLE>/scripts/deploy.py --plan <label> --offer <offer-id> --dry-run
+```
+
+Only after the user approves:
+
+```
+<PY> <BUNDLE>/scripts/deploy.py --plan <label> --offer <offer-id> --yes
+```
+
+Without `--yes` the script prints the cost and exits with status 2 without creating anything.
+That is the gate; do not bypass it by other means. `--force` is a separate, deliberate opt-in
+that permits a second billing instance when the registry already has a non-destroyed instance
+with the same label. Without `--force`, deploy refuses and prints the existing instance id,
+status, and rate.
+
+## Step 5 — wait and verify
+
+Before the create request, `deploy.py` writes a deployment breadcrumb in the state directory.
+It creates the instance, then commits its registry row, and removes the breadcrumb only after
+that registry write succeeds. A failed or uncertain create response retains the breadcrumb.
+At startup, leftover breadcrumbs produce a warning because an instance may exist and still be
+billing. Do not retry blindly: check the retained attempt with `status.py` or in the vast.ai
+console, and destroy any instance you find before retrying. The output also names the cleanup
+recipe `destroy.py --instance <id>` when an instance id is known.
+
+After the registry row is committed, the script polls `actual_status` until it is `running`.
+It then reconciles the mapped host port, waits for `/v1/models`, and uses the verification
+function from `verify_endpoint.py` as the gate. Weight download and CUDA graph capture can take
+more than ten minutes; report progress rather than assuming failure. If the server never
+answers, the script fetches container logs from the API. Match what they say against
+`references/troubleshooting.md` and propose a specific fix. Do not guess.
+
+The verify context probe confirms that a real completion request with the requested
+`max_tokens` is accepted. `accepted_tokens` is taken from the server's `usage` when the
+server supplies `completion_tokens` or `total_tokens`; it is `None` otherwise. This probe does
+not measure the model's true context ceiling.
+
+## Step 6 — report
+
+Hand the user the base URL, the model id, measured TTFT, measured decode rate, $/hr, and a
+connect recipe for whatever they said they will use (see the `vastai-manage` skill's
+`references/connect-recipes.md`) in the shell dialect for their platform. The deployment
+report stores the generated endpoint API key in the protected deployment registry instead of
+printing it; JSON output redacts it.
+
+`tokens_per_second` comes from the server's reported completion-token usage when available and
+has `tokens_exact: true`. Otherwise it is a streamed-chunk count and is approximate, marked
+with `tokens_exact: false`; never present that fallback as an exact token rate.
+
+**Always state this caveat**: the endpoint is exposed over vast.ai's mapped public port,
+which is plain HTTP. The generated API key controls access, but traffic is unencrypted. Offer
+the `ssh -L` tunnel alternative for anyone who needs confidentiality; the exact recommended
+command suppresses the remote shell:
+
+```
+ssh -N -L 8000:localhost:8000 -p <ssh-port> root@<ip>
+```
+
+Then use `http://localhost:8000/v1` as the base URL. This bundle does not do TLS termination.
+
+Always end by naming the hourly cost and the destroy command. A forgotten instance bills until
+it is destroyed.
+
+## Exit status
+
+The normal CLIs return 0 on success and 1 on an operational failure. `find_offers.py` returns
+1 when no offers match after all enabled searches. `deploy.py` returns 0 for a successful
+dry-run or completed deployment, 1 for deployment/setup failure, and 2 for the explicit
+no-`--yes` approval refusal. Argument-parser usage errors use argparse's status 2.
+
+## References
+
+- `references/vast-api.md` — the REST fields that bite
+- `references/vllm-launch.md`, `references/sglang-launch.md`, `references/llamacpp-launch.md`
+- `references/troubleshooting.md` — startup OOM, gated models, unreachable ports, and the rest
