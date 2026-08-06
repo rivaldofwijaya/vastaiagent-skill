@@ -126,3 +126,21 @@ def test_main_exits_non_zero_when_no_offers_are_found(monkeypatch, capsys):
 def test_main_fails_clearly_when_plan_missing(capsys):
     assert find_offers.main(["--plan", "nonexistent"]) == 1
     assert "size_model.py" in capsys.readouterr().err
+
+
+def test_main_writes_offers_cache_with_displayed_records_and_fetched_at(monkeypatch, capsys):
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    monkeypatch.setattr(find_offers.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(find_offers.api, "VastClient",
+                        lambda *a, **k: StubClient([offers()]))
+    assert find_offers.main(["--plan", "llama31-8b-fp8"]) == 0
+
+    cache_path = paths.offers_path("llama31-8b-fp8")
+    assert cache_path.is_file()
+    cached = json.loads(cache_path.read_text(encoding="utf-8"))
+    assert cached["label"] == "llama31-8b-fp8"
+    assert isinstance(cached["fetched_at"], int)
+    assert [o["id"] for o in cached["offers"]] == [111, 222]
+    assert cached["offers"][0]["dph_total"] == 0.34
+
+    assert "offers-llama31-8b-fp8.json" in capsys.readouterr().out

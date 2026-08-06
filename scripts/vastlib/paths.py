@@ -43,6 +43,10 @@ def plan_path(label):
     return state_dir() / "deploy-plan-{}.json".format(label)
 
 
+def offers_path(label):
+    return state_dir() / "offers-{}.json".format(label)
+
+
 def _current_windows_user():
     domain = os.environ.get("USERDOMAIN")
     user = os.environ.get("USERNAME") or getpass.getuser()

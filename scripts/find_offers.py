@@ -8,6 +8,7 @@ relaxations that would open it up - never quietly replaced with a guess.
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 
 from vastlib import api, console, paths
@@ -137,10 +138,19 @@ def main(argv=None):
         console.error(redact(str(exc), key))
         return 1
 
+    label = plan.get("label") or options.plan
+    offers_file = paths.offers_path(label)
+    paths.write_json_atomic(offers_file, {
+        "label": label,
+        "fetched_at": int(time.time()),
+        "offers": result["offers"],
+    }, restrict=False)
+
     if options.json:
         console.emit(json.dumps(result, indent=2, ensure_ascii=False))
     else:
         console.emit(render(result, plan))
+    console.emit("\nOffers written to: {}".format(offers_file))
     return 0 if result["offers"] else 1
 
 

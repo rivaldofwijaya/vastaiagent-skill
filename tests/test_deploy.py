@@ -1,4 +1,5 @@
 import json
+import time
 
 import pytest
 
@@ -25,6 +26,16 @@ def plan():
 
 def offer():
     return load("offers_search.json")["offers"][0]
+
+
+def write_offers_cache(label="llama31-8b-fp8", offers=None, fetched_at=None):
+    payload = {
+        "label": label,
+        "fetched_at": int(time.time()) if fetched_at is None else fetched_at,
+        "offers": offers if offers is not None else load("offers_search.json")["offers"],
+    }
+    paths.write_json_atomic(paths.offers_path(label), payload, restrict=False)
+    return payload
 
 
 class StubClient:
@@ -185,13 +196,13 @@ def test_leftover_breadcrumb_at_startup_warns_without_deleting(monkeypatch, caps
 def test_unexpected_post_creation_exception_warns_instance_is_still_billing(
         monkeypatch, capsys):
     paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    write_offers_cache()
     client = StubClient()
     running = {"id": 12345678, "actual_status": "running",
                "ports": {"8000/tcp": [{"HostPort": "41234"}]},
                "public_ipaddr": "1.2.3.4"}
     monkeypatch.setattr(deploy.api, "load_api_key", lambda: "vast-secret")
     monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
-    monkeypatch.setattr(deploy, "_search_offer", lambda *a, **k: offer())
     monkeypatch.setattr(deploy, "wait_for_running",
                         lambda *a, **k: {"ok": True, "instance": running})
 
@@ -278,6 +289,7 @@ def test_existing_label_refuses_before_creating(monkeypatch, capsys):
 
 def test_force_with_existing_label_creates_second_instance(monkeypatch, capsys):
     paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    write_offers_cache()
     registry.add({"instance_id": 87654321, "label": plan()["label"],
                   "model": plan()["model"], "stack": "vllm", "status": "running",
                   "dph_total": 0.34})
@@ -287,7 +299,6 @@ def test_force_with_existing_label_creates_second_instance(monkeypatch, capsys):
                "public_ipaddr": "1.2.3.4"}
     monkeypatch.setattr(deploy.api, "load_api_key", lambda: "vast-key")
     monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
-    monkeypatch.setattr(deploy, "_search_offer", lambda *a, **k: offer())
     monkeypatch.setattr(deploy, "wait_for_running",
                         lambda *a, **k: {"ok": True, "instance": running})
     monkeypatch.setattr(deploy, "wait_for_server",
@@ -371,6 +382,7 @@ def test_dry_run_main_creates_nothing(monkeypatch, tmp_path, capsys):
     from vastlib import paths
 
     paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    write_offers_cache()
     client = StubClient()
     monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
     monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
@@ -381,17 +393,67 @@ def test_dry_run_main_creates_nothing(monkeypatch, tmp_path, capsys):
     assert "/api/v0/asks/111/" in capsys.readouterr().out
 
 
+def test_dry_run_fails_helpfully_without_cached_offers(capsys):
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    exit_code = deploy.main(["--plan", "llama31-8b-fp8", "--offer", "111", "--dry-run"])
+    assert exit_code == 1
+    assert "find_offers.py" in capsys.readouterr().err
+
+
 def test_main_requires_approval_without_yes(monkeypatch, capsys):
     from vastlib import paths
 
     paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    write_offers_cache()
     client = StubClient()
     monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
     monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
-    monkeypatch.setattr(deploy, "_search_offer", lambda *a, **k: offer())
     exit_code = deploy.main(["--plan", "llama31-8b-fp8", "--offer", "111"])
     assert exit_code == 2
     assert client.created == []
     output = capsys.readouterr().out
     assert "--yes" in output
     assert "$8.16" in output  # daily cost shown before any approval
+    assert "find_offers.py cache" in output
+
+
+def test_main_errors_helpfully_when_offers_file_missing(monkeypatch, capsys):
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    client = StubClient()
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+    exit_code = deploy.main(["--plan", "llama31-8b-fp8", "--offer", "111", "--yes"])
+    assert exit_code == 1
+    assert client.created == []
+    output = capsys.readouterr().err
+    assert "find_offers.py" in output
+    assert "llama31-8b-fp8" in output
+
+
+def test_main_errors_helpfully_when_offer_id_not_cached(monkeypatch, capsys):
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    write_offers_cache()
+    client = StubClient()
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+    exit_code = deploy.main(["--plan", "llama31-8b-fp8", "--offer", "999999", "--yes"])
+    assert exit_code == 1
+    assert client.created == []
+    output = capsys.readouterr().err
+    assert "999999" in output
+    assert "find_offers.py" in output
+
+
+def test_main_warns_but_proceeds_when_cached_offer_is_stale(monkeypatch, capsys):
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    stale_fetched_at = int(time.time()) - (31 * 60)
+    write_offers_cache(fetched_at=stale_fetched_at)
+    client = StubClient()
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+    exit_code = deploy.main(["--plan", "llama31-8b-fp8", "--offer", "111"])
+    assert exit_code == 2  # still gated on --yes, but got past the offer lookup
+    output = capsys.readouterr()
+    combined = output.out + output.err
+    assert "minutes old" in combined
+    assert "$8.16" in output.out

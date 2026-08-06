@@ -29,6 +29,11 @@ def test_state_dir_is_private_on_posix(tmp_path, monkeypatch):
     assert (created.stat().st_mode & 0o777) == 0o700
 
 
+def test_offers_path_is_scoped_to_label(tmp_path, monkeypatch):
+    monkeypatch.setenv("VASTAI_LLM_HOME", str(tmp_path / "state"))
+    assert paths.offers_path("llama31-8b-fp8") == paths.state_dir() / "offers-llama31-8b-fp8.json"
+
+
 def test_write_json_atomic_round_trips_non_ascii(tmp_path):
     target = tmp_path / "r.json"
     paths.write_json_atomic(target, {"model": "café/modèle-中文"})

@@ -322,11 +322,74 @@ def _load_plan(reference):
     return None
 
 
-def _search_offer(client, plan, offer_id):
-    for offer in client.search_offers(api.build_offer_query(plan), limit=50):
-        if int(offer["id"]) == int(offer_id):
-            return offer
-    return None
+OFFER_STALE_THRESHOLD_S = 30 * 60
+
+
+def _load_cached_offer(label, offer_id):
+    """Resolve `--offer` against the offers file find_offers.py wrote for this label.
+
+    vast.ai's search endpoint returns a rotating sample, not a stable ranked list: an
+    id obtained from find_offers.py seconds ago can already be absent from a fresh
+    search. Re-searching to validate the id therefore produces constant false
+    negatives. Instead we trust the record the user was shown, and let
+    create_instance be the sole authority on whether the offer is still rentable.
+    """
+    offers_file = paths.offers_path(label)
+    if not offers_file.is_file():
+        return {
+            "ok": False,
+            "error": (
+                "no cached offers found for label {!r}. Run find_offers.py --plan {} "
+                "first, then deploy with an offer id from its output."
+            ).format(label, label),
+        }
+    data = paths.read_json(offers_file) or {}
+    offer = None
+    for candidate in data.get("offers", []):
+        try:
+            if int(candidate.get("id")) == int(offer_id):
+                offer = candidate
+                break
+        except (TypeError, ValueError):
+            continue
+    if offer is None:
+        return {
+            "ok": False,
+            "error": (
+                "offer {} is not among the offers found for label {!r} in {}. Re-run "
+                "find_offers.py --plan {} to refresh the available offers."
+            ).format(offer_id, label, offers_file, label),
+        }
+
+    fetched_at = data.get("fetched_at")
+    age_s = None
+    stale_message = None
+    if isinstance(fetched_at, (int, float)):
+        age_s = max(0, int(time.time()) - int(fetched_at))
+        if age_s > OFFER_STALE_THRESHOLD_S:
+            stale_message = (
+                "the cached price for offer {} (label {!r}) is {} minutes old; prices "
+                "may have moved since. Re-run find_offers.py --plan {} for a fresh "
+                "quote if you want certainty."
+            ).format(offer_id, label, age_s // 60, label)
+
+    return {
+        "ok": True,
+        "offer": offer,
+        "fetched_at": fetched_at,
+        "age_s": age_s,
+        "stale_message": stale_message,
+    }
+
+
+def _format_fetched_at(fetched_at, age_s):
+    if not isinstance(fetched_at, (int, float)):
+        return "unknown time"
+    when = time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime(fetched_at))
+    if age_s is None:
+        return when
+    minutes = max(0, age_s) // 60
+    return "{} ({} minutes ago)".format(when, minutes)
 
 
 def _public_row(row):
@@ -491,6 +554,12 @@ def main(argv=None):
     generated_key = generate_api_key()
 
     if options.dry_run:
+        lookup = _load_cached_offer(label, options.offer)
+        if not lookup["ok"]:
+            console.error(lookup["error"])
+            return 1
+        if lookup["stale_message"]:
+            console.warn(lookup["stale_message"])
         payload = dry_run_payload(plan, options.offer, generated_key, hf_token)
         console.emit(console.heading("Dry run - nothing was created"))
         console.emit(json.dumps(payload, indent=2, ensure_ascii=False))
@@ -507,16 +576,13 @@ def main(argv=None):
         return 1
     client = api.VastClient(key)
 
-    try:
-        offer = _search_offer(client, plan, options.offer)
-    except api.ApiError as exc:
-        console.error(_redact(str(exc), key, generated_key, hf_token))
+    lookup = _load_cached_offer(label, options.offer)
+    if not lookup["ok"]:
+        console.error(lookup["error"])
         return 1
-    if offer is None:
-        console.error(
-            "offer {} is no longer available for this plan. Re-run find_offers.py; vast.ai "
-            "inventory changes hourly.".format(options.offer))
-        return 1
+    if lookup["stale_message"]:
+        console.warn(lookup["stale_message"])
+    offer = lookup["offer"]
 
     projection = plan_projection(plan, offer)
     console.emit(_redact(console.heading("About to create a billing instance"),
@@ -530,6 +596,11 @@ def main(argv=None):
     console.emit(_redact(
         "  cost  : ${:.3f}/hr = ${:.2f}/day = ${:.2f}/month".format(
             projection["hourly"], projection["daily"], projection["monthly"]),
+        *secrets_to_hide))
+    console.emit(_redact(
+        "  quote : from find_offers.py cache, fetched {}. Not a live re-check; vast.ai "
+        "prices change hourly.".format(
+            _format_fetched_at(lookup["fetched_at"], lookup["age_s"])),
         *secrets_to_hide))
     if not options.yes:
         console.emit("\nNothing was created. Re-run with --yes to approve this cost.")
