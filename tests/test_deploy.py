@@ -345,6 +345,131 @@ def test_wait_for_running_times_out_and_reports_last_state():
     assert "loading" in result["detail"]
 
 
+def test_wait_for_running_waiting_line_includes_state_detail(capsys):
+    state = {"id": 12345678, "actual_status": "loading",
+              "status_msg": "8215752c2c23: Verifying Checksum", "ports": {}}
+    client = StubClient(instance_states=[state])
+    deploy.wait_for_running(
+        client, 12345678, timeout_s=10, poll_s=5, sleeper=lambda s: None,
+        clock=iter([0, 5, 11]).__next__)
+
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "Verifying Checksum" in output
+
+
+def test_wait_for_running_does_not_reprint_unchanged_detail_but_heartbeats():
+    state = {"id": 12345678, "actual_status": "loading",
+              "status_msg": "8215752c2c23: Verifying Checksum", "ports": {}}
+    # Same detail on every poll; clock advances past one heartbeat interval before
+    # the timeout. Sequence: started=0, then elapsed at 10 (print), 70 (>=60s
+    # since the print at 10 -> heartbeat), 130 (timeout, no further print).
+    import vastlib.console as console_module
+    original_emit = console_module.emit
+    printed = []
+
+    def capture_emit(text, stream=None):
+        printed.append(str(text))
+
+    console_module.emit = capture_emit
+    try:
+        client = StubClient(instance_states=[state] * 3)
+        deploy.wait_for_running(
+            client, 12345678, timeout_s=100, poll_s=5,
+            sleeper=lambda s: None,
+            clock=iter([0, 10, 70, 130]).__next__)
+    finally:
+        console_module.emit = original_emit
+
+    # One immediate print (detail first seen) + one heartbeat (60s later) = 2 lines,
+    # not one line per poll (which would be 3).
+    assert len(printed) == 2
+    assert "still waiting" in printed[1]
+
+
+def test_wait_for_running_prints_immediately_on_changed_detail(capsys):
+    loading = {"id": 12345678, "actual_status": "loading",
+               "status_msg": "Downloading", "ports": {}}
+    extracting = {"id": 12345678, "actual_status": "loading",
+                  "status_msg": "Extracting", "ports": {}}
+    client = StubClient(instance_states=[loading, extracting])
+    deploy.wait_for_running(
+        client, 12345678, timeout_s=200, poll_s=5, sleeper=lambda s: None,
+        clock=iter([0, 1, 2, 200]).__next__)
+
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "Downloading" in output
+    assert "Extracting" in output
+
+
+def test_wait_for_running_timeout_while_pulling_names_timeout_flag():
+    state = {"id": 12345678, "actual_status": "loading",
+              "status_msg": "8215752c2c23: Verifying Checksum", "ports": {}}
+    client = StubClient(instance_states=[state] * 2)
+    result = deploy.wait_for_running(
+        client, 12345678, timeout_s=10, poll_s=5, sleeper=lambda s: None,
+        clock=iter([0, 5, 11]).__next__)
+
+    assert result["ok"] is False
+    assert "--timeout" in result["detail"]
+    assert "downloading" in result["detail"].lower()
+
+
+def test_wait_for_running_timeout_without_pull_progress_omits_timeout_flag_hint():
+    state = {"id": 12345678, "actual_status": "loading", "ports": {}}
+    client = StubClient(instance_states=[state] * 2)
+    result = deploy.wait_for_running(
+        client, 12345678, timeout_s=10, poll_s=5, sleeper=lambda s: None,
+        clock=iter([0, 5, 11]).__next__)
+
+    assert result["ok"] is False
+    assert "--timeout" not in result["detail"]
+
+
+def test_wait_for_port_mapping_waiting_line_includes_state_detail(capsys):
+    state = {"id": 12345678, "actual_status": "loading",
+              "status_msg": "layer123: Downloading", "ports": {},
+              "public_ipaddr": "1.2.3.4"}
+    client = StubClient(instance_states=[state])
+    deploy.wait_for_port_mapping(
+        client, 12345678, 8000, timeout_s=10, poll_s=5, sleeper=lambda s: None,
+        clock=iter([0, 5, 11]).__next__)
+
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "Downloading" in output
+
+
+def test_wait_for_port_mapping_timeout_while_pulling_names_timeout_flag():
+    state = {"id": 12345678, "actual_status": "loading",
+              "status_msg": "layer123: Extracting", "ports": {},
+              "public_ipaddr": "1.2.3.4"}
+    client = StubClient(instance_states=[state] * 2)
+    result = deploy.wait_for_port_mapping(
+        client, 12345678, 8000, timeout_s=10, poll_s=5, sleeper=lambda s: None,
+        clock=iter([0, 5, 11]).__next__)
+
+    assert result["ok"] is False
+    assert "--timeout" in result["detail"]
+
+
+def test_wait_for_port_mapping_secrets_redacted_in_waiting_line(capsys):
+    state = {"id": 12345678, "actual_status": "loading",
+              "status_msg": "download failed with HF_TOKEN", "ports": {},
+              "public_ipaddr": "1.2.3.4"}
+    client = StubClient(instance_states=[state, state])
+    deploy.wait_for_port_mapping(
+        client, 12345678, 8000, timeout_s=10, poll_s=5, sleeper=lambda s: None,
+        clock=iter([0, 0, 11]).__next__,
+        secrets_to_hide=("HF_TOKEN",))
+
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "HF_TOKEN" not in output
+    assert "***redacted***" in output
+
+
 def test_wait_for_port_mapping_succeeds_on_a_later_poll():
     states = [
         {"id": 12345678, "actual_status": "running", "ports": {},

@@ -22,6 +22,24 @@ DEFAULT_POLL_S = 10
 HOURS_PER_DAY = 24
 DAYS_PER_MONTH = 30
 
+# How often to print a heartbeat line while polling, when the state detail has not
+# changed. Frequent enough that a user watching a long image pull knows the process
+# is alive; infrequent enough not to spam the console every poll_s seconds.
+WAIT_HEARTBEAT_INTERVAL_S = 60
+
+# Substrings vast.ai's status text uses while a container image is still being
+# pulled/unpacked (Docker's own progress vocabulary, echoed back verbatim by the
+# API). Used only to make a timeout message more actionable, never to suppress it.
+IMAGE_PULL_PROGRESS_MARKERS = (
+    "Downloading", "Extracting", "Verifying Checksum", "Pulling fs layer",
+    "Pull complete",
+)
+
+
+def _looks_like_image_pull_in_progress(detail):
+    text = str(detail or "")
+    return any(marker in text for marker in IMAGE_PULL_PROGRESS_MARKERS)
+
 
 def generate_api_key():
     return "sk-vast-" + secrets.token_urlsafe(32)
@@ -222,6 +240,8 @@ def wait_for_running(client, instance_id, timeout_s=DEFAULT_WAIT_S, poll_s=DEFAU
     last = None
     last_detail = "no instance state returned"
     last_error = None
+    last_printed_detail = None
+    last_heartbeat_elapsed = 0.0
     instance = None
     while True:
         try:
@@ -241,18 +261,32 @@ def wait_for_running(client, instance_id, timeout_s=DEFAULT_WAIT_S, poll_s=DEFAU
                     return {"ok": False, "instance": instance,
                             "detail": "instance entered state {!r}: {}".format(
                                 _redact(last, *secrets_to_hide), last_detail)}
-        if clock() - started >= timeout_s:
+        elapsed = clock() - started
+        if elapsed >= timeout_s:
             if last_error is not None and last is None:
                 detail = "timed out after {}s; last API error: {}".format(
                     timeout_s, last_error)
             else:
                 detail = "timed out after {}s; last state was {!r}: {}".format(
                     timeout_s, _redact(last, *secrets_to_hide), last_detail)
+                if _looks_like_image_pull_in_progress(last_detail):
+                    detail += (
+                        " The Docker image appears to have still been downloading when "
+                        "the deadline passed; consider retrying with a larger --timeout.")
             return {"ok": False, "instance": instance,
                     "detail": detail}
-        console.emit(_redact(
-            "  waiting for instance {} (state: {})...".format(instance_id, last_detail),
-            *secrets_to_hide))
+        if last_detail != last_printed_detail:
+            console.emit(_redact(
+                "  waiting for instance {}: {}".format(instance_id, last_detail),
+                *secrets_to_hide))
+            last_printed_detail = last_detail
+            last_heartbeat_elapsed = elapsed
+        elif elapsed - last_heartbeat_elapsed >= WAIT_HEARTBEAT_INTERVAL_S:
+            console.emit(_redact(
+                "  still waiting for instance {} ({:.0f}s elapsed): {}".format(
+                    instance_id, elapsed, last_detail),
+                *secrets_to_hide))
+            last_heartbeat_elapsed = elapsed
         sleeper(poll_s)
 
 
@@ -270,15 +304,20 @@ def wait_for_port_mapping(client, instance_id, container_port, timeout_s=DEFAULT
     started = clock()
     instance = None
     last_error = None
+    last_detail = "no instance state returned"
+    last_printed_detail = None
+    last_heartbeat_elapsed = 0.0
     while True:
         try:
             instance = client.get_instance(instance_id)
         except api.ApiError as exc:
             last_error = _redact(str(exc), *secrets_to_hide)
             instance = None
+            last_detail = "API error: {}".format(last_error)
         else:
             if instance:
                 last_error = None
+                last_detail = _instance_detail(instance, secrets_to_hide)
                 port = api.external_port(instance, container_port)
                 public_ipaddr = instance.get("public_ipaddr")
                 if port and public_ipaddr:
@@ -295,10 +334,24 @@ def wait_for_port_mapping(client, instance_id, container_port, timeout_s=DEFAULT
                 "without a usable direct-port mapping.".format(
                     elapsed, public_ipaddr, raw_ports, last_error)
             )
+            if _looks_like_image_pull_in_progress(last_detail):
+                detail += (
+                    " The Docker image appears to have still been downloading when the "
+                    "deadline passed; consider retrying with a larger --timeout.")
             return {"ok": False, "instance": instance, "detail": detail}
-        console.emit(_redact(
-            "  waiting for instance {} to publish its port mapping...".format(instance_id),
-            *secrets_to_hide))
+        if last_detail != last_printed_detail:
+            console.emit(_redact(
+                "  waiting for instance {} to publish its port mapping: {}".format(
+                    instance_id, last_detail),
+                *secrets_to_hide))
+            last_printed_detail = last_detail
+            last_heartbeat_elapsed = elapsed
+        elif elapsed - last_heartbeat_elapsed >= WAIT_HEARTBEAT_INTERVAL_S:
+            console.emit(_redact(
+                "  still waiting for instance {} to publish its port mapping "
+                "({:.0f}s elapsed): {}".format(instance_id, elapsed, last_detail),
+                *secrets_to_hide))
+            last_heartbeat_elapsed = elapsed
         sleeper(poll_s)
 
 

@@ -267,7 +267,20 @@ def decode_tokens_per_second(geometry, quant, gpu, num_gpus, concurrency):
     }
 
 
-def recommended_disk_gb(param_count, quant):
-    """Weights plus room for the download, the image, and the HF cache copy."""
+# Unpacked-image disk allowances, per serving stack. These are approximate and
+# derived from the actual images pinned in stacks.IMAGES (vLLM and SGLang ship
+# a full CUDA/cuDNN/PyTorch userspace and are large; llama.cpp's CUDA image is
+# far smaller). Revisit these numbers if the pinned images in stacks.py change.
+IMAGE_DISK_ALLOWANCE_GB = {
+    "vllm": 25,
+    "sglang": 25,
+    "llamacpp": 5,
+}
+DEFAULT_IMAGE_DISK_ALLOWANCE_GB = IMAGE_DISK_ALLOWANCE_GB["vllm"]
+
+
+def recommended_disk_gb(param_count, quant, stack="vllm"):
+    """Weights plus room for the download, the serving image, and the HF cache copy."""
     weights_gb = gb(weights_bytes(param_count, quant))
-    return int(max(30, weights_gb * 2 + 20))
+    image_gb = IMAGE_DISK_ALLOWANCE_GB.get(stack, DEFAULT_IMAGE_DISK_ALLOWANCE_GB)
+    return int(max(30, weights_gb * 2 + 20 + image_gb))

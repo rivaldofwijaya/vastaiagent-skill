@@ -148,6 +148,27 @@ def test_recommended_disk_leaves_room_for_the_download():
     assert disk >= 30
 
 
+def test_recommended_disk_for_vllm_exceeds_model_only_figure_by_image_allowance():
+    info = llama_8b()
+    weights_gb = sizing.gb(sizing.weights_bytes(info.param_count, "bf16"))
+    model_only = int(max(30, weights_gb * 2 + 20))
+    vllm_disk = sizing.recommended_disk_gb(info.param_count, "bf16", "vllm")
+    assert vllm_disk >= model_only + sizing.IMAGE_DISK_ALLOWANCE_GB["vllm"] - 1
+
+
+def test_recommended_disk_for_llamacpp_is_smaller_than_vllm_for_same_model():
+    info = llama_8b()
+    vllm_disk = sizing.recommended_disk_gb(info.param_count, "bf16", "vllm")
+    llamacpp_disk = sizing.recommended_disk_gb(info.param_count, "bf16", "llamacpp")
+    assert llamacpp_disk < vllm_disk
+
+
+def test_recommended_disk_defaults_to_vllm_allowance_when_stack_omitted():
+    info = llama_8b()
+    assert (sizing.recommended_disk_gb(info.param_count, "bf16") ==
+            sizing.recommended_disk_gb(info.param_count, "bf16", "vllm"))
+
+
 def test_gpu_catalog_carries_no_prices():
     for gpu in sizing.GPU_CATALOG.values():
         assert not hasattr(gpu, "price")

@@ -80,7 +80,7 @@ def build_plan(geometry, requirements):
             "tensor_parallel": chosen["num_gpus"],
             "candidates": [config["gpu_key"] for config in configs[:4]],
         },
-        "disk_gb": sizing.recommended_disk_gb(geometry.param_count, quant),
+        "disk_gb": sizing.recommended_disk_gb(geometry.param_count, quant, stack),
         "server_args": [],
         "estimates": {
             "decode_tok_s_per_stream": throughput["per_stream"],
