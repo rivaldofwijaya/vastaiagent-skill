@@ -68,6 +68,14 @@ def test_search_offers_unwraps_offers_key():
     assert [offer["id"] for offer in offers] == [111, 222]
 
 
+def test_search_offers_uses_the_search_asks_endpoint():
+    opener = FakeOpener([load("offers_search.json")])
+    api.VastClient("KEY", opener=opener).search_offers({"gpu_ram": {"gte": 24000}})
+    request = opener.requests[0]
+    assert request.get_full_url().endswith("/api/v0/search/asks/")
+    assert request.get_method() == "PUT"
+
+
 def test_auth_error_raised_on_401():
     error = urllib.error.HTTPError(
         "https://console.vast.ai/api/v0/users/current", 401, "Unauthorized", {},
@@ -111,13 +119,20 @@ def test_build_offer_query_from_plan():
     assert query["rentable"] == {"eq": True}
     assert query["verified"] == {"eq": True}
     assert query["inet_down"] == {"gte": 200}
-    assert query["type"] == {"eq": "on-demand"}
+    assert query["type"] == "on-demand"
 
 
 def test_build_offer_query_honors_interruptible():
     plan = {"gpu": {"min_vram_gb": 24, "tensor_parallel": 1}, "disk_gb": 40,
             "requirements": {"interruptible": True}}
-    assert api.build_offer_query(plan)["type"] == {"eq": "bid"}
+    assert api.build_offer_query(plan)["type"] == "bid"
+
+
+def test_offer_query_sends_type_as_a_bare_string():
+    # The real vast.ai search API rejects `type` wrapped in an operator dict
+    # (HTTP 400: "q.type: Input should be ..."), unlike every other field here.
+    plan = {"gpu": {"min_vram_gb": 24, "tensor_parallel": 1}, "disk_gb": 40}
+    assert isinstance(api.build_offer_query(plan)["type"], str)
 
 
 def test_relaxations_are_ordered_and_change_the_plan():

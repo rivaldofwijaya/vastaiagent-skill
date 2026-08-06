@@ -97,7 +97,10 @@ def build_offer_query(plan):
         "inet_down": {"gte": 200},
         "rentable": {"eq": True},
         "verified": {"eq": True},
-        "type": {"eq": offer_type},
+        # `type` is the one field the vast.ai search API takes as a bare string,
+        # not an operator dict ({"eq": ...} is rejected with HTTP 400). Do not
+        # "normalise" this back into a dict form to match the other fields.
+        "type": offer_type,
     }
 
 
@@ -239,7 +242,7 @@ class VastClient:
         body = dict(query)
         body["order"] = [[order, "asc"]]
         body["limit"] = limit
-        payload = self._request("PUT", "/api/v0/bundles/", body={"q": body})
+        payload = self._request("PUT", "/api/v0/search/asks/", body={"q": body})
         return payload.get("offers", [])
 
     def create_instance(self, offer_id, body):

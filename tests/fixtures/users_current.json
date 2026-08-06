@@ -1,0 +1,9 @@
+{
+  "id": 4242,
+  "email": "a@b.c",
+  "balance": 0,
+  "credit": 9.4007042097,
+  "billing_creditonly": 1,
+  "can_pay": true,
+  "balance_threshold": -0.01
+}

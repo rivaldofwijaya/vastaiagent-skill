@@ -87,20 +87,49 @@ def check_auth(client):
             "Check network connectivity. If you are behind a proxy, set HTTPS_PROXY:\n"
             + env_set_command("HTTPS_PROXY", "http://proxy:8080"),
         )
+    amount, field = spendable_balance(user)
+    balance_text = "{} ${:.2f}".format(field, amount) if amount is not None else "balance unknown"
     result = _result(
         "auth", True,
-        "authenticated as {}, balance ${}".format(
-            user.get("email", "unknown"), user.get("balance", "?")
+        "authenticated as {}, {}".format(
+            user.get("email", "unknown"), balance_text
         ),
     )
     result["user"] = user
     return result
 
 
+def spendable_balance(user):
+    """Return (amount, field_name) for the account's spendable balance.
+
+    vast.ai's credit-only accounts report their real spendable figure in
+    `credit`, not `balance` (`balance` is 0 and unrelated on those accounts).
+    Prefer `credit` when it is present and numeric, falling back to `balance`.
+    Never sum the two. Returns (None, None) when neither field is a usable
+    number, so callers can report "unable to determine" instead of $0.00.
+    """
+    for field in ("credit", "balance"):
+        value = user.get(field)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return float(value), field
+    return None, None
+
+
 def check_balance(user, projected_usd):
-    balance = float(user.get("balance") or 0.0)
-    detail = "balance ${:.2f}, projected run cost ${:.2f}".format(balance, projected_usd)
-    if projected_usd and balance < projected_usd:
+    amount, field = spendable_balance(user)
+    if amount is None:
+        detail = (
+            "balance unknown (no numeric `credit` or `balance` field in the account "
+            "response), projected run cost ${:.2f}".format(projected_usd)
+        )
+        return _result(
+            "balance", True, detail,
+            "vast.ai did not return a usable credit or balance figure, so this could not "
+            "be checked. Confirm you have enough funds at "
+            "https://cloud.vast.ai/billing/ before deploying.",
+        )
+    detail = "{} ${:.2f}, projected run cost ${:.2f}".format(field, amount, projected_usd)
+    if projected_usd and amount < projected_usd:
         return _result(
             "balance", False, detail,
             "Add credit at https://cloud.vast.ai/billing/ before deploying, or choose a "

@@ -3,6 +3,7 @@ import sys
 import pytest
 
 import preflight
+from fixtures import load
 from vastlib import api
 
 
@@ -80,6 +81,24 @@ def test_balance_check_fails_when_projected_cost_exceeds_balance():
 
 def test_balance_check_passes_with_headroom():
     assert preflight.check_balance({"balance": 25.0}, projected_usd=8.16)["ok"] is True
+
+
+def test_preflight_uses_credit_when_balance_is_zero():
+    # Real credit-only vast.ai accounts report balance=0 and the spendable
+    # figure in `credit` (see tests/fixtures/users_current.json). The old
+    # code read `balance` and reported $0.00 on a funded account.
+    user = load("users_current.json")
+    result = preflight.check_balance(user, projected_usd=1.50)
+    assert result["ok"] is True
+    assert "credit" in result["detail"]
+    assert "$9.40" in result["detail"]
+    assert "$0.00" not in result["detail"]
+
+
+def test_preflight_reports_unknown_when_no_balance_field_is_present():
+    result = preflight.check_balance({"email": "a@b.c"}, projected_usd=1.50)
+    assert "$0.00" not in result["detail"]
+    assert "unknown" in result["detail"].lower()
 
 
 def test_run_all_stops_at_first_failure(monkeypatch, tmp_path):
