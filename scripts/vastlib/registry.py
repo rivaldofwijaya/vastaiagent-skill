@@ -34,6 +34,12 @@ def save(data):
     return paths.write_json_atomic(paths.registry_path(), data)
 
 
+# add() and update() read the whole registry, mutate it in memory, and write it
+# back. The write itself is atomic (paths.write_json_atomic), but the read-modify-
+# write cycle is not: two concurrent processes could each read, then each write,
+# and one row would be lost. This is accepted because the registry is a
+# single-user local file; if that assumption ever changes, this needs file
+# locking.
 def add(row):
     missing = [field for field in REQUIRED_FIELDS if not row.get(field)]
     if missing:
@@ -62,6 +68,8 @@ def get(instance_id):
     return None
 
 
+# Same read-modify-write caveat as add() above: not safe against concurrent
+# writers, accepted for a single-user local registry.
 def update(instance_id, **fields):
     data = load()
     found = None
