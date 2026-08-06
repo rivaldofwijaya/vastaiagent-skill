@@ -64,9 +64,9 @@ def check_models(base_url, api_key, opener=None):
     entries = entries or []
     models = [entry.get("id") for entry in entries
               if isinstance(entry, dict) and entry.get("id")]
+    served = ", ".join(str(model_id) for model_id in models) or "nothing"
     return {"ok": bool(models), "models": models,
-            "detail": "serving: {}".format(
-                ", ".join(str(model_id) for model_id in models) or "nothing")}
+            "detail": "serving: {}".format(_redact(served, api_key))}
 
 
 def smoke_completion(base_url, api_key, model, opener=None, clock=None, max_tokens=32):
@@ -128,7 +128,7 @@ def smoke_completion(base_url, api_key, model, opener=None, clock=None, max_toke
                     url, _redact(str(exc.reason), api_key))}
 
     ended = clock()
-    text = "".join(pieces)
+    text = _redact("".join(pieces), api_key)
     ttft_ms = ((first_token_at - started) * 1000
                if first_token_at is not None else None)
     total_ms = (ended - started) * 1000
@@ -150,12 +150,12 @@ def smoke_completion(base_url, api_key, model, opener=None, clock=None, max_toke
         "completion_tokens": tokens,
         "tokens_per_second": round(tokens / decode_seconds, 1),
         "tokens_exact": tokens_exact,
-        "detail": detail,
+        "detail": _redact(detail, api_key),
     }
 
 
 def probe_context_limit(base_url, api_key, model, requested_context, opener=None):
-    """Send exactly requested_context as max_tokens and inspect the completion."""
+    """Confirm a real completion for requested_context, not the true context ceiling."""
     url = base_url.rstrip("/") + "/v1/chat/completions"
     body = {
         "model": model,
@@ -201,8 +201,39 @@ def probe_context_limit(base_url, api_key, model, requested_context, opener=None
         return {"ok": False, "accepted_tokens": None,
                 "detail": "server returned no completion for a {}-token request".format(
                     requested_context)}
-    return {"ok": True, "accepted_tokens": int(requested_context),
-            "detail": "accepted a {}-token request".format(requested_context)}
+    choice = choices[0]
+    content = None
+    if isinstance(choice, dict):
+        message = choice.get("message")
+        if isinstance(message, dict):
+            content = message.get("content")
+        if not isinstance(content, str) or not content.strip():
+            delta = choice.get("delta")
+            if isinstance(delta, dict):
+                content = delta.get("content")
+    if not isinstance(content, str) or not content.strip():
+        detail = "server returned a completion with no content for a {}-token request".format(
+            requested_context)
+        return {"ok": False, "accepted_tokens": None,
+                "detail": _redact(detail, api_key)}
+
+    accepted_tokens = None
+    reported_field = None
+    usage = payload.get("usage")
+    if isinstance(usage, dict):
+        for field in ("completion_tokens", "total_tokens"):
+            value = usage.get(field)
+            if isinstance(value, int) and not isinstance(value, bool):
+                accepted_tokens = value
+                reported_field = field
+                break
+    if reported_field:
+        detail = "server reported {} {} for a {}-token request".format(
+            accepted_tokens, reported_field, requested_context)
+    else:
+        detail = "server did not reject a {}-token request".format(requested_context)
+    return {"ok": True, "accepted_tokens": accepted_tokens,
+            "detail": _redact(detail, api_key)}
 
 
 def verify(base_url, api_key, model, expected=None, opener=None, clock=None,
@@ -215,7 +246,9 @@ def verify(base_url, api_key, model, expected=None, opener=None, clock=None,
     if not models["ok"]:
         return {"ok": False, "checks": checks, "measured": {}, "estimate_delta": None}
     if model not in models["models"]:
-        served = ", ".join(str(model_id) for model_id in models["models"]) or "nothing"
+        served = _redact(
+            ", ".join(str(model_id) for model_id in models["models"]) or "nothing",
+            api_key)
         models_check["ok"] = False
         models_check["detail"] = (
             "requested model {!r} is not served; endpoint serves: {}".format(model, served)

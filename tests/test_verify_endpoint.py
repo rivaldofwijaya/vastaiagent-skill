@@ -123,6 +123,56 @@ def test_context_probe_rejects_a_200_error_body():
     assert API_KEY not in result["detail"]
 
 
+def test_context_probe_rejects_a_structurally_valid_but_empty_completion():
+    with MockServer(mode="empty_context_choice") as running:
+        result = verify_endpoint.probe_context_limit(
+            running.base_url, API_KEY, MODEL_ID, requested_context=1024)
+    assert result["ok"] is False
+    assert "no content" in result["detail"]
+
+
+def test_context_probe_rejects_a_completion_with_empty_content():
+    with MockServer(mode="empty_context_content") as running:
+        result = verify_endpoint.probe_context_limit(
+            running.base_url, API_KEY, MODEL_ID, requested_context=1024)
+    assert result["ok"] is False
+    assert "no content" in result["detail"]
+
+
+def test_context_probe_reports_server_usage_when_present():
+    with MockServer(mode="context_usage") as running:
+        result = verify_endpoint.probe_context_limit(
+            running.base_url, API_KEY, MODEL_ID, requested_context=1024)
+    assert result["ok"] is True
+    assert result["accepted_tokens"] == 7
+    assert "server reported" in result["detail"]
+
+
+def test_context_probe_does_not_claim_a_limit_without_usage():
+    with MockServer(mode="context_no_usage") as running:
+        result = verify_endpoint.probe_context_limit(
+            running.base_url, API_KEY, MODEL_ID, requested_context=1024)
+    assert result["ok"] is True
+    assert result["accepted_tokens"] is None
+    assert "did not reject" in result["detail"]
+
+
+def test_served_model_ids_are_redacted():
+    with MockServer(model_ids=["served-{}".format(API_KEY)]) as running:
+        result = verify_endpoint.check_models(running.base_url, API_KEY)
+    assert API_KEY not in result["detail"]
+    assert "***redacted***" in result["detail"]
+
+
+def test_completion_text_is_redacted():
+    with MockServer(mode="echo_key_stream") as running:
+        result = verify_endpoint.smoke_completion(running.base_url, API_KEY, MODEL_ID)
+    assert result["ok"] is True
+    assert API_KEY not in result["text"]
+    assert "***redacted***" in result["text"]
+    assert API_KEY not in result["detail"]
+
+
 def test_verify_rejects_a_models_list_with_only_blank_ids():
     with MockServer(mode="blank_models") as running:
         result = verify_endpoint.verify(running.base_url, API_KEY, MODEL_ID)

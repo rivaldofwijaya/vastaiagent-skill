@@ -57,7 +57,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
-            for word in ["Hello", " from", " the", " mock", " server", "."]:
+            words = ["Hello", " from", " the", " mock", " server", "."]
+            if self.server.mode == "echo_key_stream":
+                words = ["Hello ", self.server.api_key]
+            for word in words:
                 chunk = {"choices": [{"delta": {"content": word}, "index": 0}]}
                 self.wfile.write(("data: " + json.dumps(chunk) + "\n\n").encode("utf-8"))
                 self.wfile.flush()
@@ -77,6 +80,27 @@ class Handler(BaseHTTPRequestHandler):
         if self.server.mode == "context_error":
             self._send(200, {"error": {"message": "context probe failed for {}".format(
                 self.server.api_key)}})
+            return
+
+        if self.server.mode == "empty_context_choice":
+            self._send(200, {"choices": [{}]})
+            return
+
+        if self.server.mode == "empty_context_content":
+            self._send(200, {"choices": [{"message": {"content": ""}}]})
+            return
+
+        if self.server.mode == "context_no_usage":
+            self._send(200, {
+                "choices": [{"message": {"role": "assistant", "content": "ready"}}],
+            })
+            return
+
+        if self.server.mode == "context_usage":
+            self._send(200, {
+                "choices": [{"message": {"role": "assistant", "content": "ready"}}],
+                "usage": {"completion_tokens": 7, "total_tokens": 19},
+            })
             return
 
         self._send(200, {
