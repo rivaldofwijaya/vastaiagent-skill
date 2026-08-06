@@ -137,6 +137,24 @@ def test_no_contract_violations_in_tree():
     assert violations == [], "\n".join(violations)
 
 
+def test_lint_catches_harness_identifier():
+    bad = "value = 'CLAUDE_PLUGIN_ROOT'\n"
+    found = check_source(Path("sample.py"), bad)
+    assert any("harness identifier" in v for v in found)
+
+
+def test_lint_catches_absolute_dev_path():
+    bad = "path = '/Users/example/project'\n"
+    found = check_source(Path("sample.py"), bad)
+    assert any("absolute developer path" in v for v in found)
+
+
+def test_lint_catches_os_path_join():
+    bad = "import os\npath = os.path.join('a', 'b')\n"
+    found = check_source(Path("sample.py"), bad)
+    assert any("os.path.join" in v for v in found)
+
+
 def test_lint_catches_open_without_encoding():
     bad = "def f(p):\n    return open(p).read()\n"
     found = check_source(Path("sample.py"), bad)
