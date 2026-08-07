@@ -363,4 +363,68 @@ def test_the_first_base_model_listed_is_the_one_sized_against():
     })
     info = hf.fetch_geometry("vendor/Model-GGUF", opener=opener)
     assert info.geometry_repo_id == "vendor/Base-27B"
+
+
+def gguf_repo_api_payload_with_sizes():
+    """The ?blobs=true response shape: `siblings` entries gain `size`."""
+    return {
+        "cardData": {"base_model": "vendor/Base-27B"},
+        "siblings": [
+            {"rfilename": "README.md", "size": 1024},
+            {"rfilename": "Model-Q8_0.gguf", "size": 8_051_285_536,
+             "lfs": {"size": 8_051_285_536}},
+            {"rfilename": "Model-Q4_K_M.gguf", "size": 2_381_344_032,
+             "lfs": {"size": 2_381_344_032}},
+            {"rfilename": "mmproj-Model-F16.gguf", "size": 600_000_000},
+        ],
+    }
+
+
+def test_repo_info_reads_file_sizes():
+    opener = _RouteOpener({"api/models/vendor/Model-GGUF":
+                           gguf_repo_api_payload_with_sizes()})
+    info = hf.fetch_repo_info("vendor/Model-GGUF", opener=opener)
+    assert info["file_sizes"]["Model-Q4_K_M.gguf"] == 2_381_344_032
+    assert info["file_sizes"]["mmproj-Model-F16.gguf"] == 600_000_000
+
+
+def test_repo_info_requests_blob_sizes():
+    """Without ?blobs=true the plain /api/models response carries no size field."""
+    opener = _RouteOpener({"api/models/vendor/Model-GGUF":
+                           gguf_repo_api_payload_with_sizes()})
+    hf.fetch_repo_info("vendor/Model-GGUF", opener=opener)
+    assert any("blobs=true" in url for url in opener.seen), opener.seen
+
+
+def test_a_file_without_a_size_is_absent_rather_than_zero():
+    """A zero-byte estimate reads as a fact. Absence reads as unknown, which is true."""
+    payload = gguf_repo_api_payload_with_sizes()
+    payload["siblings"][1] = {"rfilename": "Model-Q8_0.gguf"}
+    opener = _RouteOpener({"api/models/vendor/Model-GGUF": payload})
+    info = hf.fetch_repo_info("vendor/Model-GGUF", opener=opener)
+    assert "Model-Q8_0.gguf" not in info["file_sizes"]
+    assert info["file_sizes"]["Model-Q4_K_M.gguf"] == 2_381_344_032
+
+
+def test_lfs_size_is_used_when_the_top_level_size_is_missing():
+    payload = gguf_repo_api_payload_with_sizes()
+    payload["siblings"][2] = {"rfilename": "Model-Q4_K_M.gguf",
+                              "lfs": {"size": 2_381_344_032}}
+    opener = _RouteOpener({"api/models/vendor/Model-GGUF": payload})
+    info = hf.fetch_repo_info("vendor/Model-GGUF", opener=opener)
+    assert info["file_sizes"]["Model-Q4_K_M.gguf"] == 2_381_344_032
+
+
+def test_geometry_carries_the_gguf_file_sizes():
+    opener = _RouteOpener({
+        "api/models/vendor/Model-GGUF": gguf_repo_api_payload_with_sizes(),
+        "vendor/Base-27B/resolve/main/config.json": load("hf_llama31_8b_config.json"),
+    })
+    info = hf.fetch_geometry("vendor/Model-GGUF", opener=opener)
+    assert info.file_size("Model-Q4_K_M.gguf") == 2_381_344_032
+    assert info.file_size("not-in-the-repo.gguf") is None
+    # A plain safetensors geometry has no file sizes and must not pretend otherwise.
+    plain = hf.parse_config("x/y", load("hf_llama31_8b_config.json"), None)
+    assert plain.file_sizes == ()
+    assert plain.file_size("anything") is None
     assert not any("Other-Base" in url for url in opener.seen)
