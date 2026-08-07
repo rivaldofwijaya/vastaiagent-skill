@@ -363,6 +363,7 @@ def test_the_first_base_model_listed_is_the_one_sized_against():
     })
     info = hf.fetch_geometry("vendor/Model-GGUF", opener=opener)
     assert info.geometry_repo_id == "vendor/Base-27B"
+    assert not any("Other-Base" in url for url in opener.seen)
 
 
 def gguf_repo_api_payload_with_sizes():
@@ -427,4 +428,3 @@ def test_geometry_carries_the_gguf_file_sizes():
     plain = hf.parse_config("x/y", load("hf_llama31_8b_config.json"), None)
     assert plain.file_sizes == ()
     assert plain.file_size("anything") is None
-    assert not any("Other-Base" in url for url in opener.seen)
