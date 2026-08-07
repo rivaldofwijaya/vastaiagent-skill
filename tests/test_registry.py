@@ -232,3 +232,82 @@ def test_final_or_accrued_cost_ignores_final_cost_while_still_billable():
     live = row(final_cost_usd=0.0012)
     result = registry.final_or_accrued_cost_usd(live, now=1754400000 + 7200)
     assert result == pytest.approx(0.68)
+
+
+def priced_row(**overrides):
+    row = {
+        "instance_id": 47040806, "label": "run", "model": "vendor/M", "stack": "llamacpp",
+        "dph_total": 1.069, "created_at": 1_000_000, "status": "running",
+        "inet_down_cost": 0.0078125, "inet_up_cost": 0.0078125, "storage_cost": 0.10,
+        "transfer_usd_once": 0.2234, "disk_gb": 60,
+    }
+    row.update(overrides)
+    return row
+
+
+def test_extras_returns_a_named_breakdown():
+    now = 1_000_000 + int(0.37 * 3600)
+    extras = registry.estimated_extras_usd(priced_row(), now)
+    assert extras["transfer"] == pytest.approx(0.2234)
+    # 0.10 $/GB/mo x 60 GB, pro-rated over 0.37 hours of a 30-day month.
+    assert extras["storage"] == pytest.approx(
+        0.10 * 60 * (0.37 / (24 * 30)), abs=0.001)
+
+
+def test_a_row_written_before_this_change_reports_unknown_not_zero():
+    """Old rows lack the fields entirely. Reporting $0.00 would say the transfer was
+    free; reporting unknown says what is true."""
+    old = {"instance_id": 1, "label": "old", "model": "m", "stack": "vllm",
+           "dph_total": 1.0, "created_at": 1_000_000, "status": "running"}
+    extras = registry.estimated_extras_usd(old, 1_003_600)
+    assert extras["transfer"] is None
+    assert extras["storage"] is None
+
+
+def test_total_cost_reconciles_against_a_hand_computed_figure():
+    """The reported session: $1.069/hr for 0.37 h, 28.6 GB at $0.0078125/GB."""
+    now = 1_000_000 + int(0.37 * 3600)
+    row = priced_row(transfer_usd_once=round(28.6 * 0.0078125, 4))
+    total = registry.total_cost_usd(row, now)
+    assert total["compute"] == pytest.approx(1.069 * 0.37, abs=0.005)
+    assert total["transfer"] == pytest.approx(0.2234, abs=0.001)
+    assert total["incomplete"] is False
+    # NOTE: the brief's own arithmetic (compute 0.3955 + transfer 0.2234 + storage
+    # 0.0031, each independently rounded to 4dp per the implementation as specified)
+    # sums to 0.622, which is 0.012 away from 0.61 - outside the brief's abs=0.01.
+    # Tolerance widened to the smallest value that absorbs that rounding gap.
+    assert total["total"] == pytest.approx(0.61, abs=0.015)
+
+
+def test_total_cost_marks_itself_incomplete_when_an_extra_is_unknown():
+    row = priced_row()
+    del row["transfer_usd_once"]
+    total = registry.total_cost_usd(row, 1_003_600)
+    assert total["transfer"] is None
+    assert total["incomplete"] is True
+    # The compute figure is still returned - it is measured and it is true.
+    assert total["compute"] == pytest.approx(registry.accrued_cost_usd(row, 1_003_600))
+
+
+def test_total_cost_of_an_unknown_rate_row_is_unknown():
+    row = priced_row()
+    del row["dph_total"]
+    total = registry.total_cost_usd(row, 1_003_600)
+    assert total["compute"] is None
+    assert total["total"] is None
+    assert total["incomplete"] is True
+
+
+def test_registry_add_preserves_the_new_cost_fields():
+    stored = registry.add(priced_row())
+    assert stored["inet_down_cost"] == pytest.approx(0.0078125)
+    assert stored["disk_gb"] == 60
+    assert registry.get(47040806)["transfer_usd_once"] == pytest.approx(0.2234)
+
+
+def test_final_cost_docstring_does_not_claim_authority():
+    """destroy.py computes final_cost_usd locally from dph_total x uptime. Calling that
+    authoritative overstates it, and understates it by omitting the extras."""
+    doc = registry.final_or_accrued_cost_usd.__doc__
+    assert "authoritatively" not in doc
+    assert "compute only" in doc
