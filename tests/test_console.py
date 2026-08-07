@@ -67,3 +67,23 @@ def test_money_estimate_reads_a_genuine_exact_zero_as_free():
     """A real $0.00/GB rate really is free; it must not be conflated with the sub-cent
     "we know it's not zero but it rounds away" case."""
     assert console.money_estimate(0.0) == "~$0.00"
+
+
+def test_money_estimate_does_not_hide_a_negative_value_in_the_subcent_floor():
+    """A negative charge is an anomaly, not a normal sub-cent estimate. Silently folding
+    it into the same "~<$0.01" floor as a positive sub-cent amount would erase the sign
+    and mask the anomaly as routine."""
+    rendered = console.money_estimate(-0.0002)
+    assert rendered != "~<$0.01"
+    assert rendered != "~$0.00"
+
+
+def test_money_estimate_treats_nan_as_unknown_not_a_dollar_figure():
+    """A non-finite value is not a known amount; it belongs with "unknown", not printed
+    literally as "~$nan"."""
+    assert console.money_estimate(float("nan")) == "unknown"
+
+
+def test_money_estimate_treats_infinity_as_unknown_not_a_dollar_figure():
+    assert console.money_estimate(float("inf")) == "unknown"
+    assert console.money_estimate(float("-inf")) == "unknown"

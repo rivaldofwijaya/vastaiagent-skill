@@ -5,6 +5,7 @@ box-drawing character, which turns a cost summary into a traceback. Everything
 user-facing goes through this module.
 """
 
+import math
 import sys
 
 _REPLACEMENTS = (
@@ -77,23 +78,32 @@ def error(text, stream=None):
     emit("✗ ERROR: {}".format(text), stream if stream is not None else sys.stderr)
 
 
-def money_estimate(value, decimals=2):
-    """Format a `~`-prefixed estimated dollar amount, or "unknown" for `None`.
+_MONEY_ESTIMATE_THRESHOLD = 0.01  # the smallest amount "~$0.00" formatting can show
 
-    A known, nonzero value that would round to zero at `decimals` places (a real
+
+def money_estimate(value):
+    """Format a `~`-prefixed, 2-decimal estimated dollar amount, or "unknown".
+
+    A known, nonzero value that would round to zero at 2 decimal places (a real
     sub-cent charge) renders as an explicit floor - "~<$0.01" - instead of
     "~$0.00". The naive "~${:.2f}".format(value) collapses that case into the
     same text as a free transfer, which is a false claim: the charge is real, we
     just rounded it away. A genuine exact zero (a real $0.00/GB rate) still
     prints "~$0.00" - it really is free, and that is a different fact from "we
     know it's not zero but can't show the cents".
+
+    `None` and any non-finite value (NaN, +-inf - never a real charge in this
+    domain, but not a number "~${:.2f}" can show either) render "unknown": an
+    unknown amount, not a dollar figure. A negative value is likewise a domain
+    anomaly, not a routine sub-cent estimate, so it is never folded into the
+    "~<$0.01" floor - that would erase its sign and disguise the anomaly as a
+    normal small charge; it prints with its sign instead, so it stays visible.
     """
-    if value is None:
+    if value is None or not math.isfinite(value):
         return "unknown"
-    threshold = 10 ** (-decimals)
-    if value != 0 and abs(value) < threshold:
-        return "~<${:.{}f}".format(threshold, decimals)
-    return "~${:.{}f}".format(value, decimals)
+    if 0 < value < _MONEY_ESTIMATE_THRESHOLD:
+        return "~<${:.2f}".format(_MONEY_ESTIMATE_THRESHOLD)
+    return "~${:.2f}".format(value)
 
 
 def table(headers, rows):

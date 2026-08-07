@@ -342,11 +342,23 @@ def test_the_closing_notes_stated_gib_conversion_matches_the_arithmetic_performe
 
 
 def test_a_known_nonzero_subcent_transfer_does_not_render_as_free():
-    """Live evidence: offer 24936690 had a real, nonzero transfer_usd_once of 0.0002,
-    which naive "~${:.2f}" formatting renders as "~$0.00" - a false claim the transfer
-    was free. It must render distinguishably from both unknown and a genuine $0.00."""
-    ranked = find_offers.rank([priced_offer(id=24936690)], plan())
-    ranked[0]["transfer_usd_once"] = 0.0002  # the live, known, nonzero value
+    """Live evidence: offer 24936690 carried inet_down_cost=1.3020833333333334e-05.
+    Fed through rank() with the plan's default 28.6 decimal-GB download, that produces
+    a real, nonzero, sub-cent transfer_usd_once, which naive "~${:.2f}" formatting would
+    render as "~$0.00" - a false claim the transfer was free. It must render
+    distinguishably from both unknown and a genuine $0.00.
+
+    Derivation, auditable: 28.6 decimal GB = 26.635825634002686 GiB (see
+    test_rank_converts_the_download_volume_to_gib_before_pricing_it); 26.635825634002686
+    GiB * 1.3020833333333334e-05 $/GiB = 0.00034682064627607667, which rounds to 0.0003.
+    """
+    rate = 1.3020833333333334e-05
+    ranked = find_offers.rank([priced_offer(id=24936690, inet_down_cost=rate)], plan())
+    expected = round(28.6 * 1_000_000_000 / (1024 ** 3) * rate, 4)
+    assert expected == pytest.approx(0.0003, abs=0.00001)
+    assert ranked[0]["transfer_usd_once"] == pytest.approx(expected, abs=1e-9)
+    assert 0 < ranked[0]["transfer_usd_once"] < 0.01
+
     result = {"offers": ranked, "used_relaxation": None, "tried": [], "dropped_incapable": 0}
     text = find_offers.render(result, plan())
     assert "~$0.00" not in text
