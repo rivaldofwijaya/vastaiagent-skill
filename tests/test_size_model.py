@@ -534,3 +534,21 @@ def test_a_model_that_fits_on_no_single_card_names_the_ceiling_in_the_error():
     message = str(excinfo.value)
     assert "--max-gpus" in message
     assert "1" in message
+
+
+@pytest.mark.parametrize("bad_ceiling", [0, -1])
+def test_a_max_gpus_ceiling_below_one_is_rejected_rather_than_read_as_a_no_fit(bad_ceiling):
+    """max_gpus=0 must not be treated as falsy-and-therefore-unset: it must be rejected by
+    name, not silently produce a no-fit error that never mentions --max-gpus."""
+    geo = big_geometry()
+    with pytest.raises(ValueError) as excinfo:
+        size_model.build_plan(geo, {"quantization": "int8", "max_gpus": bad_ceiling})
+    message = str(excinfo.value)
+    assert "--max-gpus" in message
+    assert str(bad_ceiling) in message
+
+
+def test_max_gpus_none_is_unaffected_by_the_ceiling_guard():
+    geo = big_geometry()
+    plan = size_model.build_plan(geo, {"quantization": "int8", "max_gpus": None})
+    assert plan["gpu"]["tensor_parallel"] > 1

@@ -261,7 +261,15 @@ def viable_configs(geometry, quant, context, concurrency, stack, max_gpus=None):
     split is materially less efficient than vLLM's tensor parallelism.
     """
     results = []
-    ceiling = MAX_TENSOR_PARALLEL if max_gpus is None else int(max_gpus)
+    if max_gpus is None:
+        ceiling = MAX_TENSOR_PARALLEL
+    else:
+        ceiling = int(max_gpus)
+        if ceiling < 1:
+            raise ValueError(
+                "--max-gpus must be at least 1; got {}. A ceiling below 1 GPU cannot "
+                "fit any configuration.".format(ceiling)
+            )
     for key, gpu in GPU_CATALOG.items():
         if quant == "fp8" and not gpu.supports_fp8:
             continue

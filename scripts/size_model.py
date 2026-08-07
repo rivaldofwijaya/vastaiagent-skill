@@ -109,7 +109,7 @@ def build_plan(geometry, requirements):
             geometry, quant, context, concurrency, stack, num_gpus=1
         )
         ceiling_note = ""
-        if max_gpus:
+        if max_gpus is not None:
             ceiling_note = (" The search was also capped at {} GPU(s) by --max-gpus; "
                             "raising or dropping that flag is another relaxation."
                             .format(int(max_gpus)))

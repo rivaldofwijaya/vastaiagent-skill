@@ -509,3 +509,22 @@ def test_omitting_max_gpus_reproduces_the_current_enumeration():
     geo = llama_70b_like()
     assert (sizing.viable_configs(geo, "bf16", 32768, 4, "vllm")
             == sizing.viable_configs(geo, "bf16", 32768, 4, "vllm", max_gpus=None))
+
+
+@pytest.mark.parametrize("bad_ceiling", [0, -1])
+def test_a_max_gpus_ceiling_below_one_is_rejected_up_front(bad_ceiling):
+    """0 or negative cannot fit any configuration; this must not silently fall through to
+    a no-fit error that never mentions --max-gpus."""
+    geo = llama_70b_like()
+    with pytest.raises(ValueError) as excinfo:
+        sizing.viable_configs(geo, "bf16", 32768, 4, "vllm", max_gpus=bad_ceiling)
+    message = str(excinfo.value)
+    assert "--max-gpus" in message
+    assert str(bad_ceiling) in message
+
+
+def test_max_gpus_one_still_works_after_the_ceiling_guard():
+    geo = llama_70b_like()
+    capped = sizing.viable_configs(geo, "int8", 32768, 4, "vllm", max_gpus=1)
+    assert all(config["num_gpus"] == 1 for config in capped)
+    assert any(config["num_gpus"] == 1 for config in capped)
