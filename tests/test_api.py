@@ -318,3 +318,21 @@ def test_instance_logs_default_budget_is_unchanged(monkeypatch):
     with pytest.raises(api.ApiError):
         api.VastClient("KEY", opener=opener).instance_logs(999)
     assert len(opener.requests) == 1 + api.LOG_FETCH_MAX_ATTEMPTS
+
+
+def test_list_ssh_keys_gets_the_ssh_endpoint():
+    opener = FakeOpener([{"ssh_keys": [{"id": 1, "public_key": "ssh-ed25519 AAAA x@y"}]}])
+    result = api.VastClient("KEY", opener=opener).list_ssh_keys()
+    assert result["ssh_keys"][0]["id"] == 1
+    request = opener.requests[0]
+    assert request.get_method() == "GET"
+    assert request.get_full_url().endswith("/api/v0/ssh/")
+
+
+def test_attach_ssh_key_posts_the_key():
+    opener = FakeOpener([{"success": True}])
+    api.VastClient("KEY", opener=opener).attach_ssh_key("ssh-ed25519 AAAA x@y")
+    request = opener.requests[0]
+    assert request.get_method() == "POST"
+    assert request.get_full_url().endswith("/api/v0/ssh/")
+    assert json.loads(request.data.decode("utf-8")) == {"ssh_key": "ssh-ed25519 AAAA x@y"}

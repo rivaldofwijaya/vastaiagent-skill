@@ -276,6 +276,12 @@ class VastClient:
                 return instance
         return None
 
+    def list_ssh_keys(self):
+        return self._request("GET", "/api/v0/ssh/")
+
+    def attach_ssh_key(self, public_key):
+        return self._request("POST", "/api/v0/ssh/", body={"ssh_key": public_key})
+
     def instance_logs(self, instance_id, max_attempts=LOG_FETCH_MAX_ATTEMPTS):
         """Fetch the container log tail.
 
