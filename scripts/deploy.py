@@ -220,6 +220,14 @@ def create(client, plan, offer, api_key, hf_token, label):
             "status": "creating",
             "last_verified_at": None,
             "plan_ref": "deploy-plan-{}.json".format(label),
+            # From the offer the operator was shown, so what gets billed and what was
+            # quoted are the same numbers. Absent fields stay None: a $0.00 transfer
+            # line would be a claim, and an untrue one.
+            "inet_down_cost": offer.get("inet_down_cost"),
+            "inet_up_cost": offer.get("inet_up_cost"),
+            "storage_cost": offer.get("storage_cost"),
+            "transfer_usd_once": offer.get("transfer_usd_once"),
+            "disk_gb": plan.get("disk_gb"),
         })
     except Exception as exc:
         detail = _redact(str(exc), *creation_secrets)

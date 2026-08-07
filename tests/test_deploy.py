@@ -1315,3 +1315,33 @@ def test_deploy_refuses_to_create_with_a_malformed_local_key(monkeypatch, capsys
     assert "id_ed25519.pub" in err
     assert "not-a-valid-key-at-all" not in err
     assert "ssh-keygen -t ed25519" in err
+
+
+def test_create_records_the_transfer_and_storage_fields_in_the_registry():
+    """The offers cache already holds these; not copying them is what left every
+    registry row unable to report anything but compute."""
+    priced = offer()
+    priced.update({"inet_down_cost": 0.0078125, "inet_up_cost": 0.0078125,
+                   "storage_cost": 0.10, "transfer_usd_once": 0.2234})
+    deployment_plan = plan()
+    deployment_plan["disk_gb"] = 60
+
+    client = StubClient()
+    instance_id = deploy.create(
+        client, deployment_plan, priced, "sk-test", None, "run")
+
+    row = registry.get(instance_id)
+    assert row["inet_down_cost"] == pytest.approx(0.0078125)
+    assert row["inet_up_cost"] == pytest.approx(0.0078125)
+    assert row["storage_cost"] == pytest.approx(0.10)
+    assert row["transfer_usd_once"] == pytest.approx(0.2234)
+    assert row["disk_gb"] == 60
+
+
+def test_an_offer_without_rate_fields_records_none_not_zero():
+    client = StubClient()
+    instance_id = deploy.create(
+        client, plan(), offer(), "sk-test", None, "run")
+    row = registry.get(instance_id)
+    assert row["inet_down_cost"] is None
+    assert row["transfer_usd_once"] is None
