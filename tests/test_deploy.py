@@ -849,6 +849,222 @@ def test_wait_for_server_keeps_polling_through_remote_disconnected():
     assert len(sleeps) == 2
 
 
+class WatchClient:
+    """A client whose instance state and log tail the test drives per iteration."""
+
+    def __init__(self, states=(), logs=None):
+        self.states = list(states)
+        self.logs = logs
+        self.log_calls = []
+        self.state_calls = 0
+
+    def get_instance(self, instance_id):
+        self.state_calls += 1
+        state = self.states.pop(0) if self.states else self.last_state
+        self.last_state = state
+        if isinstance(state, BaseException):
+            raise state
+        return state
+
+    last_state = {"id": 12345678, "actual_status": "running"}
+
+    def instance_logs(self, instance_id, max_attempts=None):
+        self.log_calls.append(max_attempts)
+        if isinstance(self.logs, BaseException):
+            raise self.logs
+        if self.logs is None:
+            raise api.ApiError("container log has not been published yet")
+        return self.logs
+
+
+class NeverAnsweringOpener:
+    """Every /v1/models probe fails with a connection refusal."""
+
+    def open(self, request, timeout=None):
+        import urllib.error
+
+        raise urllib.error.URLError("Connection refused")
+
+
+def _stepped_time():
+    """A clock that only advances when the loop sleeps.
+
+    Deterministic: N iterations at poll_s seconds each land on exactly the times a
+    real run would see, with no wall-clock dependence and no drift from how many
+    times the code happens to read the clock.
+    """
+    ticks = {"now": 0.0}
+
+    def clock():
+        return ticks["now"]
+
+    def sleeper(seconds):
+        ticks["now"] += seconds
+
+    return clock, sleeper
+
+
+def test_wait_for_server_aborts_when_the_container_has_exited(capsys):
+    client = WatchClient(
+        states=[{"id": 12345678, "actual_status": "exited",
+                 "status_msg": "container exited"}],
+        logs="exiting due to model loading error")
+    result = deploy.wait_for_server(
+        "http://127.0.0.1:9", "k", timeout_s=1800, poll_s=10,
+        sleeper=lambda seconds: None, opener=NeverAnsweringOpener(),
+        client=client, instance_id=12345678)
+    assert result["ok"] is False
+    assert "exited" in result["detail"]
+    assert client.state_calls == 1          # aborted on the first iteration
+
+
+def test_wait_for_server_aborts_when_the_instance_is_gone():
+    client = WatchClient(states=[None])
+    result = deploy.wait_for_server(
+        "http://127.0.0.1:9", "k", timeout_s=1800, poll_s=10,
+        sleeper=lambda seconds: None, opener=NeverAnsweringOpener(),
+        client=client, instance_id=12345678)
+    assert result["ok"] is False
+    assert "no longer listed" in result["detail"]
+
+
+@pytest.mark.parametrize("fatal", [
+    "exiting due to model loading error",
+    "error loading model: unable to load model",
+    "failed to load model",
+    "CUDA out of memory",
+    "torch.OutOfMemoryError: CUDA out of memory",
+    "error: unrecognized argument: --gpu-memory-utilization",
+])
+def test_wait_for_server_aborts_on_a_fatal_log_line(fatal):
+    client = WatchClient(logs="starting\n{}\nbye\n".format(fatal))
+    clock, sleeper = _stepped_time()
+    result = deploy.wait_for_server(
+        "http://127.0.0.1:9", "k", timeout_s=1800, poll_s=10,
+        sleeper=sleeper, clock=clock,
+        opener=NeverAnsweringOpener(), client=client, instance_id=12345678,
+        log_probe_interval_s=60)
+    assert result["ok"] is False
+    assert fatal in result["detail"]
+    # The first probe is one interval in, not on the first poll: at t=0 no container
+    # has written anything yet.
+    assert len(client.log_calls) == 1
+
+
+def test_wait_for_server_survives_a_transient_api_error_then_succeeds():
+    """A flaky get_instance must never abort a deployment on its own."""
+    opener = _RaisingThenOkOpener(
+        http.client.RemoteDisconnected("closed"), raise_times=2,
+        model_id="meta-llama/Llama-3.1-8B-Instruct")
+    client = WatchClient(
+        states=[api.ApiError("boom"), {"id": 12345678, "actual_status": "running"}],
+        logs="loading weights")
+    result = deploy.wait_for_server(
+        "http://127.0.0.1:9", "k", timeout_s=1800, poll_s=1,
+        sleeper=lambda seconds: None, opener=opener,
+        client=client, instance_id=12345678)
+    assert result["ok"] is True
+
+
+def test_wait_for_server_probes_logs_at_most_once_per_interval():
+    """instance_logs is a PUT plus a retried GET; per-poll calls would hammer the API."""
+    client = WatchClient(logs="still loading weights")
+    clock, sleeper = _stepped_time()
+    deploy.wait_for_server(
+        "http://127.0.0.1:9", "k", timeout_s=600, poll_s=10,
+        sleeper=sleeper, clock=clock,
+        opener=NeverAnsweringOpener(), client=client, instance_id=12345678,
+        log_probe_interval_s=60)
+    # 60 polls across 600s of fake time, but a probe only at 60, 120, ... 600:
+    # exactly ten, each using the one-shot budget.
+    assert len(client.log_calls) == 10
+    assert set(client.log_calls) == {1}
+
+
+def test_wait_for_server_without_a_client_behaves_exactly_as_before(capsys):
+    clock, sleeper = _stepped_time()
+    result = deploy.wait_for_server(
+        "http://127.0.0.1:9", "k", timeout_s=20, poll_s=10,
+        sleeper=sleeper, clock=clock,
+        opener=NeverAnsweringOpener())
+    assert result["ok"] is False
+    assert "never answered /v1/models" in result["detail"]
+    assert "container state" not in capsys.readouterr().out
+
+
+def test_wait_for_server_heartbeat_states_only_what_it_verified(capsys):
+    client = WatchClient(logs="still loading weights")
+    clock, sleeper = _stepped_time()
+    deploy.wait_for_server(
+        "http://127.0.0.1:9", "k", timeout_s=30, poll_s=10,
+        sleeper=sleeper, clock=clock,
+        opener=NeverAnsweringOpener(), client=client, instance_id=12345678)
+    output = capsys.readouterr().out
+    assert "container state: running" in output
+    assert "of 30s" in output
+    # The old line asserted a cause the loop never checked.
+    assert "downloading weights?" not in output
+    assert "probably still starting" not in output
+
+
+def test_wait_for_server_prints_the_log_tail_before_it_returns(capsys):
+    """The incident ended with `No such container` because logs were fetched
+    after the loop. Fetch them while the container still exists."""
+    client = WatchClient(
+        states=[{"id": 12345678, "actual_status": "exited"}],
+        logs="SENTINEL-LOG-TAIL")
+    result = deploy.wait_for_server(
+        "http://127.0.0.1:9", "k", timeout_s=1800, poll_s=10,
+        sleeper=lambda seconds: None, opener=NeverAnsweringOpener(),
+        client=client, instance_id=12345678)
+    assert client.log_calls, "no log fetch happened during the wait"
+    assert "SENTINEL-LOG-TAIL" in capsys.readouterr().out
+    assert result["logs_reported"] is True
+
+
+def test_wait_for_server_aborts_without_destroying_anything():
+    """AGENTS.md rule 2: an abort makes the billing decision informed, it does not
+    make it. wait_for_server has no destroy call at all."""
+    client = WatchClient(states=[{"id": 12345678, "actual_status": "exited"}],
+                         logs="error loading model")
+    result = deploy.wait_for_server(
+        "http://127.0.0.1:9", "k", timeout_s=1800, poll_s=10,
+        sleeper=lambda seconds: None, opener=NeverAnsweringOpener(),
+        client=client, instance_id=12345678)
+    assert result["ok"] is False
+    assert not hasattr(client, "destroy_instance")
+
+
+class CountingLogClient:
+    def __init__(self):
+        self.calls = 0
+
+    def instance_logs(self, instance_id, max_attempts=None):
+        self.calls += 1
+        return "SECOND-FETCH-TAIL"
+
+
+def test_failure_report_skips_the_log_fetch_when_the_wait_already_printed_it(capsys):
+    client = CountingLogClient()
+    deploy._emit_instance_failure(
+        client, 12345678, "the container entered state 'exited'", (),
+        still_running=True, logs_already_reported=True)
+    combined = "".join(capsys.readouterr())
+    assert client.calls == 0
+    assert "SECOND-FETCH-TAIL" not in combined
+    assert "exited" in combined
+    assert "destroy.py --instance 12345678 --yes" in combined
+
+
+def test_failure_report_still_fetches_logs_when_nothing_reported_them(capsys):
+    client = CountingLogClient()
+    deploy._emit_instance_failure(
+        client, 12345678, "waiting for the instance failed", (), still_running=True)
+    combined = "".join(capsys.readouterr())
+    assert client.calls == 1
+    assert "SECOND-FETCH-TAIL" in combined
+
+
 def llamacpp_plan():
     return {
         "label": "gguf-27b", "model": "vendor/Model-GGUF",

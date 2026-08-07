@@ -27,6 +27,36 @@ DAYS_PER_MONTH = 30
 # is alive; infrequent enough not to spam the console every poll_s seconds.
 WAIT_HEARTBEAT_INTERVAL_S = 60
 
+# How often wait_for_server may pull the container log tail. instance_logs is a PUT
+# to request_logs plus a retried GET against the returned URL, so calling it every
+# poll_s would hammer the API and could block the loop for minutes inside its own
+# backoff. Once a minute is enough to catch a boot failure within a minute of it
+# happening, which is the whole point.
+LOG_PROBE_INTERVAL_S = 60
+
+# Substrings that mean the server is not coming up, no matter how long it is given.
+# Matched case-insensitively against each log line; the matched line is reported
+# verbatim so the operator sees the server's own words, not our paraphrase.
+FATAL_LOG_MARKERS = (
+    "exiting due to model loading error",
+    "error loading model",
+    "failed to load model",
+    "cuda out of memory",
+    "torch.outofmemoryerror",
+    "unrecognized argument",
+)
+
+
+def fatal_log_line(logs):
+    """Return (line, marker) for the first fatal line in `logs`, else (None, None)."""
+    for line in str(logs or "").splitlines():
+        lowered = line.lower()
+        for marker in FATAL_LOG_MARKERS:
+            if marker in lowered:
+                return line.strip(), marker
+    return None, None
+
+
 # Substrings vast.ai's status text uses while a container image is still being
 # pulled/unpacked (Docker's own progress vocabulary, echoed back verbatim by the
 # API). Used only to make a timeout message more actionable, never to suppress it.
@@ -355,26 +385,116 @@ def wait_for_port_mapping(client, instance_id, container_port, timeout_s=DEFAULT
         sleeper(poll_s)
 
 
+def _peek_logs(client, instance_id):
+    """One-shot log tail, or None. A log that has not been published yet is the
+    normal case early in a deployment, not an error worth printing."""
+    try:
+        return client.instance_logs(instance_id, max_attempts=1)
+    except Exception:
+        return None
+
+
+def _report_log_tail(client, instance_id, secrets_to_hide, logs=None):
+    """Print the container log tail WHILE the container still exists."""
+    if logs is None:
+        try:
+            logs = client.instance_logs(instance_id)
+        except Exception as exc:
+            console.warn(
+                "could not fetch logs: {}; container logs are often unavailable for a "
+                "few moments after creation, retry with: status.py logs {}".format(
+                    _redact(str(exc), *secrets_to_hide), instance_id))
+            return
+    console.emit(console.heading("Container logs"))
+    console.emit(_redact(logs, *secrets_to_hide))
+
+
 def wait_for_server(base_url, api_key, timeout_s=DEFAULT_WAIT_S, poll_s=DEFAULT_POLL_S,
-                    sleeper=None, clock=None, opener=None, secrets_to_hide=None):
-    """Weight download routinely exceeds ten minutes. Report progress, do not guess."""
+                    sleeper=None, clock=None, opener=None, secrets_to_hide=None,
+                    client=None, instance_id=None,
+                    log_probe_interval_s=LOG_PROBE_INTERVAL_S):
+    """Wait for /v1/models, watching the container while it waits.
+
+    Weight download routinely exceeds ten minutes, so a long wait is not evidence
+    of failure. But a wait that will never end is, and the only things that can
+    tell them apart are the container's state and its log. With `client` and
+    `instance_id` the loop checks both and aborts the moment one of them says the
+    server is dead. Without them it behaves exactly as it did before, so existing
+    callers keep working.
+    """
     sleeper = sleeper or time.sleep
     clock = clock or time.monotonic
     started = clock()
-    last_detail = ""
     secrets_to_hide = tuple(secrets_to_hide or (api_key,))
+    watching = client is not None and instance_id is not None
+    last_probe_at = started
+    state_text = None
     while True:
         result = verify_endpoint.check_models(base_url, api_key, opener=opener)
         if result["ok"]:
-            return {"ok": True, "detail": _redact(result["detail"], *secrets_to_hide)}
+            return {"ok": True, "detail": _redact(result["detail"], *secrets_to_hide),
+                    "logs_reported": False}
         last_detail = _redact(result["detail"], *secrets_to_hide)
-        if clock() - started >= timeout_s:
-            return {"ok": False, "detail": "server never answered /v1/models within {}s: "
-                                           "{}".format(timeout_s, last_detail)}
+
+        if watching:
+            try:
+                instance = client.get_instance(instance_id)
+            except api.ApiError as exc:
+                # A transient API failure is not evidence about the container.
+                state_text = "API error: {}".format(_redact(str(exc), *secrets_to_hide))
+            else:
+                if instance is None:
+                    return _abort_wait(
+                        client, instance_id,
+                        "instance {} is no longer listed by vast.ai while waiting for "
+                        "the model server".format(instance_id), secrets_to_hide)
+                state_text = _redact(
+                    instance.get("actual_status") or instance.get("cur_state")
+                    or "unknown", *secrets_to_hide)
+                if state_text in ("exited", "error"):
+                    return _abort_wait(
+                        client, instance_id,
+                        "the container entered state {!r} while waiting for the model "
+                        "server: {}".format(
+                            state_text, _instance_detail(instance, secrets_to_hide)),
+                        secrets_to_hide)
+
+            now = clock()
+            if now - last_probe_at >= log_probe_interval_s:
+                last_probe_at = now
+                logs = _peek_logs(client, instance_id)
+                line, _marker = fatal_log_line(logs)
+                if line:
+                    return _abort_wait(
+                        client, instance_id,
+                        "the container log reports a fatal startup error: {}".format(
+                            _redact(line, *secrets_to_hide)),
+                        secrets_to_hide, logs=logs)
+
+        elapsed = clock() - started
+        if elapsed >= timeout_s:
+            return {"ok": False, "logs_reported": False,
+                    "detail": "server never answered /v1/models within {}s: {}".format(
+                        timeout_s, last_detail)}
+        if state_text is None:
+            progress = "{:.0f}s of {}s".format(elapsed, timeout_s)
+        else:
+            progress = "{:.0f}s of {}s, container state: {}".format(
+                elapsed, timeout_s, state_text)
         console.emit(_redact(
-            "  waiting for the model server (downloading weights?): {}".format(last_detail),
+            "  waiting for the model server ({}): {}".format(progress, last_detail),
             *secrets_to_hide))
         sleeper(poll_s)
+
+
+def _abort_wait(client, instance_id, reason, secrets_to_hide, logs=None):
+    """Report the diagnosis while the container still exists, then hand back.
+
+    The caller prints the reason and the destroy recipe. Nothing here destroys
+    anything: an abort makes the billing decision informed, it does not make it.
+    """
+    _report_log_tail(client, instance_id, secrets_to_hide, logs=logs)
+    return {"ok": False, "detail": reason, "logs_reported": True}
 
 
 def render_report(row, verification, plan, secrets_to_hide=()):
@@ -514,18 +634,20 @@ def _public_row(row):
     return safe
 
 
-def _emit_instance_failure(client, instance_id, detail, secrets_to_hide, still_running=False):
+def _emit_instance_failure(client, instance_id, detail, secrets_to_hide,
+                           still_running=False, logs_already_reported=False):
     safe_detail = _redact(detail, *secrets_to_hide)
     console.error(safe_detail)
-    try:
-        console.emit(console.heading("Container logs"))
-        logs = client.instance_logs(instance_id)
-        console.emit(_redact(logs, *secrets_to_hide))
-    except Exception as exc:
-        console.warn(
-            "could not fetch logs: {}; container logs are often unavailable for a few "
-            "moments after creation, retry with: status.py logs {}".format(
-                _redact(str(exc), *secrets_to_hide), instance_id))
+    if not logs_already_reported:
+        try:
+            console.emit(console.heading("Container logs"))
+            logs = client.instance_logs(instance_id)
+            console.emit(_redact(logs, *secrets_to_hide))
+        except Exception as exc:
+            console.warn(
+                "could not fetch logs: {}; container logs are often unavailable for a few "
+                "moments after creation, retry with: status.py logs {}".format(
+                    _redact(str(exc), *secrets_to_hide), instance_id))
     if still_running:
         console.emit("DEPLOYMENT VERIFICATION FAILED: the instance is still running and still "
                      "billing. Destroy it with:")
@@ -599,7 +721,8 @@ def _post_creation(client, instance_id, plan, timeout_s, json_output, generated_
         try:
             served = wait_for_server(
                 base_url, generated_key, timeout_s=timeout_s,
-                secrets_to_hide=secrets_to_hide)
+                secrets_to_hide=secrets_to_hide,
+                client=client, instance_id=instance_id)
         except Exception as exc:
             _emit_instance_failure(
                 client, instance_id, "waiting for the model server failed: {}".format(exc),
@@ -607,7 +730,9 @@ def _post_creation(client, instance_id, plan, timeout_s, json_output, generated_
             return 1
         if not served["ok"]:
             _emit_instance_failure(
-                client, instance_id, served["detail"], secrets_to_hide, still_running=True)
+                client, instance_id, served["detail"], secrets_to_hide,
+                still_running=True,
+                logs_already_reported=served.get("logs_reported", False))
             return 1
 
         try:
