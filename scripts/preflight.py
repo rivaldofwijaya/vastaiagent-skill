@@ -8,7 +8,7 @@ import argparse
 import json
 import sys
 
-from vastlib import api, console, paths
+from vastlib import api, console, paths, sshkeys
 from vastlib.redaction import redact
 
 MIN_PYTHON = (3, 9)
@@ -99,6 +99,44 @@ def check_auth(client):
     return result
 
 
+def check_ssh_access(client, home=None):
+    """Confirm the account has a usable SSH key, registering the local one if needed.
+
+    `runtype: "ssh"` is sent on every instance this bundle creates, but a key is a
+    vast.ai *account* setting: without one the instance has no way in and a boot
+    failure leaves the container log as the only evidence. Failing here is
+    deliberate - the alternative is billing an instance with no diagnostic path.
+    """
+    keys = sshkeys.local_public_keys(home=home)
+    if not keys:
+        return _result(
+            "ssh_access", False, "no SSH public key found in ~/.ssh",
+            sshkeys.KEYGEN_REMEDIATION,
+        )
+    chosen = keys[0]
+    try:
+        outcome = sshkeys.ensure_registered(client, chosen["key"])
+    except api.TlsError as exc:
+        return _result("ssh_access", False, redact(str(exc), _client_key(client)),
+                       api.tls_remediation())
+    except api.ApiError as exc:
+        return _result(
+            "ssh_access", False,
+            "could not check the account's SSH keys: {}".format(
+                redact(str(exc), _client_key(client))),
+            "Retry, and check https://cloud.vast.ai/manage-keys/ if it persists. The key "
+            "is what makes a failed deployment diagnosable; do not deploy without it.",
+        )
+    return _result(
+        "ssh_access", True,
+        "{} is {}".format(chosen["path"].name, outcome["detail"]),
+    )
+
+
+def _client_key(client):
+    return getattr(client, "api_key", None) or api.load_api_key()
+
+
 def spendable_balance(user):
     """Return (amount, field_name) for the account's spendable balance.
 
@@ -152,6 +190,11 @@ def run_all(projected_usd=0.0, client=None):
     user = auth.pop("user", None)
     checks.append(auth)
     if not auth["ok"]:
+        return {"ok": False, "checks": checks}
+
+    ssh_access = check_ssh_access(live_client)
+    checks.append(ssh_access)
+    if not ssh_access["ok"]:
         return {"ok": False, "checks": checks}
 
     balance = check_balance(user, projected_usd)

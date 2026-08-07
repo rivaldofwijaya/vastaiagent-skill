@@ -1,4 +1,5 @@
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -8,14 +9,27 @@ from vastlib import api
 
 
 class StubClient:
-    def __init__(self, user=None, error=None):
+    def __init__(self, user=None, error=None, ssh_keys=None, ssh_error=None):
         self._user = user or {"balance": 25.0, "email": "a@b.c"}
         self._error = error
+        self._ssh_keys = list(ssh_keys or [])
+        self._ssh_error = ssh_error
+        self.posted = []
 
     def current_user(self):
         if self._error:
             raise self._error
         return self._user
+
+    def list_ssh_keys(self):
+        if self._ssh_error:
+            raise self._ssh_error
+        return {"ssh_keys": [{"public_key": key} for key in self._ssh_keys]}
+
+    def attach_ssh_key(self, public_key):
+        self.posted.append(public_key)
+        self._ssh_keys.append(public_key)
+        return {"success": True}
 
 
 @pytest.fixture(autouse=True)
@@ -113,10 +127,14 @@ def test_run_all_stops_at_first_failure(monkeypatch, tmp_path):
 
 def test_run_all_passes_with_stub_client(monkeypatch):
     monkeypatch.setenv("VASTAI_API_KEY", "k")
+    # run_all resolves ~/.ssh itself, so stub the discovery rather than $HOME.
+    monkeypatch.setattr(
+        preflight.sshkeys, "local_public_keys",
+        lambda home=None: [{"path": Path("id_ed25519.pub"), "key": ED25519 + " me@here"}])
     result = preflight.run_all(projected_usd=1.0, client=StubClient())
     assert result["ok"] is True
     assert [check["name"] for check in result["checks"]] == [
-        "interpreter", "credentials", "state_dir", "auth", "balance",
+        "interpreter", "credentials", "state_dir", "auth", "ssh_access", "balance",
     ]
 
 
@@ -146,6 +164,10 @@ def test_json_output_does_not_leak_the_raw_user_object(monkeypatch, capsys):
     monkeypatch.setattr(
         preflight.api, "VastClient", lambda key: StubClient(user=user)
     )
+    # run_all resolves ~/.ssh itself, so stub the discovery rather than $HOME.
+    monkeypatch.setattr(
+        preflight.sshkeys, "local_public_keys",
+        lambda home=None: [{"path": Path("id_ed25519.pub"), "key": ED25519 + " me@here"}])
 
     assert preflight.main(["--json"]) == 0
     assert "SENTINEL-SHOULD-NOT-APPEAR" not in capsys.readouterr().out
@@ -156,3 +178,55 @@ def test_env_set_command_covers_three_dialects():
     assert "export HF_TOKEN=hf_xxx" in text
     assert '$env:HF_TOKEN="hf_xxx"' in text
     assert "set HF_TOKEN=hf_xxx" in text
+
+
+ED25519 = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIExampleBodyForTests"
+
+
+def write_key(home, filename, text):
+    directory = home / ".ssh"
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / filename).write_text(text + "\n", encoding="utf-8")
+
+
+def test_ssh_check_passes_and_names_the_key_file(tmp_path):
+    write_key(tmp_path, "id_ed25519.pub", ED25519 + " me@here")
+    client = StubClient(ssh_keys=[ED25519 + " someone@elsewhere"])
+    result = preflight.check_ssh_access(client, home=tmp_path)
+    assert result["ok"] is True
+    assert "id_ed25519.pub" in result["detail"]
+    assert client.posted == []
+
+
+def test_ssh_check_registers_a_missing_key_and_says_so(tmp_path):
+    write_key(tmp_path, "id_ed25519.pub", ED25519 + " me@here")
+    client = StubClient(ssh_keys=[])
+    result = preflight.check_ssh_access(client, home=tmp_path)
+    assert result["ok"] is True
+    assert "registered" in result["detail"]
+    assert client.posted == [ED25519 + " me@here"]
+
+
+def test_ssh_check_fails_without_a_local_key(tmp_path):
+    """Proceeding would bill an instance with no diagnostic path in."""
+    result = preflight.check_ssh_access(StubClient(), home=tmp_path)
+    assert result["ok"] is False
+    assert "ssh-keygen -t ed25519" in result["remediation"]
+
+
+def test_ssh_check_fails_on_an_api_error(tmp_path):
+    write_key(tmp_path, "id_ed25519.pub", ED25519 + " me@here")
+    result = preflight.check_ssh_access(
+        StubClient(ssh_error=api.ApiError("HTTP 500")), home=tmp_path)
+    assert result["ok"] is False
+    assert "500" in result["detail"]
+    assert result["remediation"]
+
+
+def test_ssh_check_reports_the_filename_not_the_key_body(tmp_path):
+    """The public key is not secret, but a full key line in a check summary is noise
+    that hides the one fact the operator needs: which key was used."""
+    write_key(tmp_path, "id_ed25519.pub", ED25519 + " me@here")
+    result = preflight.check_ssh_access(StubClient(), home=tmp_path)
+    assert "id_ed25519.pub" in result["detail"]
+    assert "AAAAC3Nza" not in result["detail"]
