@@ -5,6 +5,18 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- `deploy.py`'s approval gate quoted compute only. It is the screen shown
+  immediately before a billing instance is created and the last point at which
+  the operator can decline, and every other surface already reported the whole
+  bill. It now also shows the estimated one-off inbound transfer — stating that
+  it is billed once at startup and paid in full even by a run that fails to
+  load — and a first-day all-in figure. The hourly, daily, and monthly figures
+  keep their compute-only meaning.
+
 ## [1.0.0] - 2026-08-07
 
 First stable release. The bundle sizes an LLM deployment from the model's real

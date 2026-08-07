@@ -1365,3 +1365,127 @@ def test_wait_for_server_aborts_on_a_malformed_rope_scaling_config():
     assert result["ok"] is False
     assert fatal in result["detail"]
     assert len(client.log_calls) == 1
+
+
+def test_plan_projection_carries_transfer_and_first_day_through_unchanged_rates():
+    """hourly/daily/monthly stay compute-only; the new keys are a pass-through of what
+    find_offers.rank already computed onto the offer, not a recomputation."""
+    priced = offer()
+    priced.update({"transfer_usd_once": 0.2234, "first_day_usd": 8.3834})
+
+    projection = deploy.plan_projection(plan(), priced)
+
+    assert projection["hourly"] == 0.34
+    assert projection["daily"] == pytest.approx(8.16)
+    assert projection["monthly"] == pytest.approx(244.8)
+    assert projection["transfer_usd_once"] == pytest.approx(0.2234)
+    assert projection["first_day_usd"] == pytest.approx(8.3834)
+
+
+def test_plan_projection_yields_none_for_new_keys_when_offer_has_no_rate_fields():
+    projection = deploy.plan_projection(plan(), offer())
+    assert projection["transfer_usd_once"] is None
+    assert projection["first_day_usd"] is None
+
+
+def test_gate_names_the_one_off_transfer_as_estimated_and_paid_even_on_failure(
+        monkeypatch, capsys):
+    priced = offer()
+    priced.update({"transfer_usd_once": 0.2234, "first_day_usd": 8.3834})
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    write_offers_cache(offers=[priced])
+    client = StubClient()
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+
+    exit_code = deploy.main(["--plan", "llama31-8b-fp8", "--offer", "111"])
+
+    assert exit_code == 2
+    assert client.created == []
+    output = capsys.readouterr().out
+    assert "~$0.22" in output
+    assert "xfer" in output
+    assert "inbound transfer" in output
+    assert "estimated" in output
+    assert "fails to load" in output
+    assert "~$8.38" in output
+    assert "day 1" in output
+
+
+def test_gate_labels_all_share_the_same_colon_column(monkeypatch, capsys):
+    """model/gpu/cost/xfer/day 1/quote are the same block; a staggered colon on the two
+    new lines would visibly break the convention every other line in it follows."""
+    priced = offer()
+    priced.update({"transfer_usd_once": 0.2234, "first_day_usd": 8.3834})
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    write_offers_cache(offers=[priced])
+    client = StubClient()
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+
+    deploy.main(["--plan", "llama31-8b-fp8", "--offer", "111"])
+
+    output = capsys.readouterr().out
+    labeled = [line for line in output.splitlines()
+               if line.startswith("  ") and ":" in line
+               and line.split(":", 1)[0].strip() in
+               {"model", "gpu", "cost", "xfer", "day 1", "quote"}]
+    assert len(labeled) == 6
+    colon_columns = {line.index(":") for line in labeled}
+    assert colon_columns == {8}
+
+
+def test_gate_prints_unknown_not_dollar_zero_when_rates_are_missing(monkeypatch, capsys):
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    write_offers_cache(offers=[offer()])  # no rate fields at all
+    client = StubClient()
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+
+    exit_code = deploy.main(["--plan", "llama31-8b-fp8", "--offer", "111"])
+
+    assert exit_code == 2
+    output = capsys.readouterr().out
+    assert "unknown" in output
+    assert "$0.00" not in output
+    assert "fails to load" in output
+    # "estimated" must not attach itself to an unknown value - there is nothing to
+    # call an estimate when there is no number at all.
+    assert "unknown estimated" not in output
+    assert "unknown inbound transfer" in output
+
+
+def test_gate_renders_a_subcent_transfer_as_a_floor_not_zero(monkeypatch, capsys):
+    priced = offer()
+    # A realistic live inet_down_cost x a tiny download: not zero, but sub-cent.
+    priced.update({"transfer_usd_once": 0.004, "first_day_usd": 8.164})
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    write_offers_cache(offers=[priced])
+    client = StubClient()
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+
+    exit_code = deploy.main(["--plan", "llama31-8b-fp8", "--offer", "111"])
+
+    assert exit_code == 2
+    output = capsys.readouterr().out
+    assert "~<$0.01" in output
+    assert "~$0.00" not in output
+
+
+def test_gate_still_creates_nothing_and_returns_2_without_yes(monkeypatch, capsys):
+    """The gate's refusal path must be untouched by the new lines: no --yes still
+    creates nothing and still returns 2."""
+    priced = offer()
+    priced.update({"transfer_usd_once": 0.2234, "first_day_usd": 8.3834})
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    write_offers_cache(offers=[priced])
+    client = StubClient()
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+
+    exit_code = deploy.main(["--plan", "llama31-8b-fp8", "--offer", "111"])
+
+    assert exit_code == 2
+    assert client.created == []
+    assert registry.load()["deployments"] == []
