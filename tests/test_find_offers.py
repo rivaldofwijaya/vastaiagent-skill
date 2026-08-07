@@ -18,8 +18,9 @@ def plan(**overrides):
         "quantization": "fp8", "stack": "vllm", "disk_gb": 60,
         "memory": {"weights_gb": 8.0, "kv_cache_gb": 8.0,
                     "overhead_gb": 3.0, "total_required_gb": 19.0},
-        "gpu": {"min_vram_gb": 24, "tensor_parallel": 1, "candidates": ["RTX_4090"]},
+        "gpu": {"min_vram_gb": 24, "tensor_parallel": 1, "reference_gpus": ["RTX_4090"]},
         "requirements": {"max_context": 32768, "concurrency": 8, "budget_usd_hr": 0.60},
+        "artifact": {"download_gb": 28.6, "download_gb_source": "hf file sizes"},
     }
     base.update(overrides)
     return base
@@ -172,3 +173,231 @@ def test_main_writes_offers_cache_with_displayed_records_and_fetched_at(monkeypa
     assert cached["offers"][0]["dph_total"] == 0.34
 
     assert "offers-llama31-8b-fp8.json" in capsys.readouterr().out
+
+
+def priced_offer(**overrides):
+    """An offer carrying the transfer and storage rate fields vast.ai returns."""
+    base = {
+        "id": 222, "gpu_name": "RTX 4090", "num_gpus": 1, "gpu_ram": 24576,
+        "dph_total": 1.069, "reliability2": 0.99, "inet_down": 900.0,
+        "geolocation": "Sweden, SE",
+        "inet_down_cost": 0.0078125, "inet_up_cost": 0.0078125,
+        "storage_cost": 0.10,
+    }
+    base.update(overrides)
+    return base
+
+
+def test_rank_carries_the_three_rate_fields_through():
+    ranked = find_offers.rank([priced_offer()], plan())
+    row = ranked[0]
+    assert row["inet_down_cost"] == pytest.approx(0.0078125)
+    assert row["inet_up_cost"] == pytest.approx(0.0078125)
+    assert row["storage_cost"] == pytest.approx(0.10)
+
+
+def test_rank_computes_the_one_off_transfer_from_the_plans_download_estimate():
+    """inet_down_cost is $/GiB, not $/decimal-GB (vast.ai's "GB" is binary); the plan's
+    28.6 decimal-GB volume is converted to GiB before pricing. See
+    test_rank_converts_the_download_volume_to_gib_before_pricing_it for the derivation."""
+    ranked = find_offers.rank([priced_offer()], plan())
+    expected = 28.6 * 1_000_000_000 / (1024 ** 3) * 0.0078125
+    assert ranked[0]["transfer_usd_once"] == pytest.approx(expected, abs=0.001)
+
+
+def test_a_missing_rate_field_yields_none_not_zero():
+    """$0.00 is a claim that transfer was free. None is the truth: we do not know."""
+    offer = priced_offer()
+    del offer["inet_down_cost"]
+    del offer["storage_cost"]
+    ranked = find_offers.rank([offer], plan())
+    assert ranked[0]["inet_down_cost"] is None
+    assert ranked[0]["transfer_usd_once"] is None
+    assert ranked[0]["storage_usd_month"] is None
+    assert ranked[0]["first_day_usd"] is None
+
+
+def test_a_plan_without_a_download_estimate_yields_none_transfer():
+    stale = plan()
+    del stale["artifact"]
+    ranked = find_offers.rank([priced_offer()], stale)
+    assert ranked[0]["transfer_usd_once"] is None
+
+
+def test_daily_and_monthly_stay_compute_only():
+    """A rate is a rate. The all-in figures live in their own fields."""
+    ranked = find_offers.rank([priced_offer()], plan())
+    row = ranked[0]
+    assert row["daily_usd"] == pytest.approx(1.069 * 24, abs=0.01)
+    assert row["monthly_usd"] == pytest.approx(1.069 * 24 * 30, abs=0.01)
+    assert row["first_day_usd"] > row["daily_usd"]
+    assert row["first_month_usd"] > row["monthly_usd"]
+
+
+def test_first_day_is_compute_plus_transfer_plus_prorated_storage():
+    ranked = find_offers.rank([priced_offer()], plan())
+    row = ranked[0]
+    transfer = 28.6 * 1_000_000_000 / (1024 ** 3) * 0.0078125  # decimal GB -> GiB, then priced
+    expected = (1.069 * 24) + transfer + (0.10 * 60 * (1 / 30.0))
+    assert row["first_day_usd"] == pytest.approx(expected, abs=0.01)
+
+
+def test_over_budget_is_unaffected_by_a_large_one_off_transfer():
+    """--budget-usd-hr is documented as an hourly rate. Folding a one-off charge into it
+    would change what the operator's own number means."""
+    cheap = priced_offer(dph_total=0.10)
+    huge = plan()
+    huge["artifact"]["download_gb"] = 100_000
+    ranked = find_offers.rank([cheap], huge)
+    assert ranked[0]["over_budget"] is False
+    assert ranked[0]["transfer_usd_once"] > 100
+
+
+def test_the_table_shows_the_one_off_transfer_in_its_own_column():
+    result = {"offers": find_offers.rank([priced_offer()], plan()),
+              "used_relaxation": None, "tried": [], "dropped_incapable": 0}
+    text = find_offers.render(result, plan())
+    assert "+ one-off" in text
+    # 28.6 decimal GB -> GiB, then priced at 0.0078125 $/GiB; see
+    # test_rank_converts_the_download_volume_to_gib_before_pricing_it for the derivation.
+    assert "~$0.21" in text
+
+
+def test_a_legacy_card_is_annotated_and_not_dropped():
+    """A V100 does run int8 - slowly. Hiding it would state a hardware fact more strongly
+    than the catalog supports; not saying anything hid a real generational gap."""
+    offers = [priced_offer(id=1, gpu_name="Tesla V100-SXM2-32GB", dph_total=0.297),
+              priced_offer(id=2, gpu_name="RTX 4090", dph_total=0.297)]
+    ranked = find_offers.rank(offers, plan(quantization="int8"))
+    assert len(ranked) == 2
+    by_id = {row["id"]: row for row in ranked}
+    assert by_id[1]["legacy_arch"] is True
+    assert by_id[2]["legacy_arch"] is False
+
+
+def test_at_equal_price_a_legacy_offer_ranks_below_a_current_one():
+    offers = [priced_offer(id=1, gpu_name="Tesla V100-SXM2-32GB", dph_total=0.297),
+              priced_offer(id=2, gpu_name="RTX 4090", dph_total=0.297)]
+    ranked = find_offers.rank(offers, plan(quantization="int8"))
+    assert [row["id"] for row in ranked] == [2, 1]
+
+
+def test_ranking_is_still_by_price_first():
+    offers = [priced_offer(id=1, gpu_name="RTX 4090", dph_total=0.90),
+              priced_offer(id=2, gpu_name="Tesla V100-SXM2-32GB", dph_total=0.30)]
+    ranked = find_offers.rank(offers, plan(quantization="int8"))
+    assert [row["id"] for row in ranked] == [2, 1]
+
+
+def test_annotation_changes_no_offer_set():
+    offers = [priced_offer(id=1, gpu_name="Tesla V100-SXM2-32GB"),
+              priced_offer(id=2, gpu_name="SuperGPU 9000"),
+              priced_offer(id=3, gpu_name="RTX 4090")]
+    ranked = find_offers.rank(offers, plan(quantization="int8"))
+    assert sorted(row["id"] for row in ranked) == [1, 2, 3]
+
+
+def test_the_table_shows_the_legacy_note():
+    # dph_total is pinned under plan()'s default $0.60/hr budget so the OVER BUDGET
+    # marker (which shares this column) does not mask the legacy-arch note under test.
+    result = {"offers": find_offers.rank(
+                  [priced_offer(gpu_name="Tesla V100-SXM2-32GB", dph_total=0.30)],
+                  plan(quantization="int8")),
+              "used_relaxation": None, "tried": [], "dropped_incapable": 0}
+    text = find_offers.render(result, plan(quantization="int8"))
+    assert "legacy arch" in text
+    assert "slow long-context prefill" in text
+
+
+def test_rank_converts_the_download_volume_to_gib_before_pricing_it():
+    """inet_down_cost is a $/GiB rate (vast.ai reports its "TB" as 1024 of its "GB", so
+    its "GB" is binary). download_gb is decimal (10^9 bytes), as it must stay for the
+    volume shown to the operator. Multiplying decimal GB directly by a per-GiB rate
+    overstates the charge by 2^30/10^9 = 1.073741824 (~7.4%).
+
+    Derivation, auditable: 28.6 decimal GB = 28.6 * 1e9 / 2**30 GiB
+    = 26.635825634002686 GiB; 26.635825634002686 * 0.0078125 $/GiB
+    = 0.20809238776564598, which rounds to 0.2081.
+    """
+    ranked = find_offers.rank([priced_offer()], plan())
+    expected = round(28.6 * 1_000_000_000 / (1024 ** 3) * 0.0078125, 4)
+    assert expected == pytest.approx(0.2081, abs=0.0001)
+    assert ranked[0]["transfer_usd_once"] == pytest.approx(expected, abs=1e-9)
+
+
+def test_the_closing_notes_stated_gib_conversion_matches_the_arithmetic_performed():
+    """The basis string must be checkable: a reader following its literal recipe must
+    land on the same number rank() actually produced, not the old (wrong) GB-direct
+    multiplication."""
+    result = {"offers": find_offers.rank([priced_offer()], plan()),
+              "used_relaxation": None, "tried": [], "dropped_incapable": 0}
+    text = find_offers.render(result, plan())
+    assert "GiB" in text
+
+    row = result["offers"][0]
+    download_gb = plan()["artifact"]["download_gb"]
+    recomputed = round(
+        (download_gb * 1_000_000_000 / (1024 ** 3)) * row["inet_down_cost"], 4)
+    assert recomputed == row["transfer_usd_once"]
+
+
+def test_a_known_nonzero_subcent_transfer_does_not_render_as_free():
+    """Live evidence: offer 24936690 carried inet_down_cost=1.3020833333333334e-05.
+    Fed through rank() with the plan's default 28.6 decimal-GB download, that produces
+    a real, nonzero, sub-cent transfer_usd_once, which naive "~${:.2f}" formatting would
+    render as "~$0.00" - a false claim the transfer was free. It must render
+    distinguishably from both unknown and a genuine $0.00.
+
+    Derivation, auditable: 28.6 decimal GB = 26.635825634002686 GiB (see
+    test_rank_converts_the_download_volume_to_gib_before_pricing_it); 26.635825634002686
+    GiB * 1.3020833333333334e-05 $/GiB = 0.00034682064627607667, which rounds to 0.0003.
+    """
+    rate = 1.3020833333333334e-05
+    ranked = find_offers.rank([priced_offer(id=24936690, inet_down_cost=rate)], plan())
+    expected = round(28.6 * 1_000_000_000 / (1024 ** 3) * rate, 4)
+    assert expected == pytest.approx(0.0003, abs=0.00001)
+    assert ranked[0]["transfer_usd_once"] == pytest.approx(expected, abs=1e-9)
+    assert 0 < ranked[0]["transfer_usd_once"] < 0.01
+
+    result = {"offers": ranked, "used_relaxation": None, "tried": [], "dropped_incapable": 0}
+    text = find_offers.render(result, plan())
+    assert "~$0.00" not in text
+    assert "~<$0.01" in text
+
+
+def test_rank_does_not_round_an_even_tinier_known_transfer_down_to_free():
+    """Live evidence: offer 35822237 carried inet_down_cost=1.3020833333333333e-06 against
+    a 12.0 decimal-GB download. round(transfer_once, 4) collapses that true charge to
+    exactly 0.0 - a stored claim of "free" for a real, known, nonzero amount - and
+    money_estimate never gets a chance to catch it, because it only ever sees the
+    already-collapsed 0.0.
+
+    Derivation, auditable: 12.0 decimal GB = 12.0 * 1e9 / 2**30 GiB = 11.175870895385742
+    GiB; 11.175870895385742 GiB * 1.3020833333333333e-06 $/GiB = 1.4551915228366852e-05,
+    which round(x, 4) turns into exactly 0.0 (confirmed below) but must not.
+    """
+    rate = 1.3020833333333333e-06
+    small_plan = plan()
+    small_plan["artifact"]["download_gb"] = 12.0
+    gib = 12.0 * 1_000_000_000 / (1024 ** 3)
+    true_charge = gib * rate
+    assert round(true_charge, 4) == 0.0  # confirms the collapse this guards against
+
+    ranked = find_offers.rank([priced_offer(id=35822237, inet_down_cost=rate)], small_plan)
+    assert ranked[0]["transfer_usd_once"] != 0.0
+    assert ranked[0]["transfer_usd_once"] == pytest.approx(true_charge)
+
+    result = {"offers": ranked, "used_relaxation": None, "tried": [], "dropped_incapable": 0}
+    text = find_offers.render(result, small_plan)
+    assert "~$0.00" not in text
+    assert "~<$0.01" in text
+
+
+def test_an_unknown_transfer_still_renders_unknown_not_the_subcent_marker():
+    offer = priced_offer()
+    del offer["inet_down_cost"]
+    ranked = find_offers.rank([offer], plan())
+    result = {"offers": ranked, "used_relaxation": None, "tried": [], "dropped_incapable": 0}
+    text = find_offers.render(result, plan())
+    assert "unknown" in text
+    assert "~<$0.01" not in text

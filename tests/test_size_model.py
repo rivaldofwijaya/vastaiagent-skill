@@ -36,7 +36,7 @@ def test_plan_matches_the_documented_schema():
     assert set(plan["memory"]) == {
         "weights_gb", "kv_cache_gb", "recurrent_state_gb", "overhead_gb", "total_required_gb"
     }
-    assert set(plan["gpu"]) >= {"min_vram_gb", "tensor_parallel", "candidates"}
+    assert set(plan["gpu"]) >= {"min_vram_gb", "tensor_parallel", "reference_gpus"}
     assert set(plan["estimates"]) == {"decode_tok_s_per_stream", "aggregate_tok_s", "basis"}
 
 
@@ -426,3 +426,137 @@ def test_sizing_never_probes_a_serve_model_equal_to_the_sized_model(monkeypatch)
         "--serve-model", "meta-llama/Llama-3.1-8B-Instruct", "--label", "same",
     ])
     assert calls == []
+
+
+def test_plan_records_the_download_estimate_and_its_basis():
+    plan = size_model.build_plan(geometry(), {"quantization": "int8"})
+    artifact = plan["artifact"]
+    assert artifact["download_gb"] > 0
+    assert "weights_bytes(int8)" in artifact["download_gb_source"]
+
+
+def test_the_download_estimate_is_a_separate_field_from_the_disk_figure():
+    """disk_gb is a provisioning number with padding in it; download_gb is a billed
+    volume. Folding one into the other is what made the bill wrong."""
+    plan = size_model.build_plan(geometry(), {"quantization": "int8"})
+    assert plan["artifact"]["download_gb"] != plan["disk_gb"]
+
+
+def test_the_report_labels_the_download_estimate_as_an_estimate():
+    geo = geometry()
+    plan = size_model.build_plan(geo, {"quantization": "int8"})
+    report = size_model.render_report(geo, size_model.three_options(
+        geo, {"quantization": "int8"}), plan)
+    assert "~" in report
+    assert "one-off download" in report
+    assert plan["artifact"]["download_gb_source"] in report
+
+
+def test_context_at_the_native_maximum_is_accepted():
+    geo = geometry()          # max_position_embeddings == 131072
+    plan = size_model.build_plan(
+        geo, {"quantization": "int8", "max_context": geo.max_position_embeddings})
+    assert "context_extension" not in plan
+
+
+def test_one_token_past_native_is_refused():
+    geo = geometry()
+    with pytest.raises(ValueError) as excinfo:
+        size_model.build_plan(
+            geo, {"quantization": "int8",
+                  "max_context": geo.max_position_embeddings + 1})
+    message = str(excinfo.value)
+    assert str(geo.max_position_embeddings) in message
+    assert str(geo.max_position_embeddings + 1) in message
+    # Both remediations, in the style of the existing no-fit error.
+    assert "--context {}".format(geo.max_position_embeddings) in message
+    assert "--allow-context-extension" in message
+
+
+def test_three_options_refuses_on_the_same_terms():
+    geo = geometry()
+    with pytest.raises(ValueError):
+        size_model.three_options(
+            geo, {"quantization": "int8",
+                  "max_context": geo.max_position_embeddings + 1})
+
+
+def test_the_opt_in_records_the_extension_block():
+    geo = geometry()
+    requested = geo.max_position_embeddings * 2
+    plan = size_model.build_plan(geo, {
+        "quantization": "int8", "max_context": requested,
+        "allow_context_extension": True})
+    extension = plan["context_extension"]
+    assert extension["native"] == geo.max_position_embeddings
+    assert extension["requested"] == requested
+    assert extension["factor"] == pytest.approx(2.0)
+
+
+def test_the_report_warns_prominently_when_the_context_was_extended():
+    geo = geometry()
+    requirements = {"quantization": "int8",
+                    "max_context": geo.max_position_embeddings + 100_000,
+                    "allow_context_extension": True}
+    plan = size_model.build_plan(geo, requirements)
+    report = size_model.render_report(
+        geo, size_model.three_options(geo, requirements), plan)
+    assert "CONTEXT EXTENDED BEYOND THE TRAINED MAXIMUM" in report
+    assert str(geo.max_position_embeddings) in report
+    assert "YaRN" in report or "RoPE" in report
+    assert "degrad" in report.lower()
+    assert plan["artifact"]["download_gb_source"] in report
+
+
+def big_geometry():
+    """A model that needs more than one catalog card at bf16."""
+    return hf.parse_config("vendor/Big", {
+        "architectures": ["LlamaForCausalLM"], "num_hidden_layers": 80,
+        "hidden_size": 8192, "num_attention_heads": 64, "num_key_value_heads": 8,
+        "vocab_size": 128256, "max_position_embeddings": 131072,
+        "torch_dtype": "bfloat16",
+    }, None)
+
+
+def test_max_gpus_one_yields_tensor_parallel_one():
+    geo = big_geometry()
+    unbounded = size_model.build_plan(geo, {"quantization": "int8"})
+    assert unbounded["gpu"]["tensor_parallel"] > 1
+    capped = size_model.build_plan(geo, {"quantization": "int8", "max_gpus": 1})
+    assert capped["gpu"]["tensor_parallel"] == 1
+
+
+def test_a_model_that_fits_on_no_single_card_names_the_ceiling_in_the_error():
+    geo = big_geometry()
+    with pytest.raises(ValueError) as excinfo:
+        size_model.build_plan(
+            geo, {"quantization": "fp32", "max_context": 131072, "max_gpus": 1})
+    message = str(excinfo.value)
+    assert "--max-gpus" in message
+    assert "1" in message
+
+
+@pytest.mark.parametrize("bad_ceiling", [0, -1])
+def test_a_max_gpus_ceiling_below_one_is_rejected_rather_than_read_as_a_no_fit(bad_ceiling):
+    """max_gpus=0 must not be treated as falsy-and-therefore-unset: it must be rejected by
+    name, not silently produce a no-fit error that never mentions --max-gpus."""
+    geo = big_geometry()
+    with pytest.raises(ValueError) as excinfo:
+        size_model.build_plan(geo, {"quantization": "int8", "max_gpus": bad_ceiling})
+    message = str(excinfo.value)
+    assert "--max-gpus" in message
+    assert str(bad_ceiling) in message
+
+
+def test_max_gpus_none_is_unaffected_by_the_ceiling_guard():
+    geo = big_geometry()
+    plan = size_model.build_plan(geo, {"quantization": "int8", "max_gpus": None})
+    assert plan["gpu"]["tensor_parallel"] > 1
+
+
+def test_the_plan_names_reference_gpus_not_candidates():
+    """A populated list named `candidates` reads as an enforced filter. Only min_vram_gb
+    and tensor_parallel ever reach the API."""
+    plan = size_model.build_plan(geometry(), {"quantization": "int8"})
+    assert "candidates" not in plan["gpu"]
+    assert plan["gpu"]["reference_gpus"]

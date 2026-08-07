@@ -1,6 +1,6 @@
 {
   "name": "vastai-agent-skill",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "description": "Size, deploy, verify, and manage LLM serving on vast.ai GPUs. Grounded in live pricing and the model's real config; never creates a billing instance without explicit approval.",
   "author": {"name": "vastai-agent-skill contributors"},
   "skills": "../../skills"

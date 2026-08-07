@@ -9,10 +9,23 @@ description: Use when a user asks which GPU or how much VRAM is needed to serve 
 
 **Bundle root.** Find it in this order and stop at the first that works:
 
-1. If the environment variable `VASTAI_LLM_ROOT` is set, that is the root.
-2. Otherwise, starting from the directory containing this file, walk upward until you
-   reach a directory containing `scripts/vastlib/`. That directory is the root.
-3. Otherwise, ask the user for the path to their checkout. Do not guess.
+1. If the environment variable `VASTAI_LLM_ROOT` is set, that is the root. This is the
+   recommended answer for a **split install**, where the skills and the scripts live in
+   separate trees.
+2. Otherwise, starting from the directory containing this file, walk upward until you reach
+   a directory containing `scripts/vastlib/`. That directory is the root. Stop the walk at
+   the filesystem root (`/` on POSIX, or a drive's root directory on Windows) without
+   searching inside it — do not walk into the filesystem root. Remember every directory you
+   visited before that boundary — step 3 needs them.
+3. Otherwise, from each directory the walk visited (never the filesystem root itself), glob
+   one level down for `*/scripts/vastlib/`, including inside your harness's own convention
+   directory if it has one (a dot-prefixed directory such as `.claude/` is one example):
+   `.claude/*/scripts/vastlib/`. This is what finds a split install, where the walk goes up
+   past a harness's skills directory (such as `.claude/skills/`) while the scripts sit in a
+   sibling branch (such as `.claude/vastai-agent-skill/scripts/vastlib/`). If exactly one
+   directory matches, its `scripts/vastlib/` parent is the root. If several match,
+   ask the user which one, listing them — do not pick silently.
+4. Otherwise, ask the user for the path to their checkout. Do not guess.
 
 Call the resolved root `<BUNDLE>` below.
 
@@ -79,9 +92,25 @@ contains no prices: it writes a plan under the state directory and prints that p
 
 The sizing CLI accepts `--model` (required), `--quant` (default `bf16`), `--context` (the
 default is the native maximum capped at 32768), `--concurrency` (default `4`),
-`--workload-ratio` (default `10.0`), `--label` (the plan-file label), and `--json`. The
-supported quantization values are `fp32`, `bf16`, `fp16`, `fp8`, `int8`, `awq-int4`,
-`gptq-int4`, and `gguf-q4_k_m`.
+`--max-gpus` (default: no ceiling beyond the catalog's own limit), `--workload-ratio`
+(default `10.0`), `--label` (the plan-file label), and `--json`. The supported
+quantization values are `fp32`, `bf16`, `fp16`, `fp8`, `int8`, `awq-int4`, `gptq-int4`,
+and `gguf-q4_k_m`.
+
+`--max-gpus N` is a **ceiling**, not a pin, on GPUs per instance: sizing's job is to find
+what fits, so `--max-gpus 1` prices the model on a single card while `--max-gpus 2` still
+lets a one-card answer win when one exists. Reach for it when the user wants one larger
+card rather than a tensor split - llama.cpp's multi-GPU tensor split is materially less
+efficient than vLLM's tensor parallelism, so an operator may rationally prefer a single
+larger card even at a premium.
+
+`--context` beyond the model's trained `max_position_embeddings` is **refused**. The
+script names both numbers and offers two remediations: re-run at the native maximum, or
+pass `--allow-context-extension`. With the flag the plan records a `context_extension`
+block, the report carries a prominent warning, and the launch command emits the
+RoPE/YaRN arguments each stack spells differently. Relay the refusal as printed — an
+over-requested context prices hardware the user may not need, and silently accepting it
+is what produced a ~2.1× cost with no rope-scaling in the launch command at all.
 
 `--context` is **per sequence**, on every stack. Each of `--concurrency` slots gets that
 much. Do not divide it by the concurrency to compensate for anything.
@@ -134,9 +163,14 @@ attempted relaxation, the script says so and exits non-zero. Successful text out
 applied a relaxation, tell the user which one and what it cost them.
 
 To price a different candidate from the sizing report, re-run `size_model.py` with that
-candidate's parameters, such as a different `--quant` or `--context`, then run
-`find_offers.py` against the resulting plan. Those are supported sizing CLI flags; there is
-no separate offer-search flag for selecting a rendered candidate row.
+candidate's parameters — a different `--quant` or `--context`, or a different `--max-gpus` —
+then run `find_offers.py` against the resulting plan. `--max-gpus N` is a **ceiling** on
+GPUs per instance, so `--max-gpus 1` prices the model on a single card while `--max-gpus 2`
+still lets a one-card answer win. Use it when the user wants one larger card rather than a
+tensor split — llama.cpp's multi-GPU split is materially less efficient than vLLM's tensor
+parallelism. If nothing fits under the ceiling, the script's no-fit error names it as one of
+the binding constraints. There is no separate offer-search flag for selecting a rendered
+candidate row.
 
 ## Step 4 — present the candidate configurations
 

@@ -59,25 +59,68 @@ def resolve_stack(geometry, requirements):
     return stack
 
 
+def resolve_context(geometry, requirements):
+    """The context to plan for, and the extension block that records going past native.
+
+    Returns (context, context_extension_or_None). max_position_embeddings was previously
+    read only as a DEFAULT and never compared against a context the operator asked for,
+    so a 500k request against a 262k model produced no warning, no rope-scaling arguments
+    in the launch command, and a ~2.1x price consequence.
+
+    Refusing rather than warning follows the bundle's established posture - resolve_stack
+    refuses a GGUF repo on a safetensors stack, preflight refuses a deployment with no
+    registered SSH key, stacks.server_args refuses a foreign flag. A silent over-request
+    is expensive exactly when the operator is trying to learn what a context costs, and
+    the flag keeps YaRN available to anyone who wants it while making the choice appear
+    in the shell history.
+    """
+    native = int(geometry.max_position_embeddings)
+    context = int(requirements.get("max_context") or min(native, DEFAULT_CONTEXT_CAP))
+    if context <= native:
+        return context, None
+    if not requirements.get("allow_context_extension"):
+        raise ValueError(
+            "{} was trained with a maximum context of {} tokens, but {} was requested. "
+            "Serving beyond the trained maximum needs RoPE/YaRN extension, which "
+            "degrades quality and prices hardware you may not need. Either re-run with "
+            "--context {} to use the native maximum, or pass "
+            "--allow-context-extension to accept the extension and have the launch "
+            "command emit the rope-scaling arguments for it.".format(
+                geometry.repo_id, native, context, native)
+        )
+    return context, {
+        "native": native,
+        "requested": context,
+        "factor": context / float(native),
+    }
+
+
 def build_plan(geometry, requirements):
     quant = requirements.get("quantization", "bf16")
     stack = resolve_stack(geometry, requirements)
-    context = int(requirements.get("max_context") or min(
-        geometry.max_position_embeddings, DEFAULT_CONTEXT_CAP))
+    context, context_extension = resolve_context(geometry, requirements)
     concurrency = int(requirements.get("concurrency", 4))
 
-    configs = sizing.viable_configs(geometry, quant, context, concurrency, stack)
+    max_gpus = requirements.get("max_gpus")
+    configs = sizing.viable_configs(
+        geometry, quant, context, concurrency, stack, max_gpus=max_gpus)
     if not configs:
         breakdown = sizing.total_required_bytes(
             geometry, quant, context, concurrency, stack, num_gpus=1
         )
+        ceiling_note = ""
+        if max_gpus is not None:
+            ceiling_note = (" The search was also capped at {} GPU(s) by --max-gpus; "
+                            "raising or dropping that flag is another relaxation."
+                            .format(int(max_gpus)))
         raise ValueError(
             "no GPU configuration in the catalog fits {} at {} with {} tokens of context "
             "and concurrency {}: it needs {:.1f} GB. The binding constraint is context x "
             "concurrency (KV cache = {:.1f} GB). Try a shorter context, lower concurrency, "
-            "or a smaller quantization.".format(
+            "or a smaller quantization.{}".format(
                 geometry.repo_id, quant, context, concurrency,
                 sizing.gb(breakdown["total"]), sizing.gb(breakdown["kv_cache"]),
+                ceiling_note,
             )
         )
 
@@ -122,7 +165,11 @@ def build_plan(geometry, requirements):
         "gpu": {
             "min_vram_gb": int(sizing.gib(gpu.vram_bytes)),
             "tensor_parallel": chosen["num_gpus"],
-            "candidates": [config["gpu_key"] for config in configs[:4]],
+            # What sizing considered, for the record. NOT sent to the offer search: only
+            # min_vram_gb and tensor_parallel reach the API, and the returned offers
+            # routinely contain GPUs absent from this list. It was named `candidates`,
+            # which read as an enforced filter.
+            "reference_gpus": [config["gpu_key"] for config in configs[:4]],
         },
         "disk_gb": sizing.recommended_disk_gb(geometry.param_count, quant, stack),
         "server_args": [],
@@ -154,6 +201,26 @@ def build_plan(geometry, requirements):
         plan["mmproj_file"] = requirements["mmproj_file"]
     if requirements.get("no_mmproj"):
         plan["no_mmproj"] = True
+
+    # The one-off inbound transfer this deployment will be billed for. Recorded here
+    # because find_offers is the only place that has the per-GB rate, and it has no
+    # geometry to derive a volume from. Estimated, and its basis travels with it.
+    download, download_source = sizing.download_gb(
+        geometry, quant, stack,
+        hf_file=requirements.get("hf_file"),
+        mmproj_file=requirements.get("mmproj_file"),
+        no_mmproj=bool(requirements.get("no_mmproj")),
+    )
+    plan["artifact"] = {
+        "download_gb": download,
+        "download_gb_source": download_source,
+    }
+    if context_extension is not None:
+        # Recorded here, NOT in server_args: stacks.server_args appends server_args
+        # verbatim to whichever server the plan names, so a vLLM-only flag placed there
+        # reaches llama-server and crash-loops a billing GPU. stacks derives the per-stack
+        # spelling from this block instead - the same fix that produced TUNING_ARGS.
+        plan["context_extension"] = context_extension
     return plan
 
 
@@ -161,10 +228,10 @@ def three_options(geometry, requirements):
     """Cheapest that fits, best value, and one with headroom."""
     quant = requirements.get("quantization", "bf16")
     stack = resolve_stack(geometry, requirements)
-    context = int(requirements.get("max_context") or min(
-        geometry.max_position_embeddings, DEFAULT_CONTEXT_CAP))
+    context, _ = resolve_context(geometry, requirements)
     concurrency = int(requirements.get("concurrency", 4))
-    configs = sizing.viable_configs(geometry, quant, context, concurrency, stack)
+    configs = sizing.viable_configs(
+        geometry, quant, context, concurrency, stack, max_gpus=requirements.get("max_gpus"))
     if not configs:
         return []
 
@@ -255,6 +322,16 @@ def render_report(geometry, options, plan=None):
         geometry.num_attention_heads // max(geometry.num_key_value_heads, 1)))
     lines.append("  head_dim               = {}".format(geometry.head_dim))
     lines.append("  max_position_embeddings= {}".format(geometry.max_position_embeddings))
+    extension = (plan or {}).get("context_extension")
+    if extension:
+        lines.append(
+            "  *** CONTEXT EXTENDED BEYOND THE TRAINED MAXIMUM ***\n"
+            "  native {} tokens -> requested {} tokens (factor {:.2f}x). This requires "
+            "RoPE/YaRN extension, which the launch command below emits. Quality degrades "
+            "beyond the trained length, and the longer context is what prices the "
+            "hardware in the table below - re-run with --context {} to see the native "
+            "cost.".format(extension["native"], extension["requested"],
+                            extension["factor"], extension["native"]))
     lines.append("  parameters             = {:.2f}B  (source: {})".format(
         geometry.param_count / 1e9, geometry.param_count_source))
 
@@ -282,6 +359,13 @@ def render_report(geometry, options, plan=None):
         sizing.gb(breakdown["overhead"] * options[0]["config"]["num_gpus"])))
     lines.append("  total required                              = {:.2f} GB".format(
         sizing.gb(breakdown["total"])))
+
+    artifact = (plan or {}).get("artifact") or {}
+    if artifact.get("download_gb") is not None:
+        lines.append("\n  one-off download (est.) = ~{:.1f} GB  (basis: {})".format(
+            artifact["download_gb"], artifact["download_gb_source"]))
+        lines.append("  This is transfer volume, billed once at startup at the offer's "
+                     "$/GB rate. find_offers.py turns it into dollars.")
 
     rows = []
     for option in options:
@@ -317,6 +401,10 @@ def main(argv=None):
     parser.add_argument("--quant", default="bf16", choices=sorted(sizing.BYTES_PER_PARAM))
     parser.add_argument("--context", type=int, default=None)
     parser.add_argument("--concurrency", type=int, default=4)
+    parser.add_argument("--max-gpus", type=int, default=None,
+                        help="ceiling on GPUs per instance; --max-gpus 1 prices the "
+                             "model on a single card. A ceiling, not a pin: a smaller "
+                             "configuration still wins if one fits")
     parser.add_argument("--workload-ratio", type=float, default=10.0,
                         help="prompt:completion token ratio; 10 suits coding agents")
     parser.add_argument("--budget-usd-hr", type=float, default=None)
@@ -333,6 +421,10 @@ def main(argv=None):
                              "ships more than one")
     parser.add_argument("--no-mmproj", action="store_true",
                         help="llama.cpp only: do not pull the repo's multimodal projector")
+    parser.add_argument("--allow-context-extension", action="store_true",
+                        help="accept a --context beyond the model's trained "
+                             "max_position_embeddings; the plan records the extension "
+                             "and the launch command emits RoPE/YaRN arguments")
     parser.add_argument("--label", default=None, help="name for the plan file")
     parser.add_argument("--hf-token", default=None)
     parser.add_argument("--json", action="store_true")
@@ -368,6 +460,7 @@ def main(argv=None):
     requirements = {
         "max_context": options_ns.context,
         "concurrency": options_ns.concurrency,
+        "max_gpus": options_ns.max_gpus,
         "quantization": options_ns.quant,
         "stack": options_ns.stack,
         "prompt_completion_ratio": options_ns.workload_ratio,
@@ -379,6 +472,7 @@ def main(argv=None):
         "hf_file": options_ns.hf_file,
         "mmproj_file": options_ns.mmproj_file,
         "no_mmproj": options_ns.no_mmproj,
+        "allow_context_extension": options_ns.allow_context_extension,
     }
 
     try:

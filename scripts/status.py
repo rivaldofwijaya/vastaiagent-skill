@@ -152,9 +152,7 @@ def _status_label(row, billing_basis):
 
 
 def _format_money(value, decimals=2):
-    if value is None:
-        return "unknown"
-    return "${:.{}f}".format(value, decimals)
+    return console.money_measured(value, decimals)
 
 
 def _format_rate(row):
@@ -248,6 +246,7 @@ def cost_rollup(rows, now, drift=None):
             "billing_basis": billing_basis,
             "untracked": bool(row.get("untracked")),
             "unknown_cost_fields": registry.unknown_cost_fields(row),
+            "total_cost": registry.total_cost_usd(row, now),
         })
     hourly = None if hourly_unknown else round(hourly, 4)
     accrued = None if accrued_unknown else round(accrued, 4)
@@ -443,13 +442,69 @@ def _live_unavailable_banner(exc):
             "snapshot. {}".format(exc))
 
 
-def _emit_cost_text(rollup, warnings):
+def _cost_breakdown_lines(row, now, indent="  "):
+    """Compute, transfer, storage, and an all-in total, one per line.
+
+    Kept in one function and reused by destroy.py so the two tools cannot drift into
+    quoting different figures for the same instance. The measured part (compute) carries
+    no tilde; both estimates do, and each names its inputs so the arithmetic is auditable
+    - the same discipline the sizing report applies to throughput.
+    """
+    total = registry.total_cost_usd(row, now)
+    rate = registry.hourly_rate_usd(row)
+    hours = registry._billed_hours(row, now)
+    lines = []
+
+    if total["compute"] is None:
+        lines.append("{}compute  : unknown ({})".format(
+            indent, ", ".join(registry.unknown_cost_fields(row)) or "no rate"))
+    elif hours is None or rate is None:
+        # A destroyed row can carry a frozen final_cost_usd (registry.final_or_
+        # accrued_cost_usd) even when dph_total/created_at are missing. Showing the
+        # equation would fabricate 0.00 h / $0.000/hr for inputs that are genuinely
+        # unknown - "unknown is not zero" applies here too.
+        lines.append("{}compute  : {}  (recorded final cost; rate and interval "
+                     "unknown)".format(indent, console.money_measured(total["compute"])))
+    else:
+        lines.append("{}compute  : {:.2f} h x ${:.3f}/hr = {}".format(
+            indent, hours, rate, console.money_measured(total["compute"])))
+
+    if total["transfer"] is None:
+        lines.append("{}transfer : unknown (no inbound-transfer rate recorded for this "
+                     "instance)".format(indent))
+    else:
+        lines.append("{}transfer : {}  (estimated one-off download at "
+                     "${}/GB)".format(indent, console.money_estimate(total["transfer"]),
+                                      row.get("inet_down_cost")))
+
+    if total["storage"] is None:
+        lines.append("{}storage  : unknown (no storage rate or disk size recorded)".format(
+            indent))
+    else:
+        lines.append("{}storage  : {}  (estimated: ${}/GB/mo x {} GB, "
+                     "pro-rated)".format(indent, console.money_estimate(total["storage"]),
+                                          row.get("storage_cost"), row.get("disk_gb")))
+
+    if total["total"] is None:
+        lines.append("{}total    : unknown".format(indent))
+    elif total["incomplete"]:
+        lines.append("{}total    : {}  (INCOMPLETE - a component above is "
+                     "unknown, so this is a floor, not the bill)".format(
+                         indent, console.money_estimate(total["total"])))
+    else:
+        lines.append("{}total    : {}  (compute is measured; transfer and storage "
+                     "are estimated)".format(indent, console.money_estimate(total["total"])))
+    return lines
+
+
+def _emit_cost_text(rollup, warnings, now):
     console.emit(console.heading("Cost rollup"))
     console.emit("  billable now : {}/hr".format(_format_money(rollup["hourly"], 3)))
     console.emit("  projected   : {}/day, {}/month".format(
         _format_money(rollup["daily_projection"], 2),
         _format_money(rollup["monthly_projection"], 2)))
-    console.emit("  spent total : {}".format(_format_money(rollup["accrued"], 2)))
+    console.emit("  spent total : {} (compute only; per-deployment all-in below)".format(
+        _format_money(rollup["accrued"], 2)))
     for item in rollup["per_deployment"]:
         label = item.get("label") or item.get("instance_id") or "unknown"
         console.emit("  {} [{}; live status={}]: {}/hr, spent {}".format(
@@ -458,9 +513,33 @@ def _emit_cost_text(rollup, warnings):
             _format_money(registry.hourly_rate_usd(item), 3)
             if registry.hourly_rate_usd(item) is not None else "unknown",
             _format_money(item.get("accrued_usd"), 2)))
+        instance_id = item.get("instance_id")
+        row = registry.get(instance_id) if instance_id is not None else None
+        if row is not None:
+            for line in _cost_breakdown_lines(row, now, indent="    "):
+                console.emit(line)
     for warning in warnings:
         if warning.get("kind") == "unknown_cost":
             console.warn(warning["message"])
+
+
+def _resolve_instance(options):
+    """One instance id from either argument form: (instance_id, error_message).
+
+    destroy.py took --instance while these subcommands took a positional, and the two
+    appear in adjacent commands in the same documented workflows. Both forms now work in
+    both tools; naming the same id twice is fine, naming two different ones is not.
+    """
+    positional = getattr(options, "instance", None)
+    flag = getattr(options, "instance_flag", None)
+    if positional is None and flag is None:
+        return None, ("no instance id given. Pass it either way: "
+                      "status.py {} <id>  or  status.py {} --instance <id>".format(
+                          options.command, options.command))
+    if positional is not None and flag is not None and positional != flag:
+        return None, ("two different instance ids were given: {} as a positional and {} "
+                      "via --instance. Pass one.".format(positional, flag))
+    return (positional if positional is not None else flag), None
 
 
 def main(argv=None):
@@ -481,7 +560,8 @@ def main(argv=None):
     list_parser.add_argument("--json", action="store_true")
 
     status_parser = sub.add_parser("status", help="detail for one deployment")
-    status_parser.add_argument("instance", type=int)
+    status_parser.add_argument("instance", type=int, nargs="?", default=None)
+    status_parser.add_argument("--instance", dest="instance_flag", type=int, default=None)
     status_parser.add_argument("--json", action="store_true")
 
     cost_parser = sub.add_parser(
@@ -491,13 +571,22 @@ def main(argv=None):
     cost_parser.add_argument("--json", action="store_true")
 
     logs_parser = sub.add_parser("logs", help="container logs for one deployment")
-    logs_parser.add_argument("instance", type=int)
+    logs_parser.add_argument("instance", type=int, nargs="?", default=None)
+    logs_parser.add_argument("--instance", dest="instance_flag", type=int, default=None)
 
     connect_parser = sub.add_parser("connect", help="describe and check one endpoint")
-    connect_parser.add_argument("instance", type=int)
+    connect_parser.add_argument("instance", type=int, nargs="?", default=None)
+    connect_parser.add_argument("--instance", dest="instance_flag", type=int, default=None)
     connect_parser.add_argument("--consumer", default=None)
 
     options = parser.parse_args(argv)
+
+    if options.command in ("status", "logs", "connect"):
+        instance_id, error = _resolve_instance(options)
+        if error:
+            console.error(error)
+            return 1
+        options.instance = instance_id
 
     key = api.load_api_key()
     known_rows = registry.load().get("deployments", [])
@@ -553,8 +642,8 @@ def main(argv=None):
                            "{:.1f} hours".format(detail["uptime_seconds"] / 3600.0))
                 lines.append("  uptime      : {}".format(uptime))
                 lines.append("  rate        : {}".format(_format_rate(row)))
-                lines.append("  spent       : {}".format(
-                    _format_money(detail["accrued_usd"], 2)))
+                lines.append("  cost:")
+                lines.extend(_cost_breakdown_lines(row, now, indent="    "))
                 lines.append("  last verified: {}".format(
                     format_utc(detail["last_verified_at"])))
                 if detail["warnings"]:
@@ -578,7 +667,7 @@ def main(argv=None):
                     json.dumps(public_rollup, indent=2, ensure_ascii=False),
                     *secrets_to_hide))
             else:
-                _emit_cost_text(rollup, warnings)
+                _emit_cost_text(rollup, warnings, now)
             return 1 if _has_integrity_warning(result["drift"], leftover_attempts) else 0
 
         if options.command == "connect":

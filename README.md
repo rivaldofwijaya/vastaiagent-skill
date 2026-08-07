@@ -70,6 +70,14 @@ read-only deployment where the skill file has been moved away from the scripts. 
 install path needs it: the skills find the scripts by walking upward from the skill file until
 they hit `scripts/vastlib/`.
 
+**Split install** — skills under your harness's convention directory (e.g. `.claude/skills/`
+for Claude Code) and this checkout elsewhere (e.g. `.claude/vastai-agent-skill/`). Set
+`VASTAI_LLM_ROOT` to the checkout so the skills resolve it in one step instead of searching:
+`export VASTAI_LLM_ROOT=/path/to/vastai-agent-skill` (PowerShell:
+`$env:VASTAI_LLM_ROOT="..."`; cmd: `set VASTAI_LLM_ROOT=...`). Without it the skills still
+find the checkout by globbing one level down from each directory the upward walk visited,
+but the environment variable is unambiguous and survives any repackaging.
+
 ## What it does
 
 ### Sizing

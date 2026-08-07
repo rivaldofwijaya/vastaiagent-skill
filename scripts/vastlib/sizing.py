@@ -139,6 +139,36 @@ def gpu_supports_quant(gpu_name, quant):
     return True
 
 
+def is_legacy_arch(gpu_name):
+    """Whether a vast.ai gpu_name is a pre-Ampere card, for advisory annotation only.
+
+    Recognition reuses LEGACY_ARCH_PATTERNS / LEGACY_ARCH_REGEXES rather than deriving a
+    second generational boundary: those are the cards this bundle already classifies, and
+    inventing a different cut-off would be a hardware claim the catalog cannot support.
+
+    This does NOT hide an offer. A V100 runs int8 - slowly, and its long-context prefill
+    is where the generational gap bites hardest. gpu_supports_quant already returns True
+    for every quantization outside bf16 and fp8, which is why an int8 plan can rank a
+    V100 first; the answer is to make the gap visible, not to decide for the operator.
+
+    An unrecognised name is NOT annotated, the same posture gpu_supports_quant takes.
+    """
+    entry = _match_catalog_entry(gpu_name)
+    if entry is not None:
+        # The catalog holds no pre-Ampere card, so any match is current-generation.
+        return False
+    normalized = _normalize_gpu_name(gpu_name)
+    if not normalized:
+        return False
+    for pattern in LEGACY_ARCH_PATTERNS:
+        if pattern in normalized:
+            return True
+    for regex in LEGACY_ARCH_REGEXES:
+        if regex.search(normalized):
+            return True
+    return False
+
+
 def gb(byte_count):
     """Bytes -> decimal gigabytes (10^9), the unit vendors quote model sizes in."""
     return byte_count / BYTES_PER_GB
@@ -252,13 +282,30 @@ def tp_is_valid(geometry, tp):
     return geometry.num_attention_heads % tp == 0 and geometry.num_key_value_heads % tp == 0
 
 
-def viable_configs(geometry, quant, context, concurrency, stack):
-    """Every (gpu, count) pair that fits, cheapest-to-satisfy first by total VRAM."""
+def viable_configs(geometry, quant, context, concurrency, stack, max_gpus=None):
+    """Every (gpu, count) pair that fits, cheapest-to-satisfy first by total VRAM.
+
+    max_gpus is a CEILING, not a pin: sizing's job is to find what fits, so `max_gpus=1`
+    expresses "price this on one card" exactly while `max_gpus=2` still lets a single-card
+    answer win when one exists. It matters most for llama.cpp, where multi-GPU tensor
+    split is materially less efficient than vLLM's tensor parallelism.
+    """
     results = []
+    if max_gpus is None:
+        ceiling = MAX_TENSOR_PARALLEL
+    else:
+        ceiling = int(max_gpus)
+        if ceiling < 1:
+            raise ValueError(
+                "--max-gpus must be at least 1; got {}. A ceiling below 1 GPU cannot "
+                "fit any configuration.".format(ceiling)
+            )
     for key, gpu in GPU_CATALOG.items():
         if quant == "fp8" and not gpu.supports_fp8:
             continue
         for count in (1, 2, 4, 8):
+            if count > ceiling:
+                break
             if not tp_is_valid(geometry, count):
                 continue
             breakdown = total_required_bytes(
@@ -325,3 +372,56 @@ def recommended_disk_gb(param_count, quant, stack="vllm"):
     weights_gb = gb(weights_bytes(param_count, quant))
     image_gb = IMAGE_DISK_ALLOWANCE_GB.get(stack, DEFAULT_IMAGE_DISK_ALLOWANCE_GB)
     return int(max(30, weights_gb * 2 + 20 + image_gb))
+
+
+# Billed transfer volume for a container image pull, per serving stack. Deliberately
+# SEPARATE from IMAGE_DISK_ALLOWANCE_GB above: that one is a disk allowance, padded so a
+# pull cannot run the volume out of space. Reusing a padded figure as a billed transfer
+# volume would overstate the bill. These are compressed-layer approximations for the
+# images pinned in stacks.IMAGES; revisit them if those pins change.
+IMAGE_DOWNLOAD_GB = {
+    "vllm": 8,
+    "sglang": 8,
+    "llamacpp": 2,
+}
+DEFAULT_IMAGE_DOWNLOAD_GB = IMAGE_DOWNLOAD_GB["vllm"]
+
+
+def download_gb(geometry, quant, stack, hf_file=None, mmproj_file=None, no_mmproj=False):
+    """Estimated one-off inbound transfer for a deployment: (gb, source_string).
+
+    This is an ESTIMATE and its source string is what makes that auditable, in the same
+    style as geometry.param_count_source. Two bases exist:
+
+      "hf file sizes"  - the real byte sizes of the exact .gguf files this plan will load,
+                         read from the repository's blob listing. Only reachable when the
+                         file is named, because -hf alone resolves server-side and we do
+                         not know which file it would pick.
+      "weights_bytes"  - params x bytes-per-param, the same arithmetic sizing already
+                         does for VRAM. Used for safetensors stacks, and as the fallback
+                         whenever a size lookup was gated, failed, or returned nothing.
+
+    Never raises: a failed size lookup must not fail sizing. Egress is deliberately not
+    estimated - inference response volume is unknowable at plan time.
+    """
+    image_gb = IMAGE_DOWNLOAD_GB.get(stack, DEFAULT_IMAGE_DOWNLOAD_GB)
+    image_note = "{} GB {} image allowance".format(image_gb, stack)
+
+    weights_source = "weights_bytes({})".format(quant)
+    if stack == "llamacpp" and not hf_file:
+        weights_gb = gb(weights_bytes(geometry.param_count, quant))
+        source = "{} + {} (no --hf-file named)".format(weights_source, image_note)
+        return round(weights_gb + image_gb, 2), source
+
+    if stack == "llamacpp":
+        wanted = [hf_file]
+        if mmproj_file and not no_mmproj:
+            wanted.append(mmproj_file)
+        sizes = [geometry.file_size(name) for name in wanted]
+        if all(size is not None for size in sizes):
+            files_gb = gb(sum(sizes))
+            return (round(files_gb + image_gb, 2),
+                    "hf file sizes + {}".format(image_note))
+
+    weights_gb = gb(weights_bytes(geometry.param_count, quant))
+    return round(weights_gb + image_gb, 2), "{} + {}".format(weights_source, image_note)

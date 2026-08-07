@@ -9,7 +9,7 @@ reconcile rather than silently overwritten.
 import math
 import time
 
-from vastlib import api, paths
+from vastlib import api, money, paths
 
 REQUIRED_FIELDS = ("instance_id", "label", "model", "stack")
 
@@ -18,7 +18,14 @@ REGISTRY_FIELDS = (
     "public_ipaddr", "external_port", "container_port", "api_key", "created_at",
     "status", "last_verified_at", "last_seen_at", "destroyed_at", "final_cost_usd",
     "plan_ref",
+    # Bandwidth and storage were 37% of one reported run's true cost and appeared in no
+    # figure this tool printed. A row written before these fields existed loads unchanged
+    # (add() preserves unknown keys and stores missing ones as None) and every accessor
+    # below treats a missing field as UNKNOWN, never as zero.
+    "inet_down_cost", "inet_up_cost", "storage_cost", "transfer_usd_once", "disk_gb",
 )
+
+HOURS_PER_MONTH = 24 * 30
 
 TERMINATED_STATES = ("destroyed", "gone", "evicted")
 
@@ -173,16 +180,94 @@ def accrued_cost_usd(row, now):
     if destroyed_at is not None:
         end = min(end, destroyed_at)
     elapsed = max(0, end - created_at)
-    return round(rate * elapsed / 3600.0, 4)
+    # round_nonzero, not round: a cheap instance checked shortly after creation
+    # (rate under ~$0.18/hr within ~1s is routine) produces a real, nonzero
+    # charge that plain round() would collapse to exactly 0.0 - a stored claim
+    # the charge was free. Every downstream consumer (final_or_accrued_cost_usd,
+    # total_cost_usd's compute component, destroy.py's frozen final_cost_usd)
+    # inherits whatever this returns, so the guard belongs here.
+    return money.round_nonzero(rate * elapsed / 3600.0, 4)
+
+
+def _billed_hours(row, now):
+    """Hours from creation to now (or destruction), or None when either is unknown."""
+    created_at = created_at_epoch(row)
+    if created_at is None:
+        return None
+    end = _coerce_epoch(now)
+    if end is None:
+        end = int(now)
+    destroyed_at = _coerce_epoch(row.get("destroyed_at"))
+    if destroyed_at is not None:
+        end = min(end, destroyed_at)
+    return max(0, end - created_at) / 3600.0
+
+
+def estimated_extras_usd(row, now):
+    """Non-compute charges for this row: {"transfer": ..., "storage": ...}.
+
+    Both are ESTIMATES and both are None when unknown. Transfer is the one-off inbound
+    volume priced at the offer's $/GB rate, computed at deploy time and frozen in the
+    row - it does not grow with uptime. Storage is the offer's $/GB/month rate times the
+    provisioned disk, pro-rated over the billed interval.
+
+    Egress is absent by design: inference response volume is unknowable at plan time, and
+    a fabricated number sitting next to two derived ones would be worse than an omission.
+    """
+    transfer = _coerce_float(row.get("transfer_usd_once"))
+
+    storage = None
+    storage_rate = _coerce_float(row.get("storage_cost"))
+    disk_gb = _coerce_float(row.get("disk_gb"))
+    hours = _billed_hours(row, now)
+    if storage_rate is not None and disk_gb is not None and hours is not None:
+        # round_nonzero, not round: a real, tiny pro-rated charge (routine for a
+        # short-lived instance) must not be stored as an exact 0.0, which every
+        # downstream consumer would then read as a claim the charge was free.
+        storage = money.round_nonzero(storage_rate * disk_gb * hours / HOURS_PER_MONTH)
+
+    return {"transfer": transfer, "storage": storage}
+
+
+def total_cost_usd(row, now):
+    """Compute plus estimated extras, with every component named and unknowns marked.
+
+    `total` sums compute and the extras that are KNOWN, so a row missing one rate still
+    reports a floor rather than nothing - but `incomplete` is True whenever any component
+    is unknown, so no caller can present a partial figure as the whole bill.
+
+    accrued_cost_usd()'s meaning is deliberately left alone here: it means compute, all
+    its callers mean compute, and silently widening it to include the extras below would
+    have made every existing display ambiguous. (It does guard against the same false-
+    zero collapse as the extras, via money.round_nonzero - that is a storage-side fix to
+    how the compute figure is rounded, not a change to what it measures.)
+    """
+    compute = final_or_accrued_cost_usd(row, now)
+    extras = estimated_extras_usd(row, now)
+    known = [value for value in (compute, extras["transfer"], extras["storage"])
+             if value is not None]
+    incomplete = (compute is None or extras["transfer"] is None
+                  or extras["storage"] is None)
+    return {
+        "compute": compute,
+        "transfer": extras["transfer"],
+        "storage": extras["storage"],
+        "total": None if compute is None else money.round_nonzero(sum(known)),
+        "incomplete": incomplete,
+    }
 
 
 def final_or_accrued_cost_usd(row, now):
     """Prefer the recorded final_cost_usd for a terminated row over recomputation.
 
-    final_cost_usd is captured authoritatively at teardown time by destroy.py. It
-    is only trusted when the row is no longer billable (destroyed_at set or a
-    terminal status) and the value is a genuine number. Otherwise this falls back
-    to the (destroyed_at-clamped) accrued_cost_usd computation.
+    final_cost_usd is NOT an authoritative figure from vast.ai. destroy.py computes it
+    locally as accrued_cost_usd(row, now) and freezes it at teardown, so it is this
+    tool's own dph_total x uptime arithmetic and it covers compute only - no transfer,
+    no storage. See total_cost_usd for the all-in figure.
+
+    It is only trusted when the row is no longer billable (destroyed_at set or a terminal
+    status) and the value is a genuine number. Otherwise this falls back to the
+    (destroyed_at-clamped) accrued_cost_usd computation.
     """
     final_cost = row.get("final_cost_usd")
     if final_cost is not None and not is_billable(row):

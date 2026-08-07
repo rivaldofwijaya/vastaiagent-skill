@@ -5,6 +5,7 @@ box-drawing character, which turns a cost summary into a traceback. Everything
 user-facing goes through this module.
 """
 
+import math
 import sys
 
 _REPLACEMENTS = (
@@ -75,6 +76,58 @@ def warn(text, stream=None):
 
 def error(text, stream=None):
     emit("✗ ERROR: {}".format(text), stream if stream is not None else sys.stderr)
+
+
+def _format_dollar_amount(value, decimals, prefix):
+    """Shared three-state logic behind money_estimate and money_measured.
+
+    Kept as one function so the two callers cannot drift apart - one changing its
+    threshold or its unknown-handling without the other reintroducing the exact
+    inconsistency this pair of helpers exists to remove. `prefix` is the only axis
+    they differ on: "~" for an estimate, "" for a measured figure - the tilde is
+    this bundle's mark for an estimate and must never land on a measured one.
+
+    `None` and any non-finite value (NaN, +-inf) render "unknown": an unknown
+    amount, not a dollar figure. A known, nonzero value that would round to zero
+    at `decimals` places (a real sub-`decimals` charge) renders as an explicit
+    floor - e.g. "<$0.01" at 2 decimals - instead of "$0.00", which would falsely
+    claim the charge was free. A genuine exact zero still prints "$0.00" (or
+    "$0.000" at 3 decimals) - it really is free, a different fact from "we know
+    it's not zero but can't show it at this precision". A negative value is a
+    domain anomaly, not a routine sub-precision amount, so it is never folded
+    into the floor - that would erase its sign and disguise the anomaly as a
+    normal small charge; it prints with its sign instead, so it stays visible.
+    """
+    if value is None or not math.isfinite(value):
+        return "unknown"
+    threshold = 10 ** -decimals
+    if 0 < value < threshold:
+        return "{}<${:.{}f}".format(prefix, threshold, decimals)
+    return "{}${:.{}f}".format(prefix, value, decimals)
+
+
+def money_estimate(value):
+    """Format a `~`-prefixed, 2-decimal estimated dollar amount, or "unknown".
+
+    See _format_dollar_amount for the shared three-state logic. This is the
+    estimated-money form: a known sub-cent amount renders "~<$0.01" rather than
+    "~$0.00". For the measured counterpart (no tilde), see money_measured.
+    """
+    return _format_dollar_amount(value, 2, "~")
+
+
+def money_measured(value, decimals=2):
+    """Format a plain, `decimals`-precision measured dollar amount, or "unknown".
+
+    See _format_dollar_amount for the shared three-state logic. Compute is
+    measured, not estimated, so this never carries money_estimate's `~` prefix -
+    applying it here would misreport what kind of number this is. `decimals`
+    generalizes the same floor behaviour to whatever precision the caller needs
+    (2 for a dollar total, 3 for a $/hr rate): a known nonzero value that would
+    round to zero at that precision renders "<$0.01" (or "<$0.001" at 3
+    decimals) instead of "$0.00"/"$0.000".
+    """
+    return _format_dollar_amount(value, decimals, "")
 
 
 def table(headers, rows):

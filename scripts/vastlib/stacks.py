@@ -4,6 +4,7 @@ All three stacks expose an OpenAI-compatible HTTP API, so the connect recipes ar
 uniform. Authentication is always on: there is no unauthenticated mode.
 """
 
+import json
 import shlex
 import urllib.parse
 
@@ -64,6 +65,7 @@ TUNING_ARGS = {
 _LLAMACPP_ONLY = (
     "-hf", "-hfr", "--hf-repo", "-hff", "--hf-file", "-ngl", "--n-gpu-layers",
     "--gpu-layers", "-np", "--parallel", "-c", "--ctx-size", "--no-mmproj", "-a", "--alias",
+    "--yarn-orig-ctx",
 )
 FOREIGN_FLAGS = {
     "vllm": frozenset(
@@ -111,6 +113,31 @@ def mmproj_url(repo_id, filename):
     )
 
 
+def context_extension_args(plan, stack):
+    """RoPE/YaRN arguments for one stack, derived from plan["context_extension"].
+
+    Derived rather than stored, for the reason TUNING_ARGS exists: server_args is appended
+    verbatim to every stack, so a vLLM-only flag placed there boots llama-server into an
+    unrecognised argument and a crash loop on a billing GPU.
+
+    vLLM and SGLang share the JSON --rope-scaling spelling. vLLM's --max-model-len and
+    SGLang's --context-length are already emitted with the extended context by
+    server_args, so neither is repeated here.
+    """
+    extension = plan.get("context_extension")
+    if not extension:
+        return []
+    native = int(extension["native"])
+    if stack == "llamacpp":
+        return ["--rope-scaling", "yarn", "--yarn-orig-ctx", str(native)]
+    payload = json.dumps({
+        "rope_type": "yarn",
+        "factor": round(float(extension["factor"]), 4),
+        "original_max_position_embeddings": native,
+    })
+    return ["--rope-scaling", payload]
+
+
 def validate_plan(plan):
     """Reject a plan whose extra server_args would not survive contact with the server.
 
@@ -142,6 +169,18 @@ def validate_plan(plan):
                 "plan server_args contain {!r}, which conflicts with how this plan was "
                 "sized: {}".format(
                     flag, incompatible[flag].format(concurrency=concurrency))
+            )
+        if flag == "--rope-scaling" and plan.get("context_extension"):
+            # Not a foreign flag - vLLM, SGLang, and llama.cpp all accept some spelling of
+            # it. But this plan's context_extension block already emits one, and a second
+            # copy is passed to the server twice with no error and no way to tell which
+            # one won.
+            raise ValueError(
+                "plan server_args contain '--rope-scaling', but this plan has a "
+                "context_extension block, so the launch command already emits rope "
+                "scaling for it. Remove the hand-written flag, or remove "
+                "context_extension from the plan and take full responsibility for the "
+                "scaling arguments."
             )
     return plan
 
@@ -219,7 +258,8 @@ def server_args(plan):
             # would otherwise choose for us.
             args += ["--mmproj-url", mmproj_url(model, mmproj_file)]
 
-    return args + list(TUNING_ARGS[stack]) + list(plan.get("server_args", []))
+    return (args + context_extension_args(plan, stack) + list(TUNING_ARGS[stack])
+            + list(plan.get("server_args", [])))
 
 
 def env_flags(plan, api_key, hf_token=None):

@@ -110,7 +110,9 @@ def test_all_destroy_instance_commands_are_actionable():
         for path in sorted((REPO_ROOT / "scripts").rglob("*.py"))
     )
     shipped_commands = _destroy_instance_commands(script_text + "\n" + read("README.md"))
-    assert len(shipped_commands) == 8
+    # +1 over the prior count: destroy.py's own no-instance-given error message now names
+    # both accepted forms, including the --instance one, per Task 13.
+    assert len(shipped_commands) == 9
     assert all("--yes" in command for command in shipped_commands)
 
     skill_text = "\n".join(

@@ -346,3 +346,195 @@ def test_redaction_replaces_realistic_secrets_everywhere(redactor):
     redacted = redactor(message, secret)
 
     assert redacted == "prefix ***redacted*** middle ***redacted*** suffix"
+
+
+def priced_row(**overrides):
+    row = {
+        "instance_id": 47040806, "label": "run", "model": "vendor/M", "stack": "llamacpp",
+        "gpu_name": "RTX 4090", "num_gpus": 1,
+        "dph_total": 1.069, "created_at": 1_000_000, "status": "running",
+        "inet_down_cost": 0.0078125, "storage_cost": 0.10,
+        "transfer_usd_once": round(28.6 * 0.0078125, 4), "disk_gb": 60,
+    }
+    row.update(overrides)
+    return row
+
+
+def test_cost_breakdown_names_every_component_and_marks_the_estimates():
+    now = 1_000_000 + int(0.37 * 3600)
+    text = "\n".join(status._cost_breakdown_lines(priced_row(), now))
+    assert "compute" in text and "transfer" in text and "storage" in text
+    assert "total" in text
+    # The measured part carries no tilde; the estimated parts must.
+    assert "~$0.22" in text
+    assert "28.6 GB" in text or "$0.0078" in text     # the inputs are shown
+    assert "estimated" in text
+
+
+def test_cost_breakdown_reports_unknown_extras_as_unknown():
+    row = priced_row()
+    del row["transfer_usd_once"]
+    del row["storage_cost"]
+    text = "\n".join(status._cost_breakdown_lines(row, 1_003_600))
+    assert "unknown" in text
+    assert "$0.00" not in text
+    assert "INCOMPLETE" in text
+
+
+def test_the_session_reconciles_to_the_real_bill():
+    """Reported: compute $0.37-0.40, download $0.22, storage ~$0.00, real total $0.61.
+
+    That reported "$0.61" is the session's own after-the-fact bill, not what these
+    inputs compute: compute (1.069 $/hr x 0.37 h = 0.39553) + transfer (0.2234) +
+    storage (0.10 $/GB/mo x 60 GB, pro-rated over 0.37 h = 0.00308) = 0.622. Pin the
+    real arithmetic rather than the plan's approximate figure.
+    """
+    now = 1_000_000 + int(0.37 * 3600)
+    total = registry.total_cost_usd(priced_row(), now)
+    assert total["total"] == pytest.approx(0.622, abs=0.001)
+
+
+def test_cost_rollup_carries_the_all_in_breakdown_per_deployment():
+    now = 1_000_000 + int(0.37 * 3600)
+    rollup = status.cost_rollup([priced_row()], now)
+    item = rollup["per_deployment"][0]
+    assert item["accrued_usd"] == pytest.approx(1.069 * 0.37, abs=0.005)
+    # See test_the_session_reconciles_to_the_real_bill for the 0.622 derivation;
+    # the plan's "$0.61" was the session's reported bill, not this computation.
+    assert item["total_cost"]["total"] == pytest.approx(0.622, abs=0.001)
+
+
+def test_emit_cost_text_handles_unidentifiable_live_drift_without_crashing(capsys):
+    """registry._unidentifiable_live_drift always sets instance_id=None; cost_rollup
+    surfaces that as a per_deployment item with instance_id None, and the integrity
+    warning system exists precisely to report it - not to crash the cost command."""
+    drift = [{
+        "instance_id": None,
+        "kind": "unidentifiable_live",
+        "detail": "live instance was returned that could not be matched to a registry "
+                  "row (gpu_name=unknown, rate=unknown/hr, ip=unknown)",
+        "live": {"dph_total": 0.5},
+    }]
+    rollup = status.cost_rollup([], NOW, drift=drift)
+    item = rollup["per_deployment"][0]
+    assert item["instance_id"] is None
+
+    status._emit_cost_text(rollup, [], NOW)  # must not raise
+
+    output = capsys.readouterr().out
+    assert "untracked" in output
+
+
+def test_cost_breakdown_marks_a_known_subcent_component_instead_of_showing_free():
+    """A short run's pro-rated storage charge is routinely sub-cent (a measured session's
+    was ~$0.003). Naive "~${:.2f}" formatting would print "~$0.00" - a false claim the
+    charge was free - for a real, known, nonzero amount. It must render distinguishably."""
+    row = priced_row(storage_cost=0.10, disk_gb=60)
+    now = 1_000_000 + int(0.01 * 3600)  # 0.01 h: storage_cost * disk_gb * h / 720 is subcent
+    text = "\n".join(status._cost_breakdown_lines(row, now))
+    assert "storage  : ~$0.00" not in text
+    assert "~<$0.01" in text
+
+
+def test_cost_breakdown_shows_recorded_final_cost_without_fabricating_zero_inputs():
+    """A destroyed row can carry a frozen final_cost_usd even when dph_total and
+    created_at are both absent. The equation must not fabricate 0.00 h x $0.000/hr -
+    unknown is not zero."""
+    row = {
+        "instance_id": 9, "label": "gone", "model": "vendor/M", "stack": "llamacpp",
+        "gpu_name": "RTX 4090", "num_gpus": 1,
+        "status": "destroyed", "destroyed_at": 1_000_100,
+        "final_cost_usd": 0.55,
+    }
+    text = "\n".join(status._cost_breakdown_lines(row, 1_003_600))
+    assert "compute" in text
+    assert "$0.55" in text
+    assert "0.000" not in text
+    assert "0.00 h" not in text
+
+
+def _offline(monkeypatch):
+    monkeypatch.setattr(status.api, "load_api_key", lambda: "sk-test")
+    monkeypatch.setattr(status.api, "VastClient", lambda *a, **k: StubClient())
+
+
+@pytest.mark.parametrize("command", ["status", "logs", "connect"])
+@pytest.mark.parametrize("form", [["47040806"], ["--instance", "47040806"]])
+def test_both_argument_forms_resolve_the_same_instance(command, form, monkeypatch):
+    seen = {}
+
+    def record(_client, instance_id, *args, **kwargs):
+        seen["id"] = instance_id
+        return {"ok": False, "detail": "stop here"}
+
+    _offline(monkeypatch)
+    monkeypatch.setattr(status, "status_one", record)
+    monkeypatch.setattr(status, "connect_one", record)
+    # The `logs` branch reads the row itself; make that fail closed the same way.
+    monkeypatch.setattr(status.registry, "get",
+                        lambda instance_id: record(None, instance_id) and None)
+    status.main([command] + form)
+    assert seen["id"] == 47040806
+
+
+def test_neither_form_supplied_is_an_error_naming_both(monkeypatch, capsys):
+    _offline(monkeypatch)
+    assert status.main(["status"]) == 1
+    output = capsys.readouterr()
+    assert "--instance" in output.out + output.err
+
+
+def test_conflicting_forms_error_and_name_both_values(monkeypatch, capsys):
+    _offline(monkeypatch)
+    assert status.main(["status", "47040806", "--instance", "99"]) == 1
+    output = capsys.readouterr()
+    text = output.out + output.err
+    assert "47040806" in text and "99" in text
+
+
+def test_the_same_id_in_both_forms_is_accepted(monkeypatch):
+    seen = {}
+    _offline(monkeypatch)
+    monkeypatch.setattr(status, "status_one", lambda _c, instance_id, _n: seen.update(
+        id=instance_id) or {"ok": False, "detail": "stop"})
+    status.main(["status", "47040806", "--instance", "47040806"])
+    assert seen["id"] == 47040806
+
+
+def test_cost_breakdown_marks_a_known_subcent_compute_charge_without_a_tilde():
+    """Same defect test_cost_breakdown_marks_a_known_subcent_component_instead_of_showing_
+    free closed for storage, on compute: a real sub-cent compute charge (see
+    test_accrued_cost_does_not_collapse_a_real_charge_to_zero for the 0.17 $/hr @ 1s
+    derivation) must render as a floor, not "$0.00" - and, because compute is measured
+    rather than estimated, with no `~` prefix."""
+    row = priced_row(dph_total=0.17)
+    now = 1_000_000 + 1
+    text = "\n".join(status._cost_breakdown_lines(row, now))
+    compute_line = next(line for line in text.splitlines() if "compute" in line)
+    assert "= $0.00" not in compute_line
+    assert "~" not in compute_line
+    assert "<$0.01" in compute_line
+
+
+def test_format_money_marks_a_known_subcent_value_at_two_decimals():
+    assert status._format_money(0.0002, 2) == "<$0.01"
+
+
+def test_format_money_marks_a_known_subcent_value_at_three_decimals():
+    """The hourly-rate display calls _format_money at 3 decimals; the floor must honour
+    that precision rather than a hardcoded 2, or a nonzero rate would print "$0.000"."""
+    assert status._format_money(0.00004, 3) == "<$0.001"
+
+
+def test_format_money_reports_unknown_for_none():
+    assert status._format_money(None, 2) == "unknown"
+
+
+def test_format_money_reads_a_genuine_exact_zero_as_free():
+    assert status._format_money(0.0, 2) == "$0.00"
+    assert status._format_money(0.0, 3) == "$0.000"
+
+
+def test_format_money_ordinary_magnitude_is_unchanged():
+    assert status._format_money(1.069, 2) == "$1.07"
+    assert status._format_money(1.069, 3) == "$1.069"

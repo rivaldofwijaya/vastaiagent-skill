@@ -393,3 +393,156 @@ def test_full_attention_interval_rounds_up():
         "head_dim": 128, "max_position_embeddings": 8192, "full_attention_interval": 4,
     }
     assert hf.parse_config("vendor/h", config, None).num_cache_layers == 16
+
+
+class _FakeGeometry:
+    """Minimal stand-in: download_gb reads only these three attributes."""
+
+    def __init__(self, param_count, file_sizes=()):
+        self.param_count = param_count
+        self.file_sizes = tuple(file_sizes)
+
+    def file_size(self, name):
+        for filename, size in self.file_sizes:
+            if filename == name:
+                return size
+        return None
+
+
+def test_image_download_allowance_is_separate_from_the_disk_allowance():
+    """The disk figure is padded so a pull cannot fill the volume. Billing a padded
+    number as transfer would overstate the bill in the same way excluding it
+    understated it."""
+    for stack in ("vllm", "sglang", "llamacpp"):
+        assert sizing.IMAGE_DOWNLOAD_GB[stack] < sizing.IMAGE_DISK_ALLOWANCE_GB[stack]
+
+
+def test_safetensors_download_is_weights_plus_the_image_allowance():
+    geometry = _FakeGeometry(param_count=8_000_000_000)
+    total, source = sizing.download_gb(geometry, "int8", "vllm")
+    # 8e9 params x 1 byte = 8.0 GB, plus the vLLM image allowance.
+    assert total == pytest.approx(8.0 + sizing.IMAGE_DOWNLOAD_GB["vllm"], rel=1e-6)
+    assert "weights_bytes(int8)" in source
+    assert "image allowance" in source
+
+
+def test_gguf_download_sums_only_the_selected_files():
+    """The reported session's repository held five quantizations. Charging all of them
+    would overstate the download several-fold."""
+    geometry = _FakeGeometry(param_count=27_000_000_000, file_sizes=(
+        ("Model-Q4_K_M.gguf", 16_000_000_000),
+        ("Model-Q8_0.gguf", 28_000_000_000),
+        ("mmproj-Model-F16.gguf", 600_000_000),
+    ))
+    total, source = sizing.download_gb(
+        geometry, "gguf-q4_k_m", "llamacpp",
+        hf_file="Model-Q4_K_M.gguf", mmproj_file="mmproj-Model-F16.gguf")
+    assert total == pytest.approx(
+        16.0 + 0.6 + sizing.IMAGE_DOWNLOAD_GB["llamacpp"], rel=1e-6)
+    assert source.startswith("hf file sizes")
+
+
+def test_no_mmproj_excludes_the_projector_from_the_download():
+    geometry = _FakeGeometry(param_count=27_000_000_000, file_sizes=(
+        ("Model-Q4_K_M.gguf", 16_000_000_000),
+        ("mmproj-Model-F16.gguf", 600_000_000),
+    ))
+    total, _ = sizing.download_gb(
+        geometry, "gguf-q4_k_m", "llamacpp",
+        hf_file="Model-Q4_K_M.gguf", mmproj_file="mmproj-Model-F16.gguf",
+        no_mmproj=True)
+    assert total == pytest.approx(16.0 + sizing.IMAGE_DOWNLOAD_GB["llamacpp"], rel=1e-6)
+
+
+def test_gguf_without_a_named_file_falls_back_and_says_so():
+    """-hf with no --hf-file resolves server-side to Q4_K_M or the first file; we do not
+    know which, so we must not claim a file's size as if we did."""
+    geometry = _FakeGeometry(param_count=27_000_000_000, file_sizes=(
+        ("Model-Q4_K_M.gguf", 16_000_000_000),
+    ))
+    total, source = sizing.download_gb(geometry, "gguf-q4_k_m", "llamacpp")
+    assert "weights_bytes(gguf-q4_k_m)" in source
+    assert "no --hf-file named" in source
+    assert total > sizing.IMAGE_DOWNLOAD_GB["llamacpp"]
+
+
+def test_a_missing_hf_size_falls_back_rather_than_charging_zero():
+    """A gated or failed size lookup must not fail sizing, and must not report free
+    transfer."""
+    geometry = _FakeGeometry(param_count=27_000_000_000, file_sizes=())
+    total, source = sizing.download_gb(
+        geometry, "gguf-q4_k_m", "llamacpp", hf_file="Model-Q4_K_M.gguf")
+    assert "weights_bytes(gguf-q4_k_m)" in source
+    assert total == pytest.approx(
+        sizing.gb(sizing.weights_bytes(27_000_000_000, "gguf-q4_k_m"))
+        + sizing.IMAGE_DOWNLOAD_GB["llamacpp"], rel=1e-6)
+
+
+def test_an_unknown_stack_uses_the_default_image_allowance():
+    geometry = _FakeGeometry(param_count=1_000_000_000)
+    total, _ = sizing.download_gb(geometry, "bf16", "not-a-stack")
+    assert total == pytest.approx(2.0 + sizing.DEFAULT_IMAGE_DOWNLOAD_GB, rel=1e-6)
+
+
+def test_max_gpus_caps_the_configurations_enumerated():
+    geo = llama_70b_like()  # the file's existing large-model helper
+    unbounded = sizing.viable_configs(geo, "bf16", 32768, 4, "vllm")
+    capped = sizing.viable_configs(geo, "bf16", 32768, 4, "vllm", max_gpus=1)
+    assert any(config["num_gpus"] > 1 for config in unbounded)
+    assert all(config["num_gpus"] == 1 for config in capped)
+
+
+def test_max_gpus_is_a_ceiling_not_a_pin():
+    """--max-gpus 2 must still let a single-card answer win when one exists.
+
+    bf16 forces every catalog card into a >=2-GPU configuration for this geometry (the
+    smallest, an H200 pair, still needs 2 cards), which would make this assertion
+    impossible to satisfy - so this test uses int8, where a single H200 already fits.
+    """
+    geo = llama_70b_like()
+    capped = sizing.viable_configs(geo, "int8", 32768, 4, "vllm", max_gpus=2)
+    assert any(config["num_gpus"] == 1 for config in capped)
+    assert all(config["num_gpus"] <= 2 for config in capped)
+
+
+def test_omitting_max_gpus_reproduces_the_current_enumeration():
+    geo = llama_70b_like()
+    assert (sizing.viable_configs(geo, "bf16", 32768, 4, "vllm")
+            == sizing.viable_configs(geo, "bf16", 32768, 4, "vllm", max_gpus=None))
+
+
+@pytest.mark.parametrize("bad_ceiling", [0, -1])
+def test_a_max_gpus_ceiling_below_one_is_rejected_up_front(bad_ceiling):
+    """0 or negative cannot fit any configuration; this must not silently fall through to
+    a no-fit error that never mentions --max-gpus."""
+    geo = llama_70b_like()
+    with pytest.raises(ValueError) as excinfo:
+        sizing.viable_configs(geo, "bf16", 32768, 4, "vllm", max_gpus=bad_ceiling)
+    message = str(excinfo.value)
+    assert "--max-gpus" in message
+    assert str(bad_ceiling) in message
+
+
+def test_max_gpus_one_still_works_after_the_ceiling_guard():
+    geo = llama_70b_like()
+    capped = sizing.viable_configs(geo, "int8", 32768, 4, "vllm", max_gpus=1)
+    assert all(config["num_gpus"] == 1 for config in capped)
+    assert any(config["num_gpus"] == 1 for config in capped)
+
+
+@pytest.mark.parametrize("name", [
+    "Tesla V100-SXM2-32GB", "Tesla P100", "Quadro RTX 6000", "Tesla T4", "GTX 1080 Ti",
+])
+def test_pre_ampere_cards_are_recognised_as_legacy(name):
+    assert sizing.is_legacy_arch(name) is True
+
+
+@pytest.mark.parametrize("name", ["RTX 4090", "A100 SXM4", "H100 SXM", "RTX A6000"])
+def test_catalog_cards_are_not_legacy(name):
+    assert sizing.is_legacy_arch(name) is False
+
+
+def test_an_unrecognised_name_is_not_annotated():
+    """Same posture as gpu_supports_quant: the unclassifiable is not silently labelled."""
+    assert sizing.is_legacy_arch("SuperGPU 9000") is False
+    assert sizing.is_legacy_arch(None) is False

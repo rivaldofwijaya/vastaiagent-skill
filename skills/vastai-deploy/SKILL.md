@@ -9,10 +9,23 @@ description: Use when a user wants to actually deploy an LLM to a vast.ai GPU in
 
 **Bundle root.** Find it in this order and stop at the first that works:
 
-1. If the environment variable `VASTAI_LLM_ROOT` is set, that is the root.
-2. Otherwise, starting from the directory containing this file, walk upward until you
-   reach a directory containing `scripts/vastlib/`. That directory is the root.
-3. Otherwise, ask the user for the path to their checkout. Do not guess.
+1. If the environment variable `VASTAI_LLM_ROOT` is set, that is the root. This is the
+   recommended answer for a **split install**, where the skills and the scripts live in
+   separate trees.
+2. Otherwise, starting from the directory containing this file, walk upward until you reach
+   a directory containing `scripts/vastlib/`. That directory is the root. Stop the walk at
+   the filesystem root (`/` on POSIX, or a drive's root directory on Windows) without
+   searching inside it — do not walk into the filesystem root. Remember every directory you
+   visited before that boundary — step 3 needs them.
+3. Otherwise, from each directory the walk visited (never the filesystem root itself), glob
+   one level down for `*/scripts/vastlib/`, including inside your harness's own convention
+   directory if it has one (a dot-prefixed directory such as `.claude/` is one example):
+   `.claude/*/scripts/vastlib/`. This is what finds a split install, where the walk goes up
+   past a harness's skills directory (such as `.claude/skills/`) while the scripts sit in a
+   sibling branch (such as `.claude/vastai-agent-skill/scripts/vastlib/`). If exactly one
+   directory matches, its `scripts/vastlib/` parent is the root. If several match,
+   ask the user which one, listing them — do not pick silently.
+4. Otherwise, ask the user for the path to their checkout. Do not guess.
 
 Call the resolved root `<BUNDLE>` below.
 
@@ -34,8 +47,17 @@ interpreter you will use. A wrong resolution must be visible, not silent.
 Before an operation that could spend money, run:
 
 ```
-<PY> <BUNDLE>/scripts/preflight.py --projected-usd <estimated-cost-of-this-run>
+<PY> <BUNDLE>/scripts/preflight.py --projected-usd <compute-plus-transfer> --projected-transfer-usd <transfer>
 ```
+
+> `--projected-usd` is the **all-in** figure for the run: the offer's `$/hr` times the hours
+> you expect, **plus** its `transfer_usd_once`. `--projected-transfer-usd` is that transfer
+> portion again on its own, so a refusal can say which part the credit failed to cover; it is
+> never added on top. Both come from `find_offers.py --json` (`dph_total` and
+> `transfer_usd_once`). Quoting compute alone is what let a near-limit account past this
+> gate: the one-off download is paid in full even by a run that fails to load, and in one
+> measured session it was 37% of the bill. Run Step 3 first when you do not have these
+> numbers yet; `--projected-usd 0` is honest only when you genuinely have no projection.
 
 The CLI also accepts `--json` for machine-readable checks and `--offline` to skip live
 authentication and balance checks intentionally. If any check fails, relay its remediation
@@ -70,11 +92,18 @@ control how many offers the API query may return, `--json` for the ranked result
 default and are tried in this order: halve context, quantize to fp8, then allow interruptible
 instances.
 
-Present the top candidates with live $/hr, projected daily and monthly cost, location,
+Present the top offers with live $/hr, projected daily and monthly cost, location,
 reliability, and the other fields shown by the script. If an offer was found only after a
 relaxation, say which one and what the user gave up. If nothing matched after all attempted
 relaxations, say so and include the script's non-zero result; do not present an unavailable
 price.
+
+> `deploy-plan.json` records `gpu.reference_gpus`: the GPU keys sizing considered. It is
+> **not sent to the offer search** — only `gpu.min_vram_gb` and `gpu.tensor_parallel` become
+> API requirements, so returned offers routinely include cards absent from that list. Offers
+> on pre-Ampere hardware are marked `legacy arch — slow long-context prefill` in the table and
+> carry `legacy_arch: true` in `--json`. Nothing is hidden: those cards do run the workload,
+> just slowly at long context, and at equal price they rank below a current-generation offer.
 
 ## Step 4 — approval gate
 
@@ -108,7 +137,8 @@ that registry write succeeds. A failed or uncertain create response retains the 
 At startup, leftover breadcrumbs produce a warning because an instance may exist and still be
 billing. Do not retry blindly: check the retained attempt with `status.py` or in the vast.ai
 console, and destroy any instance you find before retrying. The output also names the cleanup
-recipe `destroy.py --instance <id> --yes` when an instance id is known.
+recipe `destroy.py --instance <id> --yes` when an instance id is known (`destroy.py <id> --yes`
+works the same way).
 
 After the registry row is committed, the script polls `actual_status` until it is `running`.
 It then reconciles the mapped host port, waits for `/v1/models`, and uses the verification

@@ -9,10 +9,23 @@ description: Use when a user wants to see, cost, connect to, or tear down LLM in
 
 **Bundle root.** Find it in this order and stop at the first that works:
 
-1. If the environment variable `VASTAI_LLM_ROOT` is set, that is the root.
-2. Otherwise, starting from the directory containing this file, walk upward until you
-   reach a directory containing `scripts/vastlib/`. That directory is the root.
-3. Otherwise, ask the user for the path to their checkout. Do not guess.
+1. If the environment variable `VASTAI_LLM_ROOT` is set, that is the root. This is the
+   recommended answer for a **split install**, where the skills and the scripts live in
+   separate trees.
+2. Otherwise, starting from the directory containing this file, walk upward until you reach
+   a directory containing `scripts/vastlib/`. That directory is the root. Stop the walk at
+   the filesystem root (`/` on POSIX, or a drive's root directory on Windows) without
+   searching inside it — do not walk into the filesystem root. Remember every directory you
+   visited before that boundary — step 3 needs them.
+3. Otherwise, from each directory the walk visited (never the filesystem root itself), glob
+   one level down for `*/scripts/vastlib/`, including inside your harness's own convention
+   directory if it has one (a dot-prefixed directory such as `.claude/` is one example):
+   `.claude/*/scripts/vastlib/`. This is what finds a split install, where the walk goes up
+   past a harness's skills directory (such as `.claude/skills/`) while the scripts sit in a
+   sibling branch (such as `.claude/vastai-agent-skill/scripts/vastlib/`). If exactly one
+   directory matches, its `scripts/vastlib/` parent is the root. If several match,
+   ask the user which one, listing them — do not pick silently.
+4. Otherwise, ask the user for the path to their checkout. Do not guess.
 
 Call the resolved root `<BUNDLE>` below.
 
@@ -49,6 +62,10 @@ warnings; they never trigger teardown.
 
 Add `--json` for the detail object. This reports the label, model, live status, uptime, rate,
 spend, and last verified time. It does not print the endpoint bearer key.
+
+`status`, `logs`, and `connect` all accept either a positional instance id or
+`--instance <instance-id>` (e.g. `status.py status --instance <instance-id>`); naming the same
+id both ways is fine, naming two different ids is an error.
 
 **Cost rollup:**
 
@@ -142,6 +159,10 @@ Show the summary first. After the user explicitly confirms, destroy one instance
 ```
 <PY> <BUNDLE>/scripts/destroy.py --instance <instance-id> --yes
 ```
+
+`destroy.py` also accepts the instance id as a positional, matching `status.py`:
+`destroy.py <instance-id> --yes`. Naming the same id both ways is fine, naming two different
+ids is an error, and `--yes` is required to destroy anything either way.
 
 Use `--all` instead of `--instance` to target every billable deployment in the registry, and
 add `--json` when the completed results need to be machine-readable:

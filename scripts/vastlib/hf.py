@@ -77,6 +77,22 @@ class ModelGeometry:
     geometry_repo_id: str = ""
     gguf_files: tuple = ()
     mmproj_files: tuple = ()
+    # (filename, size_bytes) pairs from the repository's blob listing, sorted by name.
+    # A tuple rather than a dict because a dataclass cannot take a mutable default, and
+    # because it matches gguf_files/mmproj_files above. Empty means "not looked up" -
+    # a repository with a config.json never needs a blob listing.
+    file_sizes: tuple = ()
+
+    def file_size(self, name):
+        """Size in bytes of one file in the repository, or None when unknown.
+
+        None and 0 are different answers. A file the API reported no size for must not
+        be charged as free transfer.
+        """
+        for filename, size in self.file_sizes:
+            if filename == name:
+                return size
+        return None
 
     def param_source_is_index(self):
         return self.param_count_source == "safetensors_index"
@@ -228,6 +244,25 @@ def _fetch_json(opener, url, token, required):
         raise ModelInfoError("Could not reach Hugging Face: {}".format(exc.reason))
 
 
+def _blob_size(sibling):
+    """Bytes for one `siblings` entry, or None when the API did not report a size.
+
+    LFS-tracked files carry the real size under `lfs.size`; the top-level `size` is the
+    same number for them but is not guaranteed present on every response shape. A
+    non-integer or negative value is discarded rather than trusted.
+    """
+    for candidate in (sibling.get("size"), (sibling.get("lfs") or {}).get("size")):
+        if isinstance(candidate, bool) or candidate is None:
+            continue
+        try:
+            size = int(candidate)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if size >= 0:
+            return size
+    return None
+
+
 def fetch_repo_info(repo_id, token=None, opener=None):
     """Repository metadata: the file list, split into GGUF weights and mmproj projectors.
 
@@ -237,13 +272,23 @@ def fetch_repo_info(repo_id, token=None, opener=None):
     opener = opener or _default_opener()
     quoted = urllib.parse.quote(repo_id, safe="/")
     info = _fetch_json(
-        opener, "{}/api/models/{}".format(HF_BASE, quoted), token, required=True
+        # ?blobs=true adds a `size` field to each `siblings` entry, unauthenticated.
+        # The plain /api/models/{id} response carries rfilename only, which is why the
+        # download estimate had nothing to work from.
+        opener, "{}/api/models/{}?blobs=true".format(HF_BASE, quoted), token,
+        required=True,
     )
     names = []
+    file_sizes = {}
     for sibling in info.get("siblings") or []:
         name = (sibling or {}).get("rfilename")
-        if name:
-            names.append(str(name))
+        if not name:
+            continue
+        name = str(name)
+        names.append(name)
+        size = _blob_size(sibling)
+        if size is not None:
+            file_sizes[name] = size
     gguf = [name for name in names if name.lower().endswith(".gguf")]
     mmproj = [name for name in gguf if "mmproj" in name.rsplit("/", 1)[-1].lower()]
     projectors = set(mmproj)
@@ -263,6 +308,7 @@ def fetch_repo_info(repo_id, token=None, opener=None):
         "gguf_files": tuple(sorted(weights)),
         "mmproj_files": tuple(sorted(mmproj)),
         "base_model": base_model.strip() if base_model and base_model.strip() else None,
+        "file_sizes": file_sizes,
     }
 
 
@@ -341,6 +387,7 @@ def _geometry_from_gguf_repo(repo_id, config_url, token, opener):
         geometry_repo_id=base_model,
         gguf_files=info["gguf_files"],
         mmproj_files=info["mmproj_files"],
+        file_sizes=tuple(sorted(info["file_sizes"].items())),
     )
 
 

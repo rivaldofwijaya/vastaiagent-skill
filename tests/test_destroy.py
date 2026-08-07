@@ -285,3 +285,92 @@ def test_breadcrumb_for_another_instance_is_left_and_named():
     assert result["ok"] is True
     assert breadcrumb.exists()
     assert breadcrumb.name in result["detail"]
+
+
+def test_teardown_summary_shows_the_all_in_cost():
+    """The teardown line is the last number an operator sees. Quoting compute alone is
+    what made a $0.61 run look like $0.37."""
+    now = 1_000_000 + int(0.37 * 3600)
+    row = {
+        "instance_id": 47040806, "label": "run", "model": "vendor/M", "stack": "llamacpp",
+        "gpu_name": "RTX 4090", "num_gpus": 1, "dph_total": 1.069,
+        "created_at": 1_000_000, "status": "running", "public_ipaddr": "1.2.3.4",
+        "external_port": 40000, "storage_cost": 0.10, "disk_gb": 60,
+        "transfer_usd_once": round(28.6 * 0.0078125, 4),
+    }
+    text = destroy.teardown_summary(row, now)
+    assert "compute" in text and "transfer" in text and "storage" in text
+    assert "~$0.22" in text
+    assert "total" in text
+
+
+@pytest.mark.parametrize("form", [["47040806"], ["--instance", "47040806"]])
+def test_both_argument_forms_reach_the_same_target(form, monkeypatch):
+    calls = []
+    monkeypatch.setattr(destroy, "destroy",
+                        lambda _c, instance_id, _n, confirmed=False:
+                        calls.append(instance_id) or {"ok": True, "detail": "gone"})
+    monkeypatch.setattr(destroy.api, "load_api_key", lambda: "sk-test")
+    destroy.main(form + ["--yes"])
+    assert calls == [47040806]
+
+
+def test_conflicting_positional_and_flag_error_naming_both(capsys):
+    assert destroy.main(["47040806", "--instance", "99", "--yes"]) == 1
+    text = "".join(capsys.readouterr())
+    assert "47040806" in text and "99" in text
+
+
+def test_the_same_id_in_both_forms_is_accepted(monkeypatch):
+    calls = []
+    monkeypatch.setattr(destroy, "destroy",
+                        lambda _c, instance_id, _n, confirmed=False:
+                        calls.append(instance_id) or {"ok": True, "detail": "gone"})
+    monkeypatch.setattr(destroy.api, "load_api_key", lambda: "sk-test")
+    destroy.main(["47040806", "--instance", "47040806", "--yes"])
+    assert calls == [47040806]
+
+
+@pytest.mark.parametrize("selector", [["47040806"], ["--instance", "47040806"]])
+def test_all_with_any_instance_selector_is_an_error(selector, capsys):
+    assert destroy.main(selector + ["--all", "--yes"]) == 1
+    assert "--all" in "".join(capsys.readouterr())
+
+
+def test_nothing_supplied_is_an_error(capsys):
+    assert destroy.main(["--yes"]) == 1
+    text = "".join(capsys.readouterr())
+    assert "--instance" in text
+
+
+@pytest.mark.parametrize("form", [["47040806"], ["--instance", "47040806"]])
+def test_neither_form_bypasses_the_yes_confirmation(form, monkeypatch):
+    monkeypatch.setattr(destroy.api, "load_api_key", lambda: "sk-test")
+    monkeypatch.setattr(destroy, "destroy", lambda *a, **k: pytest.fail(
+        "destroy must not run without --yes"))
+    assert destroy.main(form) == 2
+
+
+def test_format_cost_marks_a_known_subcent_value_instead_of_showing_free():
+    """Same defect closed for the estimated legs, on the measured teardown figure: a
+    real, nonzero sub-cent final cost must not render as "$0.00"."""
+    rendered = destroy._format_cost(0.0002)
+    assert rendered != "$0.00"
+    assert rendered == "<$0.01"
+
+
+def test_format_cost_reads_a_genuine_exact_zero_as_free():
+    assert destroy._format_cost(0.0) == "$0.00"
+
+
+def test_format_cost_reports_unknown_for_none():
+    assert destroy._format_cost(None) == "unknown"
+
+
+def test_format_cost_keeps_its_non_numeric_input_path():
+    assert destroy._format_cost("not-a-number") == "unknown"
+    assert destroy._format_cost(object()) == "unknown"
+
+
+def test_format_cost_ordinary_magnitude_is_unchanged():
+    assert destroy._format_cost(0.34) == "$0.34"
