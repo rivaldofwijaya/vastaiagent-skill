@@ -230,3 +230,21 @@ def test_ssh_check_reports_the_filename_not_the_key_body(tmp_path):
     result = preflight.check_ssh_access(StubClient(), home=tmp_path)
     assert "id_ed25519.pub" in result["detail"]
     assert "AAAAC3Nza" not in result["detail"]
+
+
+def test_ssh_check_fails_cleanly_on_a_malformed_local_key(tmp_path):
+    """A corrupted or armored .pub file passes local_public_keys()'s existence check
+    but fails sshkeys.normalize(). That must report a remediation, not crash with a
+    raw ValueError traceback."""
+    write_key(tmp_path, "id_ed25519.pub", "not-a-valid-key-at-all")
+    result = preflight.check_ssh_access(StubClient(), home=tmp_path)
+    assert result["ok"] is False
+    assert "id_ed25519.pub" in result["remediation"] or "id_ed25519.pub" in result["detail"]
+    assert "ssh-keygen -t ed25519" in result["remediation"]
+
+
+def test_ssh_check_malformed_key_report_omits_the_key_body(tmp_path):
+    write_key(tmp_path, "id_ed25519.pub", "not-a-valid-key-at-all")
+    result = preflight.check_ssh_access(StubClient(), home=tmp_path)
+    assert "not-a-valid-key-at-all" not in result["detail"]
+    assert "not-a-valid-key-at-all" not in result["remediation"]

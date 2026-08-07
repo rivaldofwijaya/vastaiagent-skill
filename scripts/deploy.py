@@ -802,6 +802,15 @@ def ensure_ssh_key_registered(client, secrets_to_hide=()):
     chosen = keys[0]
     try:
         outcome = sshkeys.ensure_registered(client, chosen["key"])
+    except ValueError:
+        console.error("{} could not be parsed as an SSH public key".format(
+            chosen["path"].name))
+        console.emit(sshkeys.KEYGEN_REMEDIATION, stream=sys.stderr)
+        return False
+    except api.TlsError as exc:
+        console.error(_redact(str(exc), *secrets_to_hide))
+        console.emit(api.tls_remediation(), stream=sys.stderr)
+        return False
     except api.ApiError as exc:
         console.error("could not check or register the account's SSH keys: {}".format(
             _redact(str(exc), *secrets_to_hide)))

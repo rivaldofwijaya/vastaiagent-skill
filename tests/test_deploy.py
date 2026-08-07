@@ -1273,3 +1273,45 @@ def test_deploy_refuses_to_create_when_the_ssh_api_fails(monkeypatch, capsys):
 
     assert deploy.main(["--plan", "llama31-8b-fp8", "--offer", "111", "--yes"]) == 1
     assert client.created == []
+
+
+def test_deploy_reports_the_tls_remediation_text(monkeypatch, capsys):
+    """TlsError is a subclass of ApiError; deploy.py must report the TLS-specific
+    remediation, matching preflight.py, not fall through to the generic message."""
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    write_offers_cache()
+    client = StubClient()
+
+    def boom():
+        raise api.TlsError("certificate verify failed")
+
+    client.list_ssh_keys = boom
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+
+    assert deploy.main(["--plan", "llama31-8b-fp8", "--offer", "111", "--yes"]) == 1
+    err = capsys.readouterr().err
+    assert api.tls_remediation() in err
+
+
+def test_deploy_refuses_to_create_with_a_malformed_local_key(monkeypatch, capsys, tmp_path):
+    """A corrupted or unparseable .pub file must be reported with a remediation, not
+    crash with a raw ValueError. The local_ssh_key autouse fixture supplies a valid
+    key by default, so this test overrides it with an unparseable one."""
+    from vastlib import sshkeys
+
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    write_offers_cache()
+    client = StubClient()
+    bad_key = {"path": tmp_path / ".ssh" / "id_ed25519.pub", "key": "not-a-valid-key-at-all"}
+    monkeypatch.setattr(sshkeys, "local_public_keys", lambda home=None: [bad_key])
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+
+    exit_code = deploy.main(["--plan", "llama31-8b-fp8", "--offer", "111", "--yes"])
+    assert exit_code == 1
+    assert client.created == []
+    err = capsys.readouterr().err
+    assert "id_ed25519.pub" in err
+    assert "not-a-valid-key-at-all" not in err
+    assert "ssh-keygen -t ed25519" in err

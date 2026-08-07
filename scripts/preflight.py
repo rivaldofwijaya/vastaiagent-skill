@@ -116,6 +116,12 @@ def check_ssh_access(client, home=None):
     chosen = keys[0]
     try:
         outcome = sshkeys.ensure_registered(client, chosen["key"])
+    except ValueError:
+        return _result(
+            "ssh_access", False,
+            "{} could not be parsed as an SSH public key".format(chosen["path"].name),
+            sshkeys.KEYGEN_REMEDIATION,
+        )
     except api.TlsError as exc:
         return _result("ssh_access", False, redact(str(exc), _client_key(client)),
                        api.tls_remediation())
