@@ -13,12 +13,14 @@ description: Use when a user asks which GPU or how much VRAM is needed to serve 
    recommended answer for a **split install**, where the skills and the scripts live in
    separate trees.
 2. Otherwise, starting from the directory containing this file, walk upward until you reach
-   a directory containing `scripts/vastlib/`. That directory is the root. Remember every
-   directory you visited — step 3 needs them.
-3. Otherwise, from each directory the walk visited, glob one level down for
-   `*/scripts/vastlib/` and `.claude/*/scripts/vastlib/`. This is what finds a split
-   install, where the walk goes up past `.claude/skills/` while the scripts sit in a
-   sibling branch such as `.claude/vastai-agent-skill/scripts/vastlib/`. If exactly one
+   a directory containing `scripts/vastlib/`. That directory is the root. Stop the walk at
+   the filesystem root (`/` on POSIX, or a drive's root directory on Windows) without
+   searching inside it — do not walk into the filesystem root. Remember every directory you
+   visited before that boundary — step 3 needs them.
+3. Otherwise, from each directory the walk visited (never the filesystem root itself), glob
+   one level down for `*/scripts/vastlib/` and `.claude/*/scripts/vastlib/`. This is what
+   finds a split install, where the walk goes up past `.claude/skills/` while the scripts sit
+   in a sibling branch such as `.claude/vastai-agent-skill/scripts/vastlib/`. If exactly one
    directory matches, its `scripts/vastlib/` parent is the root. If several match, ask the
    user which one, listing them — do not pick silently.
 4. Otherwise, ask the user for the path to their checkout. Do not guess.

@@ -268,25 +268,19 @@ def _resolve_root(start, env=None):
         return [Path(env)]
     visited = []
     current = Path(start).resolve()
-    while True:
+    # Stop the walk at the filesystem root without searching inside it -- the
+    # documented boundary (SKILL.md step 2). ``current.parent == current`` is
+    # true only at the filesystem root, so the loop never appends it to
+    # ``visited`` and step 3 below never globs inside it.
+    while current.parent != current:
         visited.append(current)
         if (current / "scripts" / "vastlib").is_dir():
             return [current]
-        if current.parent == current:
-            break
         current = current.parent
     matches = []
     for directory in visited:
         for pattern in ("*/scripts/vastlib", ".claude/*/scripts/vastlib"):
-            # A walk that reaches the real filesystem root can encounter
-            # platform-special directories (e.g. macOS's /.resolve) that raise
-            # OSError on stat instead of behaving like an empty directory.
-            # Skip what can't be globbed rather than letting the walk crash.
-            try:
-                hits = sorted(directory.glob(pattern))
-            except OSError:
-                continue
-            for hit in hits:
+            for hit in sorted(directory.glob(pattern)):
                 root = hit.parent.parent
                 if root not in matches:
                     matches.append(root)
@@ -317,3 +311,13 @@ def test_two_matching_candidates_are_both_returned_for_the_agent_to_ask_about(tm
     for name in ("vastai-agent-skill", "vastai-agent-skill-old"):
         (claude / name / "scripts" / "vastlib").mkdir(parents=True)
     assert len(_resolve_root(start)) == 2
+
+
+def test_the_walk_stops_at_the_filesystem_root_when_nothing_matches(tmp_path):
+    # scripts/vastlib exists nowhere on this tree, so a literal reading of the
+    # ladder that never bounds the walk would keep going past tmp_path all the
+    # way to the real filesystem root. The documented boundary (SKILL.md step 2)
+    # says to stop there instead of searching inside it.
+    start = tmp_path / "skills" / "llm-sizing"
+    start.mkdir(parents=True)
+    assert _resolve_root(start) == []
