@@ -610,11 +610,37 @@ def test_report_always_states_the_plain_http_caveat():
     verification = {"ok": True, "checks": [], "measured": {"tokens_per_second": 60,
                                                            "ttft_ms": 210, "sample": "ready"},
                     "estimate_delta": None}
-    text = deploy.render_report(row, verification, plan())
+    instance = {"ssh_host": "ssh2.vast.ai", "ssh_port": 10806}
+    text = deploy.render_report(row, verification, plan(), instance=instance)
     assert "http://1.2.3.4:41234/v1" in text
     assert "plain HTTP" in text
     assert "ssh -N -L 8000:localhost:8000" in text
     assert "$0.34" in text
+
+
+def test_report_tunnel_uses_the_proxy_host_not_the_instance_ip():
+    """vast.ai reaches instances through a proxy host; root@<public_ipaddr> on the
+    mapped port is not a working command."""
+    row = {"instance_id": 1, "public_ipaddr": "1.2.3.4", "external_port": 41234,
+           "api_key": "k", "model": "m", "dph_total": 0.34, "gpu_name": "RTX 4090",
+           "num_gpus": 1, "stack": "vllm", "label": "l", "created_at": 0}
+    verification = {"ok": True, "checks": [], "measured": {}, "estimate_delta": None}
+    instance = {"ssh_host": "ssh2.vast.ai", "ssh_port": 10806}
+    text = deploy.render_report(row, verification, plan(), instance=instance)
+    assert "ssh -N -L 8000:localhost:8000 -p 10806 root@ssh2.vast.ai" in text
+    assert "root@1.2.3.4" not in text
+    assert "<ssh-port>" not in text
+
+
+def test_report_says_so_plainly_when_the_tunnel_details_are_missing():
+    row = {"instance_id": 1, "public_ipaddr": "1.2.3.4", "external_port": 41234,
+           "api_key": "k", "model": "m", "dph_total": 0.34, "gpu_name": "RTX 4090",
+           "num_gpus": 1, "stack": "vllm", "label": "l", "created_at": 0}
+    verification = {"ok": True, "checks": [], "measured": {}, "estimate_delta": None}
+    text = deploy.render_report(row, verification, plan(), instance={})
+    assert "<ssh-port>" not in text
+    assert "ssh -N -L" not in text
+    assert "did not report" in text
 
 
 def test_report_shows_measured_not_estimated_throughput():

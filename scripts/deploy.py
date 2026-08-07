@@ -497,7 +497,7 @@ def _abort_wait(client, instance_id, reason, secrets_to_hide, logs=None):
     return {"ok": False, "detail": reason, "logs_reported": True}
 
 
-def render_report(row, verification, plan, secrets_to_hide=()):
+def render_report(row, verification, plan, secrets_to_hide=(), instance=None):
     base_url = "http://{}:{}/v1".format(row["public_ipaddr"], row["external_port"])
     measured = (verification or {}).get("measured") or {}
     lines = [console.heading("Deployment ready: {}".format(row["label"]))]
@@ -528,9 +528,21 @@ def render_report(row, verification, plan, secrets_to_hide=()):
         "\nSECURITY: this endpoint is exposed over vast.ai's mapped public port, which is "
         "plain HTTP. The API key protects access but the traffic itself is unencrypted and "
         "the port is reachable from the internet. For confidentiality, tunnel instead:")
-    lines.append("  ssh -N -L 8000:localhost:8000 -p <ssh-port> root@{}".format(
-        row["public_ipaddr"]))
-    lines.append("  then use http://localhost:8000/v1 as the base URL.")
+    # vast.ai reaches instances through a proxy host, not the instance's public IP, and
+    # on a per-instance SSH port that is unrelated to the mapped API port. Printing
+    # root@<public_ipaddr> with a <ssh-port> placeholder gave a command that could not
+    # work and left the operator to resolve the host and port by hand.
+    ssh_host = (instance or {}).get("ssh_host")
+    ssh_port = (instance or {}).get("ssh_port")
+    if ssh_host and ssh_port:
+        lines.append("  ssh -N -L 8000:localhost:8000 -p {} root@{}".format(
+            ssh_port, ssh_host))
+        lines.append("  then use http://localhost:8000/v1 as the base URL.")
+    else:
+        lines.append(
+            "  no tunnel command: vast.ai did not report ssh_host and ssh_port for this "
+            "instance. Read them from the instance's page in the vast.ai console before "
+            "tunnelling; the mapped API port above is not the SSH port.")
     lines.append(
         "\nThis instance bills at ${:.3f}/hr until you destroy it:".format(
             float(row["dph_total"])))
@@ -762,7 +774,8 @@ def _post_creation(client, instance_id, plan, timeout_s, json_output, generated_
             console.emit(_redact(json.dumps(payload, indent=2, ensure_ascii=False),
                                  *secrets_to_hide))
         else:
-            console.emit(render_report(row, verification, plan, secrets_to_hide))
+            console.emit(render_report(row, verification, plan, secrets_to_hide,
+                                       instance=instance))
         return 0
     except Exception as exc:
         _emit_instance_failure(
