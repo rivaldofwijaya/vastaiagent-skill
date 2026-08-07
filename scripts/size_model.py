@@ -59,11 +59,46 @@ def resolve_stack(geometry, requirements):
     return stack
 
 
+def resolve_context(geometry, requirements):
+    """The context to plan for, and the extension block that records going past native.
+
+    Returns (context, context_extension_or_None). max_position_embeddings was previously
+    read only as a DEFAULT and never compared against a context the operator asked for,
+    so a 500k request against a 262k model produced no warning, no rope-scaling arguments
+    in the launch command, and a ~2.1x price consequence.
+
+    Refusing rather than warning follows the bundle's established posture - resolve_stack
+    refuses a GGUF repo on a safetensors stack, preflight refuses a deployment with no
+    registered SSH key, stacks.server_args refuses a foreign flag. A silent over-request
+    is expensive exactly when the operator is trying to learn what a context costs, and
+    the flag keeps YaRN available to anyone who wants it while making the choice appear
+    in the shell history.
+    """
+    native = int(geometry.max_position_embeddings)
+    context = int(requirements.get("max_context") or min(native, DEFAULT_CONTEXT_CAP))
+    if context <= native:
+        return context, None
+    if not requirements.get("allow_context_extension"):
+        raise ValueError(
+            "{} was trained with a maximum context of {} tokens, but {} was requested. "
+            "Serving beyond the trained maximum needs RoPE/YaRN extension, which "
+            "degrades quality and prices hardware you may not need. Either re-run with "
+            "--context {} to use the native maximum, or pass "
+            "--allow-context-extension to accept the extension and have the launch "
+            "command emit the rope-scaling arguments for it.".format(
+                geometry.repo_id, native, context, native)
+        )
+    return context, {
+        "native": native,
+        "requested": context,
+        "factor": context / float(native),
+    }
+
+
 def build_plan(geometry, requirements):
     quant = requirements.get("quantization", "bf16")
     stack = resolve_stack(geometry, requirements)
-    context = int(requirements.get("max_context") or min(
-        geometry.max_position_embeddings, DEFAULT_CONTEXT_CAP))
+    context, context_extension = resolve_context(geometry, requirements)
     concurrency = int(requirements.get("concurrency", 4))
 
     configs = sizing.viable_configs(geometry, quant, context, concurrency, stack)
@@ -168,6 +203,12 @@ def build_plan(geometry, requirements):
         "download_gb": download,
         "download_gb_source": download_source,
     }
+    if context_extension is not None:
+        # Recorded here, NOT in server_args: stacks.server_args appends server_args
+        # verbatim to whichever server the plan names, so a vLLM-only flag placed there
+        # reaches llama-server and crash-loops a billing GPU. stacks derives the per-stack
+        # spelling from this block instead - the same fix that produced TUNING_ARGS.
+        plan["context_extension"] = context_extension
     return plan
 
 
@@ -175,8 +216,7 @@ def three_options(geometry, requirements):
     """Cheapest that fits, best value, and one with headroom."""
     quant = requirements.get("quantization", "bf16")
     stack = resolve_stack(geometry, requirements)
-    context = int(requirements.get("max_context") or min(
-        geometry.max_position_embeddings, DEFAULT_CONTEXT_CAP))
+    context, _ = resolve_context(geometry, requirements)
     concurrency = int(requirements.get("concurrency", 4))
     configs = sizing.viable_configs(geometry, quant, context, concurrency, stack)
     if not configs:
@@ -269,6 +309,16 @@ def render_report(geometry, options, plan=None):
         geometry.num_attention_heads // max(geometry.num_key_value_heads, 1)))
     lines.append("  head_dim               = {}".format(geometry.head_dim))
     lines.append("  max_position_embeddings= {}".format(geometry.max_position_embeddings))
+    extension = (plan or {}).get("context_extension")
+    if extension:
+        lines.append(
+            "  *** CONTEXT EXTENDED BEYOND THE TRAINED MAXIMUM ***\n"
+            "  native {} tokens -> requested {} tokens (factor {:.2f}x). This requires "
+            "RoPE/YaRN extension, which the launch command below emits. Quality degrades "
+            "beyond the trained length, and the longer context is what prices the "
+            "hardware in the table below - re-run with --context {} to see the native "
+            "cost.".format(extension["native"], extension["requested"],
+                            extension["factor"], extension["native"]))
     lines.append("  parameters             = {:.2f}B  (source: {})".format(
         geometry.param_count / 1e9, geometry.param_count_source))
 
@@ -354,6 +404,10 @@ def main(argv=None):
                              "ships more than one")
     parser.add_argument("--no-mmproj", action="store_true",
                         help="llama.cpp only: do not pull the repo's multimodal projector")
+    parser.add_argument("--allow-context-extension", action="store_true",
+                        help="accept a --context beyond the model's trained "
+                             "max_position_embeddings; the plan records the extension "
+                             "and the launch command emits RoPE/YaRN arguments")
     parser.add_argument("--label", default=None, help="name for the plan file")
     parser.add_argument("--hf-token", default=None)
     parser.add_argument("--json", action="store_true")
@@ -400,6 +454,7 @@ def main(argv=None):
         "hf_file": options_ns.hf_file,
         "mmproj_file": options_ns.mmproj_file,
         "no_mmproj": options_ns.no_mmproj,
+        "allow_context_extension": options_ns.allow_context_extension,
     }
 
     try:

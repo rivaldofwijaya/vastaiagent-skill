@@ -326,3 +326,63 @@ def test_onstart_falls_back_to_the_unbuffered_form_without_stdbuf():
 def test_onstart_still_tees_to_the_log_file_in_both_branches():
     script = stacks.onstart_script(plan())
     assert script.count("| tee /var/log/onstart.log") == 2
+
+
+def extended_plan(stack):
+    base = plan(stack=stack)
+    base["requirements"]["max_context"] = 500_000
+    base["context_extension"] = {"native": 262_144, "requested": 500_000,
+                                 "factor": 500_000 / 262_144}
+    return base
+
+
+def test_each_stack_gets_its_own_extension_spelling_and_no_others():
+    """A plan-level list reaches every server verbatim; that is what crash-looped a
+    billing GPU in bug 1. These are derived per stack instead."""
+    vllm = stacks.server_args(extended_plan("vllm"))
+    assert "--rope-scaling" in vllm
+    payload = vllm[vllm.index("--rope-scaling") + 1]
+    assert '"rope_type"' in payload and "yarn" in payload
+    assert '"original_max_position_embeddings": 262144' in payload.replace("  ", " ")
+    assert "--yarn-orig-ctx" not in vllm
+
+    sglang = stacks.server_args(extended_plan("sglang"))
+    assert "--rope-scaling" in sglang
+    assert "--yarn-orig-ctx" not in sglang
+
+    llamacpp = stacks.server_args(extended_plan("llamacpp"))
+    assert llamacpp[llamacpp.index("--rope-scaling") + 1] == "yarn"
+    assert llamacpp[llamacpp.index("--yarn-orig-ctx") + 1] == "262144"
+
+
+def test_a_plan_without_an_extension_is_byte_identical_to_today():
+    for stack in stacks.STACKS:
+        args = stacks.server_args(plan(stack=stack))
+        assert "--rope-scaling" not in args
+        assert "--yarn-orig-ctx" not in args
+
+
+def test_yarn_orig_ctx_is_foreign_to_the_python_stacks():
+    for stack in ("vllm", "sglang"):
+        bad = plan(stack=stack)
+        bad["server_args"] = ["--yarn-orig-ctx", "262144"]
+        with pytest.raises(ValueError) as excinfo:
+            stacks.validate_plan(bad)
+        assert "--yarn-orig-ctx" in str(excinfo.value)
+
+
+def test_a_hand_written_rope_scaling_on_an_extended_plan_is_refused():
+    """vLLM accepts --rope-scaling, so it is not a foreign flag - but a second copy on a
+    plan that already emits one is passed twice, and the server takes the wrong one."""
+    for stack in stacks.STACKS:
+        bad = extended_plan(stack)
+        bad["server_args"] = ["--rope-scaling", "linear"]
+        with pytest.raises(ValueError) as excinfo:
+            stacks.validate_plan(bad)
+        assert "context_extension" in str(excinfo.value)
+
+
+def test_a_hand_written_rope_scaling_without_an_extension_is_still_allowed():
+    allowed = plan(stack="vllm")
+    allowed["server_args"] = ["--rope-scaling", "linear"]
+    stacks.validate_plan(allowed)      # must not raise

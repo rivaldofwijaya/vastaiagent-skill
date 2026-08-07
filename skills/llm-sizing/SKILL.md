@@ -83,6 +83,14 @@ default is the native maximum capped at 32768), `--concurrency` (default `4`),
 supported quantization values are `fp32`, `bf16`, `fp16`, `fp8`, `int8`, `awq-int4`,
 `gptq-int4`, and `gguf-q4_k_m`.
 
+`--context` beyond the model's trained `max_position_embeddings` is **refused**. The
+script names both numbers and offers two remediations: re-run at the native maximum, or
+pass `--allow-context-extension`. With the flag the plan records a `context_extension`
+block, the report carries a prominent warning, and the launch command emits the
+RoPE/YaRN arguments each stack spells differently. Relay the refusal as printed — an
+over-requested context prices hardware the user may not need, and silently accepting it
+is what produced a ~2.1× cost with no rope-scaling in the launch command at all.
+
 `--context` is **per sequence**, on every stack. Each of `--concurrency` slots gets that
 much. Do not divide it by the concurrency to compensate for anything.
 

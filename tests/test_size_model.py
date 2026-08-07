@@ -450,3 +450,59 @@ def test_the_report_labels_the_download_estimate_as_an_estimate():
     assert "~" in report
     assert "one-off download" in report
     assert plan["artifact"]["download_gb_source"] in report
+
+
+def test_context_at_the_native_maximum_is_accepted():
+    geo = geometry()          # max_position_embeddings == 131072
+    plan = size_model.build_plan(
+        geo, {"quantization": "int8", "max_context": geo.max_position_embeddings})
+    assert "context_extension" not in plan
+
+
+def test_one_token_past_native_is_refused():
+    geo = geometry()
+    with pytest.raises(ValueError) as excinfo:
+        size_model.build_plan(
+            geo, {"quantization": "int8",
+                  "max_context": geo.max_position_embeddings + 1})
+    message = str(excinfo.value)
+    assert str(geo.max_position_embeddings) in message
+    assert str(geo.max_position_embeddings + 1) in message
+    # Both remediations, in the style of the existing no-fit error.
+    assert "--context {}".format(geo.max_position_embeddings) in message
+    assert "--allow-context-extension" in message
+
+
+def test_three_options_refuses_on_the_same_terms():
+    geo = geometry()
+    with pytest.raises(ValueError):
+        size_model.three_options(
+            geo, {"quantization": "int8",
+                  "max_context": geo.max_position_embeddings + 1})
+
+
+def test_the_opt_in_records_the_extension_block():
+    geo = geometry()
+    requested = geo.max_position_embeddings * 2
+    plan = size_model.build_plan(geo, {
+        "quantization": "int8", "max_context": requested,
+        "allow_context_extension": True})
+    extension = plan["context_extension"]
+    assert extension["native"] == geo.max_position_embeddings
+    assert extension["requested"] == requested
+    assert extension["factor"] == pytest.approx(2.0)
+
+
+def test_the_report_warns_prominently_when_the_context_was_extended():
+    geo = geometry()
+    requirements = {"quantization": "int8",
+                    "max_context": geo.max_position_embeddings + 100_000,
+                    "allow_context_extension": True}
+    plan = size_model.build_plan(geo, requirements)
+    report = size_model.render_report(
+        geo, size_model.three_options(geo, requirements), plan)
+    assert "CONTEXT EXTENDED BEYOND THE TRAINED MAXIMUM" in report
+    assert str(geo.max_position_embeddings) in report
+    assert "YaRN" in report or "RoPE" in report
+    assert "degrad" in report.lower()
+    assert plan["artifact"]["download_gb_source"] in report
