@@ -88,16 +88,26 @@ grouped-query-attention models are not overestimated by 4 to 8 times. It filters
 tensor-parallel divisibility and gives you up to three options: cheapest, best value, and one
 with headroom, along with a deploy plan.
 
-Sizing does not invent or include prices. `find_offers.py` prices the recommended configuration
-stored in `deploy-plan-<label>.json`. To price a different option, re-run `size_model.py` with
-that option's requirements.
+A `--context` beyond the model's trained `max_position_embeddings` is refused. The script names
+both numbers and offers two ways forward: re-run at the native maximum, or pass
+`--allow-context-extension` to accept RoPE/YaRN extension, which degrades quality and prices
+hardware you may not need. `--max-gpus` caps the GPU count the search will consider; it is a
+ceiling, not a pin, so `--max-gpus 1` prices the model on a single card while `--max-gpus 2`
+still lets a one-card answer win.
+
+Sizing does not invent or include prices. It does estimate the one-off download volume the
+deployment will be billed for, from the repository's real per-file sizes where the API reports
+them. `find_offers.py` prices the recommended configuration stored in
+`deploy-plan-<label>.json`. To price a different option, re-run `size_model.py` with that
+option's requirements.
 
 ### Deployment
 
-Preflight covers interpreter, credentials, live authentication, and account balance. Then comes
-a live offer search, an approval gate that shows hourly, daily, and monthly cost, and instance
-creation with a generated endpoint bearer token passed in through a container environment
-variable. The deployment is registered before the wait begins, so a crash mid-wait still leaves
+Preflight covers interpreter, credentials, state setup, live authentication, account balance,
+and a registered SSH key. Given a projected cost it can break the balance check down by compute
+and transfer, so a refusal says which part your credit failed to cover. Then comes a live offer
+search, an approval gate that shows hourly, daily, and monthly cost, and instance creation with
+a generated endpoint bearer token passed in through a container environment variable. The deployment is registered before the wait begins, so a crash mid-wait still leaves
 you a record of what is billing. Finally it waits for the model server and runs a real
 completion with measured time to first token and tokens per second.
 
@@ -108,11 +118,23 @@ budget and idle warnings, container logs, connect recipes for common clients, an
 confirms against remote state. Warnings are only warnings. Nothing is ever destroyed
 automatically.
 
+### Cost
+
+`status.py` and `destroy.py` report compute, one-off inbound transfer, and storage as separate
+figures with an all-in total. Only compute is measured; transfer and storage are estimates, so
+they carry a `~` and name the inputs they were derived from. Quoting compute alone understated
+one measured session's bill by 37%.
+
+Unknown is never reported as zero. A rate the tool does not have reads `unknown`, and a real
+charge too small to show in cents reads `<$0.01` rather than `$0.00`, which would claim it was
+free. A total missing any component is labelled incomplete, so a partial figure is never
+presented as the whole bill.
+
 ## Command-line tools
 
 | CLI | Purpose |
 |---|---|
-| `scripts/preflight.py` | Check interpreter, credentials, live authentication, balance, and state setup. |
+| `scripts/preflight.py` | Check interpreter, credentials, state setup, live authentication, balance, and SSH key. |
 | `scripts/size_model.py` | Read a model configuration and write a sizing and deploy plan. |
 | `scripts/find_offers.py` | Search and rank live rentable vast.ai offers for a plan. |
 | `scripts/verify_endpoint.py` | Verify endpoint health, completion behavior, and measurements. |
@@ -170,8 +192,15 @@ monthly cost before creation and refuses to proceed without `--yes`. `--dry-run`
 nothing. It refuses a duplicate non-destroyed `--label` unless you pass `--force`, so use
 `--force` only when you have deliberately approved a second billing instance.
 
+The hourly rate is not the whole bill. The model download is inbound transfer, billed once at
+startup at the offer's per-GB rate, and it is paid in full even by a run that fails to load.
+Storage is billed against the provisioned disk for as long as the instance exists.
+`find_offers.py` shows the estimated one-off transfer in its own column, and `status.py` and
+`destroy.py` report both alongside compute.
+
 If endpoint verification fails, the instance stays running and keeps billing. Destroy it with
-`destroy.py --instance <id> --yes` once you have reviewed the failure.
+`destroy.py <id> --yes` or `destroy.py --instance <id> --yes` — both tools take either form —
+once you have reviewed the failure.
 
 `status.py` exits non-zero on integrity warnings, such as a live instance with no registry row,
 an unidentifiable live instance, or leftover deployment breadcrumbs. Budget and idle warnings
