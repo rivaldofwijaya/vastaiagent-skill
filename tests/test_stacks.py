@@ -297,3 +297,32 @@ def test_plan_without_a_model_is_rejected_before_deploying():
     with pytest.raises(ValueError) as excinfo:
         stacks.validate_plan(broken)
     assert "model" in str(excinfo.value)
+
+
+def test_onstart_line_buffers_the_server_when_stdbuf_exists():
+    """Block-buffered stderr hid a fatal load error for 22 billed minutes."""
+    for stack in stacks.STACKS:
+        script = stacks.onstart_script(plan(stack=stack))
+        assert "command -v stdbuf" in script
+        assert "exec stdbuf -oL -eL " in script
+
+
+def test_onstart_falls_back_to_the_unbuffered_form_without_stdbuf():
+    """stdbuf is coreutils and is not guaranteed in the serving images. Under
+    `set -euo pipefail` an unguarded call to a missing binary would fail the whole
+    onstart at boot - a deployment problem traded for a diagnosis problem."""
+    for stack in stacks.STACKS:
+        script = stacks.onstart_script(plan(stack=stack))
+        lines = [line for line in script.splitlines() if line.startswith("exec ")]
+        assert len(lines) == 1, script          # the guarded one is indented
+        guarded = [line for line in script.splitlines()
+                   if line.strip().startswith("exec stdbuf ")]
+        assert len(guarded) == 1
+        # Byte-identical apart from the prefix: one command, two spellings.
+        assert guarded[0].strip()[len("exec stdbuf -oL -eL "):] == \
+            lines[0][len("exec "):]
+
+
+def test_onstart_still_tees_to_the_log_file_in_both_branches():
+    script = stacks.onstart_script(plan())
+    assert script.count("| tee /var/log/onstart.log") == 2

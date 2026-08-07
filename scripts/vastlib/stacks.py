@@ -247,6 +247,17 @@ def onstart_script(plan):
     return "\n".join([
         "#!/bin/bash",
         "set -euo pipefail",
+        # Piping to tee makes stdout a pipe, so libc switches from line buffering to
+        # 4 KB block buffering and a fatal startup error sits invisible in the buffer
+        # until the process exits. stdbuf restores line buffering - but it is
+        # coreutils and is not guaranteed present in the vLLM, SGLang, or llama.cpp
+        # images, and under `set -euo pipefail` an unguarded call to a missing binary
+        # would fail the whole onstart at boot. The guard degrades to exactly the old
+        # behaviour. `exec` inside the `if` replaces the shell, so control never
+        # reaches the second exec and no `else` is needed.
+        "if command -v stdbuf >/dev/null 2>&1; then",
+        "  exec stdbuf -oL -eL {} 2>&1 | tee /var/log/onstart.log".format(command),
+        "fi",
         "exec {} 2>&1 | tee /var/log/onstart.log".format(command),
     ])
 
