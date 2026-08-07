@@ -349,3 +349,28 @@ def test_neither_form_bypasses_the_yes_confirmation(form, monkeypatch):
     monkeypatch.setattr(destroy, "destroy", lambda *a, **k: pytest.fail(
         "destroy must not run without --yes"))
     assert destroy.main(form) == 2
+
+
+def test_format_cost_marks_a_known_subcent_value_instead_of_showing_free():
+    """Same defect closed for the estimated legs, on the measured teardown figure: a
+    real, nonzero sub-cent final cost must not render as "$0.00"."""
+    rendered = destroy._format_cost(0.0002)
+    assert rendered != "$0.00"
+    assert rendered == "<$0.01"
+
+
+def test_format_cost_reads_a_genuine_exact_zero_as_free():
+    assert destroy._format_cost(0.0) == "$0.00"
+
+
+def test_format_cost_reports_unknown_for_none():
+    assert destroy._format_cost(None) == "unknown"
+
+
+def test_format_cost_keeps_its_non_numeric_input_path():
+    assert destroy._format_cost("not-a-number") == "unknown"
+    assert destroy._format_cost(object()) == "unknown"
+
+
+def test_format_cost_ordinary_magnitude_is_unchanged():
+    assert destroy._format_cost(0.34) == "$0.34"

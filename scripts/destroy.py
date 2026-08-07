@@ -47,9 +47,10 @@ def _format_cost(value):
     if value is None:
         return "unknown"
     try:
-        return "${:.2f}".format(float(value))
+        value = float(value)
     except (TypeError, ValueError, OverflowError):
         return "unknown"
+    return console.money_measured(value)
 
 
 def _format_rate(row):

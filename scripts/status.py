@@ -152,9 +152,7 @@ def _status_label(row, billing_basis):
 
 
 def _format_money(value, decimals=2):
-    if value is None:
-        return "unknown"
-    return "${:.{}f}".format(value, decimals)
+    return console.money_measured(value, decimals)
 
 
 def _format_rate(row):
@@ -465,11 +463,11 @@ def _cost_breakdown_lines(row, now, indent="  "):
         # accrued_cost_usd) even when dph_total/created_at are missing. Showing the
         # equation would fabricate 0.00 h / $0.000/hr for inputs that are genuinely
         # unknown - "unknown is not zero" applies here too.
-        lines.append("{}compute  : ${:.2f}  (recorded final cost; rate and interval "
-                     "unknown)".format(indent, total["compute"]))
+        lines.append("{}compute  : {}  (recorded final cost; rate and interval "
+                     "unknown)".format(indent, console.money_measured(total["compute"])))
     else:
-        lines.append("{}compute  : {:.2f} h x ${:.3f}/hr = ${:.2f}".format(
-            indent, hours, rate, total["compute"]))
+        lines.append("{}compute  : {:.2f} h x ${:.3f}/hr = {}".format(
+            indent, hours, rate, console.money_measured(total["compute"])))
 
     if total["transfer"] is None:
         lines.append("{}transfer : unknown (no inbound-transfer rate recorded for this "

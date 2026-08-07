@@ -499,3 +499,42 @@ def test_the_same_id_in_both_forms_is_accepted(monkeypatch):
         id=instance_id) or {"ok": False, "detail": "stop"})
     status.main(["status", "47040806", "--instance", "47040806"])
     assert seen["id"] == 47040806
+
+
+def test_cost_breakdown_marks_a_known_subcent_compute_charge_without_a_tilde():
+    """Same defect test_cost_breakdown_marks_a_known_subcent_component_instead_of_showing_
+    free closed for storage, on compute: a real sub-cent compute charge (see
+    test_accrued_cost_does_not_collapse_a_real_charge_to_zero for the 0.17 $/hr @ 1s
+    derivation) must render as a floor, not "$0.00" - and, because compute is measured
+    rather than estimated, with no `~` prefix."""
+    row = priced_row(dph_total=0.17)
+    now = 1_000_000 + 1
+    text = "\n".join(status._cost_breakdown_lines(row, now))
+    compute_line = next(line for line in text.splitlines() if "compute" in line)
+    assert "= $0.00" not in compute_line
+    assert "~" not in compute_line
+    assert "<$0.01" in compute_line
+
+
+def test_format_money_marks_a_known_subcent_value_at_two_decimals():
+    assert status._format_money(0.0002, 2) == "<$0.01"
+
+
+def test_format_money_marks_a_known_subcent_value_at_three_decimals():
+    """The hourly-rate display calls _format_money at 3 decimals; the floor must honour
+    that precision rather than a hardcoded 2, or a nonzero rate would print "$0.000"."""
+    assert status._format_money(0.00004, 3) == "<$0.001"
+
+
+def test_format_money_reports_unknown_for_none():
+    assert status._format_money(None, 2) == "unknown"
+
+
+def test_format_money_reads_a_genuine_exact_zero_as_free():
+    assert status._format_money(0.0, 2) == "$0.00"
+    assert status._format_money(0.0, 3) == "$0.000"
+
+
+def test_format_money_ordinary_magnitude_is_unchanged():
+    assert status._format_money(1.069, 2) == "$1.07"
+    assert status._format_money(1.069, 3) == "$1.069"

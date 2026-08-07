@@ -328,3 +328,17 @@ def test_final_cost_docstring_does_not_claim_authority():
     doc = registry.final_or_accrued_cost_usd.__doc__
     assert "authoritatively" not in doc
     assert "compute only" in doc
+
+
+def test_accrued_cost_does_not_collapse_a_real_charge_to_zero():
+    """Live-verification defect, closed for the estimated legs (transfer, storage) in
+    three prior rounds; this is the same defect on the measured leg, compute.
+
+    dph_total=0.17 ($/hr, under the ~$0.18/hr reachable-window ceiling) checked 1s after
+    creation: 0.17 * 1 / 3600 = 0.00004722..., which round(x, 4) collapses to exactly
+    0.0 - a real, nonzero charge reported as free. accrued_cost_usd must not do that.
+    """
+    cheap = row(dph_total=0.17)
+    result = registry.accrued_cost_usd(cheap, now=1754400000 + 1)
+    assert result != 0.0
+    assert result == pytest.approx(0.17 * 1 / 3600.0)

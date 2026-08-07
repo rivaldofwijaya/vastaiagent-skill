@@ -180,7 +180,13 @@ def accrued_cost_usd(row, now):
     if destroyed_at is not None:
         end = min(end, destroyed_at)
     elapsed = max(0, end - created_at)
-    return round(rate * elapsed / 3600.0, 4)
+    # round_nonzero, not round: a cheap instance checked shortly after creation
+    # (rate under ~$0.18/hr within ~1s is routine) produces a real, nonzero
+    # charge that plain round() would collapse to exactly 0.0 - a stored claim
+    # the charge was free. Every downstream consumer (final_or_accrued_cost_usd,
+    # total_cost_usd's compute component, destroy.py's frozen final_cost_usd)
+    # inherits whatever this returns, so the guard belongs here.
+    return money.round_nonzero(rate * elapsed / 3600.0, 4)
 
 
 def _billed_hours(row, now):
@@ -230,8 +236,11 @@ def total_cost_usd(row, now):
     reports a floor rather than nothing - but `incomplete` is True whenever any component
     is unknown, so no caller can present a partial figure as the whole bill.
 
-    accrued_cost_usd() is deliberately left alone: it means compute, all its callers mean
-    compute, and silently widening it would have made every existing display ambiguous.
+    accrued_cost_usd()'s meaning is deliberately left alone here: it means compute, all
+    its callers mean compute, and silently widening it to include the extras below would
+    have made every existing display ambiguous. (It does guard against the same false-
+    zero collapse as the extras, via money.round_nonzero - that is a storage-side fix to
+    how the compute figure is rounded, not a change to what it measures.)
     """
     compute = final_or_accrued_cost_usd(row, now)
     extras = estimated_extras_usd(row, now)
