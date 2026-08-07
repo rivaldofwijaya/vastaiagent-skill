@@ -5,9 +5,18 @@ on:
     branches: ["**"]
   pull_request:
 
+# A superseded run has nothing left to tell us, and leaving it queued behind a
+# runner shortage blocks `gh run rerun` on the run that replaced it.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
     runs-on: ${{ matrix.os }}
+    # The suite finishes in about a minute. Anything approaching this is a hang,
+    # and the default six-hour ceiling is far too long to wait to learn that.
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -17,7 +26,11 @@ jobs:
           - os: macos-latest
             python-version: "3.9"
         include:
-          - os: macos-13
+          # macos-latest is arm64 and setup-python has no 3.9 build for it, so
+          # macOS 3.9 coverage needs an Intel runner. macos-13 used to be that
+          # runner; GitHub has since retired the label, and jobs asking for it
+          # queue forever rather than failing.
+          - os: macos-15-intel
             python-version: "3.9"
     steps:
       - uses: actions/checkout@v4
