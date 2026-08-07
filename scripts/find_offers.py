@@ -7,6 +7,7 @@ relaxations that would open it up - never quietly replaced with a guess.
 
 import argparse
 import json
+import math
 import sys
 import time
 from pathlib import Path
@@ -18,15 +19,77 @@ HOURS_PER_DAY = 24
 DAYS_PER_MONTH = 30
 
 
+def _rate(offer, field):
+    """A numeric rate from an offer, or None when it is absent or unusable.
+
+    None, not 0.0. A zero would be displayed as "$0.00 transfer", which is a claim that
+    the transfer was free; the truth is that we do not know what it cost.
+    """
+    value = offer.get(field)
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _product(*values):
+    """Multiply, propagating None: any unknown factor makes the product unknown."""
+    total = 1.0
+    for value in values:
+        if value is None:
+            return None
+        total *= value
+    return total
+
+
+def _sum_or_none(*values):
+    """Add, propagating None: an all-in total with an unknown part is not a total."""
+    if any(value is None for value in values):
+        return None
+    return sum(values)
+
+
 def rank(offers, plan):
     budget = (plan.get("requirements") or {}).get("budget_usd_hr")
+    download_gb = ((plan.get("artifact") or {}).get("download_gb"))
+    disk_gb = plan.get("disk_gb")
     ranked = []
     for offer in offers:
         dph = float(offer.get("dph_total") or 0.0)
         annotated = dict(offer)
+        # Compute-only, and deliberately so: daily_usd and monthly_usd are RATES, and a
+        # one-off download charge is not a rate. The all-in figures are separate fields.
         annotated["daily_usd"] = round(dph * HOURS_PER_DAY, 2)
         annotated["monthly_usd"] = round(dph * HOURS_PER_DAY * DAYS_PER_MONTH, 2)
+        # over_budget compares dph_total against --budget-usd-hr, which is documented as
+        # an hourly rate. Folding a one-off charge in would change what that number means.
         annotated["over_budget"] = bool(budget and dph > float(budget))
+
+        down_cost = _rate(offer, "inet_down_cost")
+        annotated["inet_down_cost"] = down_cost
+        annotated["inet_up_cost"] = _rate(offer, "inet_up_cost")
+        storage_cost = _rate(offer, "storage_cost")
+        annotated["storage_cost"] = storage_cost
+
+        transfer_once = _product(download_gb, down_cost)
+        annotated["transfer_usd_once"] = (
+            None if transfer_once is None else round(transfer_once, 4))
+        # vast.ai reports storage_cost as $/GB/month; the volume is the plan's disk_gb.
+        storage_month = _product(storage_cost, disk_gb)
+        annotated["storage_usd_month"] = (
+            None if storage_month is None else round(storage_month, 4))
+
+        storage_day = None if storage_month is None else storage_month / DAYS_PER_MONTH
+        first_day = _sum_or_none(annotated["daily_usd"], transfer_once, storage_day)
+        first_month = _sum_or_none(
+            annotated["monthly_usd"], transfer_once, storage_month)
+        annotated["first_day_usd"] = None if first_day is None else round(first_day, 2)
+        annotated["first_month_usd"] = (
+            None if first_month is None else round(first_month, 2))
+
         ranked.append(annotated)
     ranked.sort(key=lambda item: float(item.get("dph_total") or 0.0))
     return ranked
@@ -112,6 +175,7 @@ def render(result, plan):
     lines.append("Ranked cheapest first ($/hr, live prices from vast.ai).")
     rows = []
     for offer in result["offers"][:10]:
+        one_off = offer.get("transfer_usd_once")
         rows.append([
             offer["id"],
             "{} x{}".format(offer.get("gpu_name"), offer.get("num_gpus")),
@@ -119,17 +183,28 @@ def render(result, plan):
             "${:.3f}".format(float(offer.get("dph_total", 0))),
             "${:.2f}".format(offer["daily_usd"]),
             "${:.2f}".format(offer["monthly_usd"]),
+            # Separate column, ~-prefixed: this is the only estimated money on the row.
+            "unknown" if one_off is None else "~${:.2f}".format(one_off),
             "{:.3f}".format(float(offer.get("reliability2", 0))),
             "{:.0f} Mbps".format(float(offer.get("inet_down", 0))),
             offer.get("geolocation", "?"),
             "OVER BUDGET" if offer["over_budget"] else "",
         ])
     lines.append(console.table(
-        ["offer", "gpu", "vram", "$/hr", "$/day", "$/mo", "rel", "down", "location", ""],
+        ["offer", "gpu", "vram", "$/hr", "$/day", "$/mo", "+ one-off", "rel", "down",
+         "location", ""],
         rows))
     lines.append(
         "\nPrices above are live values returned by the vast.ai API in this session. "
         "They change hourly; re-run before deciding.")
+    download = (plan.get("artifact") or {}).get("download_gb")
+    if download is not None:
+        lines.append(
+            "'+ one-off' is ESTIMATED inbound transfer, billed once at startup: "
+            "~{:.1f} GB (basis: {}) x the offer's $/GB rate. $/day and $/mo above are "
+            "compute only. A failed load still pays the one-off in full. Egress is not "
+            "estimated; --json carries inet_up_cost as a rate.".format(
+                download, (plan.get("artifact") or {}).get("download_gb_source", "?")))
     return "\n".join(lines)
 
 
