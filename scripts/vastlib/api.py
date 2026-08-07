@@ -276,7 +276,13 @@ class VastClient:
                 return instance
         return None
 
-    def instance_logs(self, instance_id):
+    def instance_logs(self, instance_id, max_attempts=LOG_FETCH_MAX_ATTEMPTS):
+        """Fetch the container log tail.
+
+        `max_attempts` bounds the retries against the asynchronously published
+        result_url. A polling caller passes 1: for it, "not published yet" is the
+        normal early case and burning ~30s of backoff would stall the loop.
+        """
         payload = self._request(
             "PUT", "/api/v0/instances/request_logs/{}/".format(instance_id), body={"tail": "200"}
         )
@@ -284,6 +290,7 @@ class VastClient:
         if not url:
             return json.dumps(payload)
 
+        limit = max(1, int(max_attempts))
         attempts = 0
         while True:
             attempts += 1
@@ -300,7 +307,7 @@ class VastClient:
                 # trade-off, not an oversight — a permissions failure is rare and the
                 # message it produces (below) is still actionable, just misleadingly
                 # worded in that case.
-                if exc.code in (403, 404) and attempts < LOG_FETCH_MAX_ATTEMPTS:
+                if exc.code in (403, 404) and attempts < limit:
                     time.sleep(LOG_FETCH_BACKOFF_SECONDS * attempts)
                     continue
                 if exc.code in (403, 404):

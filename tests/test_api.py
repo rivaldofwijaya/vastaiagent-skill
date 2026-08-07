@@ -293,3 +293,28 @@ def test_instance_logs_does_not_retry_a_genuine_http_error(monkeypatch):
     assert slept == []
     # exactly one GET attempt: 500 is a real failure, not "not ready yet"
     assert len(opener.requests) == 2
+
+
+def test_instance_logs_accepts_a_one_shot_attempt_budget(monkeypatch):
+    """The deploy poll loop cannot afford the default ~30s of backoff every probe."""
+    slept = []
+    monkeypatch.setattr(api.time, "sleep", lambda seconds: slept.append(seconds))
+    opener = FakeOpener([
+        {"result_url": "https://bucket.example/logs/xyz"},
+        _log_url_error(403),
+    ])
+    with pytest.raises(api.ApiError):
+        api.VastClient("KEY", opener=opener).instance_logs(999, max_attempts=1)
+    assert slept == []
+    # one PUT, exactly one GET: no retry, no backoff
+    assert len(opener.requests) == 2
+
+
+def test_instance_logs_default_budget_is_unchanged(monkeypatch):
+    monkeypatch.setattr(api.time, "sleep", lambda seconds: None)
+    responses = [{"result_url": "https://bucket.example/logs/xyz"}]
+    responses += [_log_url_error(403) for _ in range(api.LOG_FETCH_MAX_ATTEMPTS)]
+    opener = FakeOpener(responses)
+    with pytest.raises(api.ApiError):
+        api.VastClient("KEY", opener=opener).instance_logs(999)
+    assert len(opener.requests) == 1 + api.LOG_FETCH_MAX_ATTEMPTS
