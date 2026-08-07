@@ -248,6 +248,7 @@ def cost_rollup(rows, now, drift=None):
             "billing_basis": billing_basis,
             "untracked": bool(row.get("untracked")),
             "unknown_cost_fields": registry.unknown_cost_fields(row),
+            "total_cost": registry.total_cost_usd(row, now),
         })
     hourly = None if hourly_unknown else round(hourly, 4)
     accrued = None if accrued_unknown else round(accrued, 4)
@@ -443,13 +444,62 @@ def _live_unavailable_banner(exc):
             "snapshot. {}".format(exc))
 
 
-def _emit_cost_text(rollup, warnings):
+def _cost_breakdown_lines(row, now, indent="  "):
+    """Compute, transfer, storage, and an all-in total, one per line.
+
+    Kept in one function and reused by destroy.py so the two tools cannot drift into
+    quoting different figures for the same instance. The measured part (compute) carries
+    no tilde; both estimates do, and each names its inputs so the arithmetic is auditable
+    - the same discipline the sizing report applies to throughput.
+    """
+    total = registry.total_cost_usd(row, now)
+    rate = registry.hourly_rate_usd(row)
+    hours = registry._billed_hours(row, now)
+    lines = []
+
+    if total["compute"] is None:
+        lines.append("{}compute  : unknown ({})".format(
+            indent, ", ".join(registry.unknown_cost_fields(row)) or "no rate"))
+    else:
+        lines.append("{}compute  : {:.2f} h x ${:.3f}/hr = ${:.2f}".format(
+            indent, hours or 0.0, rate or 0.0, total["compute"]))
+
+    if total["transfer"] is None:
+        lines.append("{}transfer : unknown (no inbound-transfer rate recorded for this "
+                     "instance)".format(indent))
+    else:
+        lines.append("{}transfer : ~${:.2f}  (estimated one-off download at "
+                     "${}/GB)".format(indent, total["transfer"],
+                                      row.get("inet_down_cost")))
+
+    if total["storage"] is None:
+        lines.append("{}storage  : unknown (no storage rate or disk size recorded)".format(
+            indent))
+    else:
+        lines.append("{}storage  : ~${:.2f}  (estimated: ${}/GB/mo x {} GB, "
+                     "pro-rated)".format(indent, total["storage"],
+                                          row.get("storage_cost"), row.get("disk_gb")))
+
+    if total["total"] is None:
+        lines.append("{}total    : unknown".format(indent))
+    elif total["incomplete"]:
+        lines.append("{}total    : ~${:.2f}  (INCOMPLETE - a component above is "
+                     "unknown, so this is a floor, not the bill)".format(
+                         indent, total["total"]))
+    else:
+        lines.append("{}total    : ~${:.2f}  (compute is measured; transfer and storage "
+                     "are estimated)".format(indent, total["total"]))
+    return lines
+
+
+def _emit_cost_text(rollup, warnings, now):
     console.emit(console.heading("Cost rollup"))
     console.emit("  billable now : {}/hr".format(_format_money(rollup["hourly"], 3)))
     console.emit("  projected   : {}/day, {}/month".format(
         _format_money(rollup["daily_projection"], 2),
         _format_money(rollup["monthly_projection"], 2)))
-    console.emit("  spent total : {}".format(_format_money(rollup["accrued"], 2)))
+    console.emit("  spent total : {} (compute only; per-deployment all-in below)".format(
+        _format_money(rollup["accrued"], 2)))
     for item in rollup["per_deployment"]:
         label = item.get("label") or item.get("instance_id") or "unknown"
         console.emit("  {} [{}; live status={}]: {}/hr, spent {}".format(
@@ -458,6 +508,10 @@ def _emit_cost_text(rollup, warnings):
             _format_money(registry.hourly_rate_usd(item), 3)
             if registry.hourly_rate_usd(item) is not None else "unknown",
             _format_money(item.get("accrued_usd"), 2)))
+        row = registry.get(item.get("instance_id"))
+        if row is not None:
+            for line in _cost_breakdown_lines(row, now, indent="    "):
+                console.emit(line)
     for warning in warnings:
         if warning.get("kind") == "unknown_cost":
             console.warn(warning["message"])
@@ -553,8 +607,8 @@ def main(argv=None):
                            "{:.1f} hours".format(detail["uptime_seconds"] / 3600.0))
                 lines.append("  uptime      : {}".format(uptime))
                 lines.append("  rate        : {}".format(_format_rate(row)))
-                lines.append("  spent       : {}".format(
-                    _format_money(detail["accrued_usd"], 2)))
+                lines.append("  cost:")
+                lines.extend(_cost_breakdown_lines(row, now, indent="    "))
                 lines.append("  last verified: {}".format(
                     format_utc(detail["last_verified_at"])))
                 if detail["warnings"]:
@@ -578,7 +632,7 @@ def main(argv=None):
                     json.dumps(public_rollup, indent=2, ensure_ascii=False),
                     *secrets_to_hide))
             else:
-                _emit_cost_text(rollup, warnings)
+                _emit_cost_text(rollup, warnings, now)
             return 1 if _has_integrity_warning(result["drift"], leftover_attempts) else 0
 
         if options.command == "connect":

@@ -346,3 +346,59 @@ def test_redaction_replaces_realistic_secrets_everywhere(redactor):
     redacted = redactor(message, secret)
 
     assert redacted == "prefix ***redacted*** middle ***redacted*** suffix"
+
+
+def priced_row(**overrides):
+    row = {
+        "instance_id": 47040806, "label": "run", "model": "vendor/M", "stack": "llamacpp",
+        "gpu_name": "RTX 4090", "num_gpus": 1,
+        "dph_total": 1.069, "created_at": 1_000_000, "status": "running",
+        "inet_down_cost": 0.0078125, "storage_cost": 0.10,
+        "transfer_usd_once": round(28.6 * 0.0078125, 4), "disk_gb": 60,
+    }
+    row.update(overrides)
+    return row
+
+
+def test_cost_breakdown_names_every_component_and_marks_the_estimates():
+    now = 1_000_000 + int(0.37 * 3600)
+    text = "\n".join(status._cost_breakdown_lines(priced_row(), now))
+    assert "compute" in text and "transfer" in text and "storage" in text
+    assert "total" in text
+    # The measured part carries no tilde; the estimated parts must.
+    assert "~$0.22" in text
+    assert "28.6 GB" in text or "$0.0078" in text     # the inputs are shown
+    assert "estimated" in text
+
+
+def test_cost_breakdown_reports_unknown_extras_as_unknown():
+    row = priced_row()
+    del row["transfer_usd_once"]
+    del row["storage_cost"]
+    text = "\n".join(status._cost_breakdown_lines(row, 1_003_600))
+    assert "unknown" in text
+    assert "$0.00" not in text
+    assert "INCOMPLETE" in text
+
+
+def test_the_session_reconciles_to_the_real_bill():
+    """Reported: compute $0.37-0.40, download $0.22, storage ~$0.00, real total $0.61.
+
+    That reported "$0.61" is the session's own after-the-fact bill, not what these
+    inputs compute: compute (1.069 $/hr x 0.37 h = 0.39553) + transfer (0.2234) +
+    storage (0.10 $/GB/mo x 60 GB, pro-rated over 0.37 h = 0.00308) = 0.622. Pin the
+    real arithmetic rather than the plan's approximate figure.
+    """
+    now = 1_000_000 + int(0.37 * 3600)
+    total = registry.total_cost_usd(priced_row(), now)
+    assert total["total"] == pytest.approx(0.622, abs=0.001)
+
+
+def test_cost_rollup_carries_the_all_in_breakdown_per_deployment():
+    now = 1_000_000 + int(0.37 * 3600)
+    rollup = status.cost_rollup([priced_row()], now)
+    item = rollup["per_deployment"][0]
+    assert item["accrued_usd"] == pytest.approx(1.069 * 0.37, abs=0.005)
+    # See test_the_session_reconciles_to_the_real_bill for the 0.622 derivation;
+    # the plan's "$0.61" was the session's reported bill, not this computation.
+    assert item["total_cost"]["total"] == pytest.approx(0.622, abs=0.001)

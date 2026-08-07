@@ -9,6 +9,7 @@ import json
 import sys
 import time
 
+import status
 from status import format_utc
 from vastlib import api, console, paths, registry
 from vastlib.registry import TERMINATED_STATES
@@ -58,12 +59,7 @@ def _format_rate(row):
     return "${:.3f}/hr".format(rate)
 
 
-def _accrued_for_display(row, now):
-    return registry.final_or_accrued_cost_usd(row, now)
-
-
 def teardown_summary(row: dict, now: int) -> str:
-    accrued = _accrued_for_display(row, now)
     created_at = registry.created_at_epoch(row)
     if created_at is None:
         created = "unknown (uptime unknown)"
@@ -77,7 +73,8 @@ def teardown_summary(row: dict, now: int) -> str:
         "  gpu      : {} x{}".format(row.get("gpu_name"), row.get("num_gpus")),
         "  created  : {}".format(created),
         "  rate     : {}".format(_format_rate(row)),
-        "  cost so far: {}".format(_format_cost(accrued)),
+        "  cost so far:",
+    ] + status._cost_breakdown_lines(row, now, indent="    ") + [
         "  endpoint : http://{}:{}/v1 (will stop answering immediately)".format(
             row.get("public_ipaddr"), row.get("external_port")),
     ])

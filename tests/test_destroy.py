@@ -285,3 +285,20 @@ def test_breadcrumb_for_another_instance_is_left_and_named():
     assert result["ok"] is True
     assert breadcrumb.exists()
     assert breadcrumb.name in result["detail"]
+
+
+def test_teardown_summary_shows_the_all_in_cost():
+    """The teardown line is the last number an operator sees. Quoting compute alone is
+    what made a $0.61 run look like $0.37."""
+    now = 1_000_000 + int(0.37 * 3600)
+    row = {
+        "instance_id": 47040806, "label": "run", "model": "vendor/M", "stack": "llamacpp",
+        "gpu_name": "RTX 4090", "num_gpus": 1, "dph_total": 1.069,
+        "created_at": 1_000_000, "status": "running", "public_ipaddr": "1.2.3.4",
+        "external_port": 40000, "storage_cost": 0.10, "disk_gb": 60,
+        "transfer_usd_once": round(28.6 * 0.0078125, 4),
+    }
+    text = destroy.teardown_summary(row, now)
+    assert "compute" in text and "transfer" in text and "storage" in text
+    assert "~$0.22" in text
+    assert "total" in text
