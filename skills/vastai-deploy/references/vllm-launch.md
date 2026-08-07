@@ -14,8 +14,18 @@ These are the arguments assembled by `scripts/vastlib/stacks.py` for a vLLM plan
 | `--tensor-parallel-size <n>` | tensor parallel size from the plan; both head counts must divide evenly |
 | `--max-num-seqs <n>` | generated as `max(2 * concurrency, 8)` |
 | `--enable-prefix-caching` | enabled by the generated plan for shared prompts |
-| `--quantization fp8\|awq\|gptq\|int8` | emitted for the matching fp8, awq-int4, gptq-int4, or int8 plan |
-| `--gpu-memory-utilization 0.90` | included in plans written by `size_model.py`; change the plan's server args to lower it if startup OOMs |
+| `--quantization fp8\|awq\|gptq\|int8_per_channel_weight_only` | emitted for the matching fp8, awq-int4, gptq-int4, or int8 plan |
+
+vLLM validates `--quantization` against a fixed list of method names and exits if the value is
+not on it. There is no bare `int8` method, so an `int8` plan is spelled
+`int8_per_channel_weight_only`. A plan quantization with no vLLM equivalent gets no flag at
+all, leaving vLLM to read the checkpoint's own quantization config.
+| `--gpu-memory-utilization 0.90` | derived per stack by `stacks.py`; append a lower value in the plan's `server_args` if startup OOMs |
+
+`--max-model-len` and `--gpu-memory-utilization` are both vLLM spellings. They are derived
+from the plan rather than stored in it, because a plan's `server_args` list is appended
+verbatim to whichever server the plan names — SGLang and llama.cpp both exit on an
+unrecognised flag. `stacks.validate_plan()` rejects a plan carrying another stack's flags.
 
 Authentication is not a server argument in the shipped builder. The create payload passes the
 generated key through `-e VLLM_API_KEY=...` in the Docker `env` string. Do not add an

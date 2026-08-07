@@ -26,7 +26,7 @@ script reports which source it used — a geometry estimate is within roughly 10
 ## KV cache
 
 ```
-kv_cache_bytes = 2 * n_layers * n_kv_heads * head_dim * dtype_bytes * context * concurrency
+kv_cache_bytes = 2 * n_caching_layers * n_kv_heads * head_dim * dtype_bytes * context * concurrency
 ```
 
 The leading 2 is K and V. **`n_kv_heads` is `num_key_value_heads`, not
@@ -35,12 +35,32 @@ Llama-3.1-8B has 32 query heads and 8 KV heads, so the cache is 4x smaller than 
 formula; Llama-3.1-70B is 64:8, so 8x smaller. Using the wrong head count routinely turns
 "fits on one 24 GiB card" into "needs four".
 
-Multi-head latent attention (MLA, e.g. DeepSeek-V2/V3) compresses KV further and this formula
-overestimates it. The script reports the architecture; if it is an MLA model, say the estimate
-is conservative rather than presenting it as exact.
-
 KV cache scales linearly in both context and concurrency. Doubling either doubles it. This is
 almost always the binding constraint, not the weights.
+
+### `n_caching_layers` is not always `num_hidden_layers`
+
+Hybrid architectures interleave full-attention layers with linear-attention or SSM layers.
+Only the full-attention layers hold a cache that grows with context; the rest carry a
+fixed-size recurrent state. The script counts caching layers from the model's own
+`layer_types` list, or from `full_attention_interval` when only that is present, and falls
+back to charging every layer when the config says neither. The report names which of the three
+it used — the fallback is an assumption and is shown as one.
+
+This is the most expensive thing to get wrong. A 64-layer model with a 4-layer full-attention
+stride caches in 16 layers, so counting all 64 overstates the KV cache 4x. At long context that
+is the difference between one card and a multi-GPU rental, and the recommendation moves with it.
+
+```
+recurrent_state_bytes = n_linear_layers * n_kv_heads * head_dim^2 * dtype_bytes * concurrency
+```
+
+The non-caching layers are charged this fixed term instead. It does not scale with context,
+and it is small — usually a fraction of a GB — but it is charged rather than ignored.
+
+Multi-head latent attention (MLA, e.g. DeepSeek-V2/V3) compresses KV further and the formula
+still overestimates it. The script reports the architecture; if it is an MLA model, say the
+estimate is conservative rather than presenting it as exact.
 
 ## Overhead
 

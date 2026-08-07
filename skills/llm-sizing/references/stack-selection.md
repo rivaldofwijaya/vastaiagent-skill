@@ -26,5 +26,6 @@ regardless of choice.
   vLLM and SGLang on Ada/Hopper/Blackwell.
 - **Startup time.** llama.cpp starts in seconds; vLLM and SGLang spend minutes on weight
   download and CUDA graph capture. For a short experiment on a small model, that matters.
-- **Memory ceiling.** vLLM's `--gpu-memory-utilization` defaults to 0.90. Lower it to 0.85
+- **Memory ceiling.** vLLM's `--gpu-memory-utilization` is set to 0.90 (SGLang's equivalent is
+  `--mem-fraction-static`; llama.cpp has none). Lower it to 0.85
   when the card is shared or the model is close to the limit.

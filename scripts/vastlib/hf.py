@@ -10,7 +10,7 @@ import ssl
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from vastlib.api import TlsError, tls_remediation
 
@@ -23,6 +23,19 @@ DTYPE_BYTES = {
     "float8_e4m3fn": 1, "int8": 1,
 }
 
+# Hybrid architectures declare a per-layer `layer_types` list in config.json. Layers of
+# these types keep a fixed-size recurrent state instead of a KV cache that grows with
+# context, so they must not be counted in the KV formula. Matching is exact (plus the two
+# versioned prefixes below) rather than by substring: anything unrecognised is assumed to
+# cache, because over-counting a layer only costs VRAM headroom while under-counting it
+# produces an OOM on a billing GPU. Note `sliding_attention` is deliberately absent - a
+# windowed cache is still a cache, and charging it in full is the safe direction.
+NON_CACHING_LAYER_TYPES = frozenset({
+    "linear_attention", "linear", "recurrent", "ssm", "conv", "convolution",
+    "gated_deltanet", "gdn",
+})
+NON_CACHING_LAYER_PREFIXES = ("mamba", "rwkv")
+
 
 class ModelInfoError(Exception):
     pass
@@ -34,6 +47,10 @@ class GatedModelError(ModelInfoError):
 
 class UnsupportedArchitecture(ModelInfoError):
     pass
+
+
+class RepoNotFoundError(ModelInfoError):
+    """A 404. Distinct so that a transport failure is never reported as a bad repo id."""
 
 
 @dataclass
@@ -50,9 +67,22 @@ class ModelGeometry:
     param_count: int
     param_count_source: str
     torch_dtype: str
+    # Layers that hold a KV cache. Equal to num_layers for a plain transformer; smaller for
+    # a hybrid model that interleaves linear-attention or SSM layers, and legitimately 0 for
+    # a fully recurrent one. None means "not determined" - it is not the same as 0.
+    num_cache_layers: object = None
+    cache_layers_source: str = "all_layers"
+    # The repository the config.json was actually read from. Differs from repo_id when
+    # repo_id is a GGUF-only distribution repo that carries no config.json of its own.
+    geometry_repo_id: str = ""
+    gguf_files: tuple = ()
+    mmproj_files: tuple = ()
 
     def param_source_is_index(self):
         return self.param_count_source == "safetensors_index"
+
+    def geometry_is_borrowed(self):
+        return bool(self.geometry_repo_id) and self.geometry_repo_id != self.repo_id
 
 
 def _require(config, key, repo_id):
@@ -71,6 +101,41 @@ def _estimate_params(num_layers, hidden, intermediate, vocab, kv_heads, heads, h
     per_layer = attention + mlp + 2 * hidden
     embeddings = 2 * vocab * hidden
     return int(num_layers * per_layer + embeddings)
+
+
+def _layer_caches_kv(layer_type):
+    text = str(layer_type).strip().lower()
+    if text in NON_CACHING_LAYER_TYPES:
+        return False
+    return not text.startswith(NON_CACHING_LAYER_PREFIXES)
+
+
+def count_cache_layers(config, num_layers):
+    """How many layers hold a growing KV cache, and where that count came from.
+
+    Three sources in descending order of authority: the explicit per-layer `layer_types`
+    list, the `full_attention_interval` stride some hybrid configs ship instead, and
+    finally the assumption that every layer caches. The source is returned so the sizing
+    report can state the assumption rather than hide it.
+    """
+    layer_types = config.get("layer_types")
+    if isinstance(layer_types, (list, tuple)) and layer_types:
+        # The list must describe every layer. A truncated list, or one that describes a
+        # single repeating block, would otherwise UNDER-count the caching layers, and an
+        # under-count is the direction that OOMs on a billing GPU. Length disagreement
+        # means the list cannot be interpreted, so fall through and assume all layers.
+        if len(layer_types) == num_layers:
+            caching = sum(1 for layer_type in layer_types if _layer_caches_kv(layer_type))
+            # A fully recurrent model caches nowhere. That is a read fact, not the
+            # unread fallback, so it keeps the "layer_types" source: the report must not
+            # claim the config declared nothing when it declared everything.
+            return caching, "layer_types"
+    interval = config.get("full_attention_interval")
+    if isinstance(interval, int) and interval > 1:
+        # Round up: a stride that does not divide the layer count evenly leaves a partial
+        # final block, and charging one extra layer beats under-charging one.
+        return max(-(-num_layers // interval), 1), "full_attention_interval"
+    return num_layers, "all_layers"
 
 
 def parse_config(repo_id, config, index):
@@ -106,6 +171,8 @@ def parse_config(repo_id, config, index):
             num_layers, hidden_size, intermediate, vocab, kv_heads, heads, head_dim
         )
 
+    cache_layers, cache_layers_source = count_cache_layers(config, num_layers)
+
     return ModelGeometry(
         repo_id=repo_id,
         architecture=architecture,
@@ -119,6 +186,9 @@ def parse_config(repo_id, config, index):
         param_count=param_count,
         param_count_source=source,
         torch_dtype=torch_dtype,
+        num_cache_layers=cache_layers,
+        cache_layers_source=cache_layers_source,
+        geometry_repo_id=repo_id,
     )
 
 
@@ -148,7 +218,7 @@ def _fetch_json(opener, url, token, required):
         if exc.code == 404 and not required:
             return None
         if exc.code == 404:
-            raise ModelInfoError(
+            raise RepoNotFoundError(
                 "Hugging Face returned 404 for {}. Check the repository id.".format(url)
             )
         raise ModelInfoError("Hugging Face returned HTTP {} for {}".format(exc.code, url))
@@ -158,12 +228,132 @@ def _fetch_json(opener, url, token, required):
         raise ModelInfoError("Could not reach Hugging Face: {}".format(exc.reason))
 
 
-def fetch_geometry(repo_id, token=None, opener=None):
+def fetch_repo_info(repo_id, token=None, opener=None):
+    """Repository metadata: the file list, split into GGUF weights and mmproj projectors.
+
+    Used only for repositories that carry no config.json. `base_model` comes from the
+    model card, which is how a GGUF conversion names the repository it was built from.
+    """
+    opener = opener or _default_opener()
+    quoted = urllib.parse.quote(repo_id, safe="/")
+    info = _fetch_json(
+        opener, "{}/api/models/{}".format(HF_BASE, quoted), token, required=True
+    )
+    names = []
+    for sibling in info.get("siblings") or []:
+        name = (sibling or {}).get("rfilename")
+        if name:
+            names.append(str(name))
+    gguf = [name for name in names if name.lower().endswith(".gguf")]
+    mmproj = [name for name in gguf if "mmproj" in name.rsplit("/", 1)[-1].lower()]
+    projectors = set(mmproj)
+    weights = [name for name in gguf if name not in projectors]
+    # Model cards spell base_model as a string, a list, or a mapping depending on who
+    # wrote them. Anything else is discarded rather than str()'d into a bogus repo id.
+    base_model = (info.get("cardData") or {}).get("base_model")
+    if isinstance(base_model, dict):
+        base_model = base_model.get("repo") or base_model.get("name") or None
+    if isinstance(base_model, (list, tuple)):
+        base_model = base_model[0] if base_model else None
+    if not isinstance(base_model, str):
+        base_model = None
+    return {
+        "repo_id": repo_id,
+        "files": tuple(names),
+        "gguf_files": tuple(sorted(weights)),
+        "mmproj_files": tuple(sorted(mmproj)),
+        "base_model": base_model.strip() if base_model and base_model.strip() else None,
+    }
+
+
+def probe_serving_repo(repo_id, token=None, opener=None):
+    """Check a repository that will be served but was not sized against.
+
+    --serve-model points somewhere the sizing never read, so nothing about it is known.
+    Serving a GGUF repository on vLLM, or a repository that does not exist at all, both
+    fail only after an instance is running and billing. One metadata request settles both.
+    """
+    opener = opener or _default_opener()
+    quoted = urllib.parse.quote(repo_id, safe="/")
+    config = _fetch_json(
+        opener, "{}/{}/resolve/main/config.json".format(HF_BASE, quoted),
+        token, required=False,
+    )
+    info = fetch_repo_info(repo_id, token=token, opener=opener)
+    return {
+        "repo_id": repo_id,
+        "has_config": config is not None,
+        "gguf_files": info["gguf_files"],
+        "mmproj_files": info["mmproj_files"],
+        # A GGUF distribution: .gguf files and no config.json for a framework to read.
+        "is_gguf": bool(info["gguf_files"]) and config is None,
+    }
+
+
+def _geometry_from_gguf_repo(repo_id, config_url, token, opener):
+    """Size a GGUF-only repository against the base repository its card names.
+
+    A GGUF conversion ships no config.json, so its geometry cannot be read directly. The
+    base repository has the geometry but none of the files that will actually be served,
+    so the two are recorded separately rather than conflated.
+    """
+    try:
+        info = fetch_repo_info(repo_id, token=token, opener=opener)
+    except RepoNotFoundError:
+        # The repository itself does not exist. Report the original missing config.json
+        # rather than the metadata URL, which the operator never typed. A transport
+        # failure or an HTTP 5xx is NOT caught here: it must not be reported as a typo.
+        raise RepoNotFoundError(
+            "Hugging Face returned 404 for {}. Check the repository id.".format(config_url)
+        )
+    if not info["gguf_files"]:
+        raise ModelInfoError(
+            "{} has no config.json and no .gguf files, so its geometry cannot be read. "
+            "Check the repository id.".format(repo_id)
+        )
+    base_model = info["base_model"]
+    if not base_model:
+        raise UnsupportedArchitecture(
+            "{} is a GGUF-only repository: it has no config.json, and its model card names "
+            "no `base_model` to read geometry from. Size against the base repository "
+            "explicitly: --model <base-repo> --serve-model {}. Do not guess a "
+            "geometry.".format(repo_id, repo_id)
+        )
+    if base_model == repo_id:
+        raise UnsupportedArchitecture(
+            "{} names itself as its own base_model and has no config.json.".format(repo_id)
+        )
+    try:
+        # follow_gguf_base=False stops the recursion at one hop: a base that is itself
+        # GGUF-only is a dead end, not something to keep chasing.
+        base_geometry = fetch_geometry(
+            base_model, token=token, opener=opener, follow_gguf_base=False
+        )
+    except RepoNotFoundError:
+        raise UnsupportedArchitecture(
+            "{} names {} as its base_model, but that repository has no config.json either, "
+            "so there is no geometry to read. Size against a repository that has one: "
+            "--model <base-repo> --serve-model {}.".format(repo_id, base_model, repo_id)
+        )
+    return replace(
+        base_geometry,
+        repo_id=repo_id,
+        geometry_repo_id=base_model,
+        gguf_files=info["gguf_files"],
+        mmproj_files=info["mmproj_files"],
+    )
+
+
+def fetch_geometry(repo_id, token=None, opener=None, follow_gguf_base=True):
     """Fetch config.json (+ safetensors index if present) and parse it."""
     opener = opener or _default_opener()
     quoted = urllib.parse.quote(repo_id, safe="/")
     config_url = "{}/{}/resolve/main/config.json".format(HF_BASE, quoted)
     index_url = "{}/{}/resolve/main/model.safetensors.index.json".format(HF_BASE, quoted)
-    config = _fetch_json(opener, config_url, token, required=True)
+    config = _fetch_json(opener, config_url, token, required=not follow_gguf_base)
+    if config is None:
+        # No config.json. The one repository shape where that is recoverable rather than a
+        # typo is a GGUF conversion, whose card names the repository to size against.
+        return _geometry_from_gguf_repo(repo_id, config_url, token, opener)
     index = _fetch_json(opener, index_url, token, required=False)
     return parse_config(repo_id, config, index)

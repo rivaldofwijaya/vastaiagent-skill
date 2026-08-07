@@ -70,13 +70,25 @@ def test_kv_cache_exact_value_for_8b():
     assert sizing.kv_cache_bytes(info, 32768, 8) == expected
 
 
-def test_total_required_sums_the_three_components():
+def test_total_required_sums_its_components():
     info = llama_8b()
     breakdown = sizing.total_required_bytes(info, "bf16", 32768, 8, "vllm")
     assert breakdown["total"] == (
-        breakdown["weights"] + breakdown["kv_cache"] + breakdown["overhead"]
+        breakdown["weights"] + breakdown["kv_cache"] + breakdown["recurrent_state"]
+        + breakdown["overhead"]
     )
     assert breakdown["overhead"] > 0
+
+
+def test_total_required_sums_its_components_for_a_hybrid_model():
+    """The non-hybrid case has recurrent_state == 0, so it cannot catch a dropped term."""
+    info = hybrid_64_layer()
+    breakdown = sizing.total_required_bytes(info, "bf16", 32768, 8, "vllm")
+    assert breakdown["recurrent_state"] > 0
+    assert breakdown["total"] == (
+        breakdown["weights"] + breakdown["kv_cache"] + breakdown["recurrent_state"]
+        + breakdown["overhead"]
+    )
 
 
 def test_overhead_is_charged_per_gpu_under_tensor_parallelism():
@@ -223,3 +235,161 @@ def test_turing_quadro_pattern_does_not_swallow_ada_rtx_6000():
     assert sizing.gpu_supports_quant("RTX 6000 Ada", "fp8") is True
     assert sizing.gpu_supports_quant("RTX 6000 Ada Generation", "bf16") is True
     assert sizing.gpu_supports_quant("RTX 6000 Ada Generation", "fp8") is True
+
+
+def hybrid_64_layer():
+    """A hybrid model: 16 full-attention layers interleaved with 48 linear ones."""
+    layer_types = []
+    for index in range(64):
+        layer_types.append("full_attention" if index % 4 == 3 else "linear_attention")
+    config = {
+        "architectures": ["Qwen3NextForCausalLM"], "num_hidden_layers": 64,
+        "hidden_size": 4096, "intermediate_size": 12288, "num_attention_heads": 32,
+        "num_key_value_heads": 4, "head_dim": 128, "vocab_size": 151936,
+        "max_position_embeddings": 262144, "torch_dtype": "bfloat16",
+        "full_attention_interval": 4, "layer_types": layer_types,
+    }
+    return hf.parse_config("vendor/hybrid-27b", config, None)
+
+
+def test_kv_cache_counts_only_the_layers_that_hold_one():
+    """Hybrid models cache in a minority of layers; charging all of them costs 4x here."""
+    info = hybrid_64_layer()
+    assert info.num_cache_layers == 16
+    assert info.cache_layers_source == "layer_types"
+
+    cache = sizing.kv_cache_bytes(info, context=262144, concurrency=4)
+    all_layers = 2 * 64 * 4 * 128 * 2 * 262144 * 4
+    assert cache == all_layers // 4
+
+
+def test_plain_transformer_still_charges_every_layer():
+    info = llama_8b()
+    assert info.cache_layers_source == "all_layers"
+    assert sizing.cache_layers(info) == info.num_layers
+
+
+def test_full_attention_interval_is_used_when_layer_types_is_absent():
+    config = {
+        "architectures": ["HybridForCausalLM"], "num_hidden_layers": 64,
+        "hidden_size": 4096, "num_attention_heads": 32, "num_key_value_heads": 4,
+        "head_dim": 128, "max_position_embeddings": 8192, "full_attention_interval": 4,
+    }
+    info = hf.parse_config("vendor/hybrid", config, None)
+    assert info.num_cache_layers == 16
+    assert info.cache_layers_source == "full_attention_interval"
+
+
+def test_non_caching_layers_are_charged_a_fixed_recurrent_state():
+    info = hybrid_64_layer()
+    state = sizing.recurrent_state_bytes(info, concurrency=4)
+    assert state == 48 * 4 * 128 * 128 * 2 * 4
+    # Constant in context: that is the whole point of a linear-attention layer.
+    short = sizing.total_required_bytes(info, "bf16", 4096, 4, "vllm")
+    long = sizing.total_required_bytes(info, "bf16", 262144, 4, "vllm")
+    assert short["recurrent_state"] == long["recurrent_state"]
+
+
+def test_hybrid_model_fits_a_smaller_gpu_class_than_the_all_layers_formula():
+    """The expensive failure: overcounting layers steers the user to a bigger card."""
+    info = hybrid_64_layer()
+    breakdown = sizing.total_required_bytes(info, "int8", 262144, 4, "vllm")
+    naive_kv = 2 * 64 * 4 * 128 * 1.0 * 262144 * 4
+    assert breakdown["kv_cache"] < naive_kv / 3
+    assert breakdown["total"] < naive_kv
+
+
+def test_hybrid_model_is_recommended_a_smaller_gpu_configuration():
+    """The bug report's headline impact: the wrong layer count changes the GPU class."""
+    info = hybrid_64_layer()
+    corrected = sizing.viable_configs(info, "int8", 131072, 4, "vllm")
+    # The same model with no layer_types: every layer is charged, as the old code did.
+    naive = hf.parse_config(
+        "vendor/hybrid-27b",
+        {
+            "architectures": ["Qwen3NextForCausalLM"], "num_hidden_layers": 64,
+            "hidden_size": 4096, "intermediate_size": 12288, "num_attention_heads": 32,
+            "num_key_value_heads": 4, "head_dim": 128, "vocab_size": 151936,
+            "max_position_embeddings": 262144, "torch_dtype": "bfloat16",
+        },
+        None,
+    )
+    naive.param_count = info.param_count
+    overcounted = sizing.viable_configs(naive, "int8", 131072, 4, "vllm")
+
+    assert corrected, "the corrected sizing must find a configuration that fits"
+    assert corrected[0]["vram_bytes_total"] < overcounted[0]["vram_bytes_total"], (
+        corrected[0]["gpu_name"], overcounted[0]["gpu_name"])
+
+
+def test_layer_types_shorter_than_the_layer_count_is_not_trusted():
+    """A truncated list would under-count KV, and under-counting OOMs a billing GPU."""
+    config = {
+        "architectures": ["HybridForCausalLM"], "num_hidden_layers": 64,
+        "hidden_size": 4096, "num_attention_heads": 32, "num_key_value_heads": 4,
+        "head_dim": 128, "max_position_embeddings": 8192,
+        "layer_types": ["linear_attention", "full_attention"],
+    }
+    info = hf.parse_config("vendor/truncated", config, None)
+    assert info.num_cache_layers == 64
+    assert info.cache_layers_source == "all_layers"
+
+
+def test_a_fully_recurrent_model_caches_nowhere_and_says_so():
+    config = {
+        "architectures": ["MambaForCausalLM"], "num_hidden_layers": 24,
+        "hidden_size": 2048, "num_attention_heads": 16, "num_key_value_heads": 4,
+        "head_dim": 128, "max_position_embeddings": 8192,
+        "layer_types": ["mamba"] * 24,
+    }
+    info = hf.parse_config("vendor/mamba", config, None)
+    assert info.num_cache_layers == 0
+    # Zero is a read fact, not the unread fallback: the report must not claim otherwise.
+    assert info.cache_layers_source == "layer_types"
+    assert sizing.cache_layers(info) == 0
+    assert sizing.kv_cache_bytes(info, 131072, 8) == 0
+    assert sizing.recurrent_state_bytes(info, 8) > 0
+
+
+def test_ssm_and_rwkv_layer_names_are_recognised_as_non_caching():
+    for name in ("mamba", "mamba2", "rwkv6", "recurrent", "ssm", "conv", "linear_attention"):
+        config = {
+            "architectures": ["X"], "num_hidden_layers": 2, "hidden_size": 512,
+            "num_attention_heads": 8, "num_key_value_heads": 2, "head_dim": 64,
+            "max_position_embeddings": 4096,
+            "layer_types": [name, "full_attention"],
+        }
+        info = hf.parse_config("vendor/x", config, None)
+        assert info.num_cache_layers == 1, name
+
+
+def test_layer_type_matching_is_case_insensitive():
+    config = {
+        "architectures": ["X"], "num_hidden_layers": 4, "hidden_size": 512,
+        "num_attention_heads": 8, "num_key_value_heads": 2, "head_dim": 64,
+        "max_position_embeddings": 4096,
+        "layer_types": ["Mamba2", "Linear_Attention", "Full_Attention", "FULL_ATTENTION"],
+    }
+    info = hf.parse_config("vendor/x", config, None)
+    assert info.num_cache_layers == 2
+
+
+def test_sliding_window_layers_are_charged_as_caching():
+    """A windowed cache is still a cache; over-charging is the safe direction."""
+    config = {
+        "architectures": ["Gemma3ForCausalLM"], "num_hidden_layers": 4, "hidden_size": 512,
+        "num_attention_heads": 8, "num_key_value_heads": 2, "head_dim": 64,
+        "max_position_embeddings": 4096,
+        "layer_types": ["sliding_attention"] * 3 + ["full_attention"],
+    }
+    assert hf.parse_config("vendor/g", config, None).num_cache_layers == 4
+
+
+def test_full_attention_interval_rounds_up():
+    """An uneven stride leaves a partial block; charging it beats under-charging it."""
+    config = {
+        "architectures": ["HybridForCausalLM"], "num_hidden_layers": 62,
+        "hidden_size": 4096, "num_attention_heads": 32, "num_key_value_heads": 4,
+        "head_dim": 128, "max_position_embeddings": 8192, "full_attention_interval": 4,
+    }
+    assert hf.parse_config("vendor/h", config, None).num_cache_layers == 16

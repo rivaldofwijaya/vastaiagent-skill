@@ -847,3 +847,120 @@ def test_wait_for_server_keeps_polling_through_remote_disconnected():
     assert result["ok"] is True
     assert opener.calls == 3
     assert len(sleeps) == 2
+
+
+def llamacpp_plan():
+    return {
+        "label": "gguf-27b", "model": "vendor/Model-GGUF",
+        "geometry_model": "vendor/Base-27B", "hf_file": "Model-Q8_0.gguf",
+        "quantization": "int8", "stack": "llamacpp", "disk_gb": 60,
+        "gpu": {"min_vram_gb": 96, "tensor_parallel": 1},
+        "requirements": {"max_context": 65536, "concurrency": 4},
+        "server_args": [],
+        "estimates": {"decode_tok_s_per_stream": 20, "aggregate_tok_s": 60, "basis": "est"},
+    }
+
+
+def test_llamacpp_dry_run_end_to_end_emits_a_launchable_command(monkeypatch, capsys):
+    """The integration check that would have caught the vLLM flag on llama-server."""
+    paths.write_json_atomic(paths.plan_path("gguf-27b"), llamacpp_plan(), restrict=False)
+    write_offers_cache(label="gguf-27b")
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: StubClient())
+
+    exit_code = deploy.main(["--plan", "gguf-27b", "--offer", "111", "--dry-run"])
+    assert exit_code == 0
+    printed = capsys.readouterr().out
+    payload = json.loads(printed[printed.index("{"):])
+    onstart = payload["body"]["onstart"]
+
+    assert "/app/llama-server" in onstart
+    # No other stack's flags may appear: llama-server exits on an unrecognised argument.
+    for foreign in ("--gpu-memory-utilization", "--mem-fraction-static", "--max-model-len",
+                    "--tensor-parallel-size", "--served-model-name"):
+        assert foreign not in onstart
+    # -c is the total across slots, so each of the 4 slots gets the requested 65536.
+    assert "-c 262144" in onstart
+    assert "-np 4" in onstart
+    assert "vendor/Model-GGUF" in onstart
+    assert "Model-Q8_0.gguf" in onstart
+    # The base repository is a sizing source only; it must never be downloaded.
+    assert "vendor/Base-27B" not in onstart
+
+
+def test_deploy_refuses_a_plan_carrying_another_stacks_flag(monkeypatch, capsys):
+    broken = llamacpp_plan()
+    broken["server_args"] = ["--gpu-memory-utilization", "0.90"]
+    paths.write_json_atomic(paths.plan_path("gguf-27b"), broken, restrict=False)
+    write_offers_cache(label="gguf-27b")
+    client = StubClient()
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+
+    exit_code = deploy.main(["--plan", "gguf-27b", "--offer", "111", "--yes"])
+    assert exit_code == 1
+    assert client.created == []
+    assert "--gpu-memory-utilization" in capsys.readouterr().err
+
+
+def test_dry_run_reports_a_foreign_flag_cleanly_instead_of_a_traceback(monkeypatch, capsys):
+    """--dry-run is the gate the bug report credits; it must not crash on a bad plan."""
+    broken = llamacpp_plan()
+    broken["server_args"] = ["--gpu-memory-utilization", "0.90"]
+    paths.write_json_atomic(paths.plan_path("gguf-27b"), broken, restrict=False)
+    write_offers_cache(label="gguf-27b")
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: StubClient())
+
+    exit_code = deploy.main(["--plan", "gguf-27b", "--offer", "111", "--dry-run"])
+    assert exit_code == 1
+    assert "--gpu-memory-utilization" in capsys.readouterr().err
+
+
+def test_an_old_plan_carrying_the_vllm_flag_still_deploys_on_vllm(monkeypatch, capsys):
+    """Plans written before the fix have the flag stored; vLLM plans must keep working."""
+    old = plan()
+    assert old["server_args"] == ["--gpu-memory-utilization", "0.90"]
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), old, restrict=False)
+    write_offers_cache()
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: StubClient())
+
+    exit_code = deploy.main(["--plan", "llama31-8b-fp8", "--offer", "111", "--dry-run"])
+    assert exit_code == 0
+    printed = capsys.readouterr().out
+    onstart = json.loads(printed[printed.index("{"):])["body"]["onstart"]
+    assert "--gpu-memory-utilization 0.90" in onstart
+
+
+def test_llamacpp_dry_run_uses_a_plan_the_sizing_script_actually_wrote(monkeypatch, capsys):
+    """End-to-end from build_plan, so it also covers what size_model puts in server_args."""
+    import size_model
+    from fixtures import load as load_fixture
+    from vastlib import hf
+
+    geometry = hf.parse_config(
+        "meta-llama/Llama-3.1-8B-Instruct",
+        load_fixture("hf_llama31_8b_config.json"),
+        load_fixture("hf_safetensors_index.json"),
+    )
+    built = size_model.build_plan(geometry, {
+        "max_context": 16384, "concurrency": 4, "quantization": "int8",
+        "stack": "llamacpp", "serving_model": "vendor/Model-GGUF",
+        "hf_file": "Model-Q8_0.gguf",
+    })
+    built["label"] = "built-gguf"
+    paths.write_json_atomic(paths.plan_path("built-gguf"), built, restrict=False)
+    write_offers_cache(label="built-gguf")
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: StubClient())
+
+    assert deploy.main(["--plan", "built-gguf", "--offer", "111", "--dry-run"]) == 0
+    printed = capsys.readouterr().out
+    onstart = json.loads(printed[printed.index("{"):])["body"]["onstart"]
+
+    assert "/app/llama-server" in onstart
+    assert "--gpu-memory-utilization" not in onstart
+    assert "-c 65536" in onstart          # 16384 per sequence x 4 slots
+    assert "-hf vendor/Model-GGUF" in onstart
+    assert "--hf-file Model-Q8_0.gguf" in onstart

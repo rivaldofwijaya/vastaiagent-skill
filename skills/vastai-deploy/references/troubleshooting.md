@@ -8,8 +8,11 @@ The KV cache did not fit. Use the flag for the selected serving stack:
 
 1. **vLLM:** lower `--max-model-len`. KV cache is linear in context. Halving context halves it.
    If needed, lower the vLLM-only `--gpu-memory-utilization` from 0.90 to 0.85.
-2. **SGLang:** lower `--context-length`; `--gpu-memory-utilization` does not apply to SGLang.
-3. **llama.cpp:** lower `-c`; `--gpu-memory-utilization` does not apply to llama.cpp.
+2. **SGLang:** lower `--context-length`, or lower `--mem-fraction-static` from 0.90 to 0.85.
+   `--gpu-memory-utilization` is vLLM's spelling and SGLang rejects it.
+3. **llama.cpp:** lower `-c`. It has no memory-fraction knob, and it rejects both
+   `--gpu-memory-utilization` and `--mem-fraction-static`. Remember `-c` is the total across
+   `-np` slots, so the per-slot context is `-c / -np`.
 4. **Change quantization** where the stack supports it: vLLM and SGLang use
    `--quantization` for fp8 or int4-compatible weights. llama.cpp receives its quantized GGUF
    model through `-hf` and has no emitted `--quantization` flag.

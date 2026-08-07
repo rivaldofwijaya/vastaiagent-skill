@@ -14,27 +14,63 @@ from vastlib import console, hf, paths, sizing, stacks
 DEFAULT_CONTEXT_CAP = 32768
 
 
+def serving_is_gguf(geometry, requirements):
+    """Whether the artifact to be served is a GGUF repository rather than safetensors.
+
+    `serving_repo_is_gguf` is the authoritative answer when present: main() reads it live
+    from the served repository, which is the only way to know for a --serve-model target
+    that the sizing never touched. The rest are inferences from what the operator asked
+    for - a borrowed geometry (only a GGUF conversion gets there), a named .gguf file, or
+    a GGUF quantization.
+    """
+    if requirements.get("serving_repo_is_gguf") is not None:
+        return bool(requirements["serving_repo_is_gguf"])
+    return bool(
+        geometry.geometry_is_borrowed()
+        or requirements.get("hf_file")
+        or str(requirements.get("quantization", "")).startswith("gguf")
+    )
+
+
+def resolve_stack(geometry, requirements):
+    """The serving stack, with GGUF forced onto the only stack that can load it.
+
+    select_stack routes on the quantization name alone, so a Q8_0 conversion sized as
+    --quant int8 would otherwise be planned onto vLLM, which needs a config.json the GGUF
+    repository does not have - a boot failure on a paid instance, with the report
+    cheerfully listing the .gguf files one screen above it.
+    """
+    stack = requirements.get("stack") or stacks.select_stack(requirements)["stack"]
+    if serving_is_gguf(geometry, requirements) and stack != "llamacpp":
+        if requirements.get("stack"):
+            served = requirements.get("serving_model") or geometry.repo_id
+            if requirements.get("serving_repo_is_gguf"):
+                reason = "{} is a GGUF repository".format(served)
+            elif requirements.get("hf_file"):
+                reason = "--hf-file names a GGUF file to load"
+            else:
+                reason = "{} is a GGUF repository".format(served)
+            raise ValueError(
+                "{} and --stack {} cannot load GGUF weights. Only llama.cpp can. Re-run "
+                "with --stack llamacpp, or size a safetensors repository for {}.".format(
+                    reason, stack, stack)
+            )
+        stack = "llamacpp"
+    return stack
+
+
 def build_plan(geometry, requirements):
     quant = requirements.get("quantization", "bf16")
-    stack = requirements.get("stack") or stacks.select_stack(requirements)["stack"]
+    stack = resolve_stack(geometry, requirements)
     context = int(requirements.get("max_context") or min(
         geometry.max_position_embeddings, DEFAULT_CONTEXT_CAP))
     concurrency = int(requirements.get("concurrency", 4))
 
     configs = sizing.viable_configs(geometry, quant, context, concurrency, stack)
     if not configs:
-        kv_dtype_bytes = 1.0 if quant in ("fp8", "int8") else 2.0
-        weights = sizing.weights_bytes(geometry.param_count, quant)
-        cache = sizing.kv_cache_bytes(
-            geometry, context, concurrency, kv_dtype_bytes
+        breakdown = sizing.total_required_bytes(
+            geometry, quant, context, concurrency, stack, num_gpus=1
         )
-        overhead = sizing.overhead_bytes(geometry, concurrency, stack)
-        breakdown = {
-            "weights": weights,
-            "kv_cache": cache,
-            "overhead": overhead,
-            "total": weights + cache + overhead,
-        }
         raise ValueError(
             "no GPU configuration in the catalog fits {} at {} with {} tokens of context "
             "and concurrency {}: it needs {:.1f} GB. The binding constraint is context x "
@@ -55,8 +91,15 @@ def build_plan(geometry, requirements):
         geometry, quant, gpu, chosen["num_gpus"], concurrency
     )
 
+    # Two distinct roles, kept in two fields. "model" is the artifact the server is told to
+    # load; "geometry_model" is the repository the sizing arithmetic was read from. They are
+    # the same repository for a safetensors deployment, which is what made conflating them
+    # invisible - but a GGUF conversion carries no config.json, so its geometry comes from
+    # the base repository while the thing served is the GGUF repository.
+    serving_model = requirements.get("serving_model") or geometry.repo_id
     plan = {
-        "model": geometry.repo_id,
+        "model": serving_model,
+        "geometry_model": geometry.geometry_repo_id or geometry.repo_id,
         "quantization": quant,
         "stack": stack,
         "requirements": {
@@ -70,6 +113,7 @@ def build_plan(geometry, requirements):
         "memory": {
             "weights_gb": round(sizing.gb(breakdown["weights"]), 2),
             "kv_cache_gb": round(sizing.gb(breakdown["kv_cache"]), 2),
+            "recurrent_state_gb": round(sizing.gb(breakdown["recurrent_state"]), 2),
             "overhead_gb": round(
                 sizing.gb(breakdown["overhead"] * chosen["num_gpus"]), 2
             ),
@@ -91,6 +135,8 @@ def build_plan(geometry, requirements):
             "param_count": geometry.param_count,
             "param_count_source": geometry.param_count_source,
             "num_hidden_layers": geometry.num_layers,
+            "num_cache_layers": sizing.cache_layers(geometry),
+            "cache_layers_source": geometry.cache_layers_source,
             "hidden_size": geometry.hidden_size,
             "num_attention_heads": geometry.num_attention_heads,
             "num_key_value_heads": geometry.num_key_value_heads,
@@ -98,18 +144,23 @@ def build_plan(geometry, requirements):
             "max_position_embeddings": geometry.max_position_embeddings,
         },
     }
-    # Plan-level tuning args only. The full launch command line is assembled later by
-    # stacks.server_args(plan), which appends these verbatim.
-    plan["server_args"] = [
-        "--gpu-memory-utilization", "0.90",
-    ]
+    # server_args is for operator extras only, and stacks.server_args appends it verbatim to
+    # whichever server the plan names. Memory-headroom tuning is NOT stored here: it is
+    # spelled differently by each stack and is derived in stacks.TUNING_ARGS instead.
+    plan["server_args"] = []
+    if requirements.get("hf_file"):
+        plan["hf_file"] = requirements["hf_file"]
+    if requirements.get("mmproj_file"):
+        plan["mmproj_file"] = requirements["mmproj_file"]
+    if requirements.get("no_mmproj"):
+        plan["no_mmproj"] = True
     return plan
 
 
 def three_options(geometry, requirements):
     """Cheapest that fits, best value, and one with headroom."""
     quant = requirements.get("quantization", "bf16")
-    stack = requirements.get("stack") or stacks.select_stack(requirements)["stack"]
+    stack = resolve_stack(geometry, requirements)
     context = int(requirements.get("max_context") or min(
         geometry.max_position_embeddings, DEFAULT_CONTEXT_CAP))
     concurrency = int(requirements.get("concurrency", 4))
@@ -157,11 +208,46 @@ def three_options(geometry, requirements):
     return options
 
 
-def render_report(geometry, options):
+def render_report(geometry, options, plan=None):
     lines = [console.heading("Sizing report: {}".format(geometry.repo_id))]
+    served = (plan or {}).get("model")
+    if served and served != geometry.repo_id:
+        # --serve-model was used. The whole report below describes a different repository
+        # from the one that will be launched, and that must not be discoverable only by
+        # reading the plan JSON.
+        lines.append(
+            "SERVING A DIFFERENT REPOSITORY: every number below is measured from {}, but "
+            "the plan launches {}. That repository was checked to exist and to match the "
+            "chosen stack; its weights were NOT verified against this geometry, so confirm "
+            "it is a conversion of the same model.".format(geometry.repo_id, served))
+    if geometry.geometry_is_borrowed():
+        lines.append(
+            "{} ships no config.json. Geometry read from its base repository {}; the GGUF "
+            "repository above is what gets served.".format(
+                geometry.repo_id, geometry.geometry_repo_id))
+        if geometry.gguf_files:
+            lines.append("  servable GGUF files    = {}".format(
+                ", ".join(geometry.gguf_files)))
+            if len(geometry.gguf_files) > 1:
+                lines.append(
+                    "  more than one file: name the one to load with --hf-file, or "
+                    "llama.cpp picks Q4_K_M and otherwise the first file in the repository.")
+        if geometry.mmproj_files:
+            lines.append("  mmproj projectors      = {}  (pulled automatically by -hf; "
+                         "--no-mmproj opts out)".format(", ".join(geometry.mmproj_files)))
     lines.append("Geometry read from the repository's config.json (not recalled):")
     lines.append("  architecture           = {}".format(geometry.architecture))
     lines.append("  num_hidden_layers      = {}".format(geometry.num_layers))
+    cache_layer_count = sizing.cache_layers(geometry)
+    if geometry.cache_layers_source == "all_layers":
+        lines.append("  layers holding KV      = {}  (config.json declares no layer_types; "
+                     "every layer assumed to cache)".format(cache_layer_count))
+    else:
+        lines.append("  layers holding KV      = {} of {}  (source: {}; the other {} keep a "
+                     "fixed-size recurrent state)".format(
+                         cache_layer_count, geometry.num_layers,
+                         geometry.cache_layers_source,
+                         geometry.num_layers - cache_layer_count))
     lines.append("  hidden_size            = {}".format(geometry.hidden_size))
     lines.append("  num_attention_heads    = {}".format(geometry.num_attention_heads))
     lines.append("  num_key_value_heads    = {}  (GQA ratio {}:1)".format(
@@ -180,9 +266,15 @@ def render_report(geometry, options):
     lines.append("\nMemory (bytes -> GB, 10^9):")
     lines.append("  weights   = params x bytes_per_param      = {:.2f} GB".format(
         sizing.gb(breakdown["weights"])))
-    lines.append("  kv_cache  = 2 x layers x kv_heads x head_dim x {:.0f}B x ctx x conc "
-                 "= {:.2f} GB".format(breakdown["kv_dtype_bytes"],
-                                      sizing.gb(breakdown["kv_cache"])))
+    lines.append("  kv_cache  = 2 x {} caching layers x kv_heads x head_dim x {:.0f}B x ctx "
+                 "x conc = {:.2f} GB".format(breakdown["cache_layers"],
+                                             breakdown["kv_dtype_bytes"],
+                                             sizing.gb(breakdown["kv_cache"])))
+    if breakdown["recurrent_state"]:
+        lines.append("  recurrent = {} non-caching layers x kv_heads x head_dim^2 x conc "
+                     "= {:.2f} GB".format(
+                         geometry.num_layers - breakdown["cache_layers"],
+                         sizing.gb(breakdown["recurrent_state"])))
     num_gpus = options[0]["config"]["num_gpus"]
     gpu_noun = "GPU" if num_gpus == 1 else "GPUs"
     lines.append("  overhead  = per-GPU allowance x {} {}          = {:.2f} GB".format(
@@ -231,6 +323,16 @@ def main(argv=None):
     parser.add_argument("--ttft-ms", type=int, default=None)
     parser.add_argument("--interruptible", action="store_true")
     parser.add_argument("--stack", default=None, choices=list(stacks.STACKS))
+    parser.add_argument("--serve-model", default=None,
+                        help="repo to serve when it differs from the repo sized against, "
+                             "e.g. a GGUF conversion of --model")
+    parser.add_argument("--hf-file", default=None,
+                        help="llama.cpp only: the .gguf file to load from a multi-quant repo")
+    parser.add_argument("--mmproj-file", default=None,
+                        help="llama.cpp only: the mmproj projector to load when the repo "
+                             "ships more than one")
+    parser.add_argument("--no-mmproj", action="store_true",
+                        help="llama.cpp only: do not pull the repo's multimodal projector")
     parser.add_argument("--label", default=None, help="name for the plan file")
     parser.add_argument("--hf-token", default=None)
     parser.add_argument("--json", action="store_true")
@@ -238,12 +340,30 @@ def main(argv=None):
 
     import os
 
+    if options_ns.mmproj_file and options_ns.no_mmproj:
+        console.error(
+            "--mmproj-file and --no-mmproj contradict each other: one names a projector to "
+            "load, the other disables projectors. Pass at most one.")
+        return 1
+
     token = options_ns.hf_token or os.environ.get("HF_TOKEN")
     try:
         geometry = hf.fetch_geometry(options_ns.model, token=token)
     except hf.ModelInfoError as exc:
         console.error(str(exc))
         return 1
+
+    # --serve-model points at a repository the sizing never read. Check it now: a typo, or
+    # a GGUF repository heading for vLLM, otherwise surfaces only once an instance is
+    # running and billing.
+    serving_repo_is_gguf = None
+    if options_ns.serve_model and options_ns.serve_model != options_ns.model:
+        try:
+            probe = hf.probe_serving_repo(options_ns.serve_model, token=token)
+        except hf.ModelInfoError as exc:
+            console.error("--serve-model {}: {}".format(options_ns.serve_model, exc))
+            return 1
+        serving_repo_is_gguf = probe["is_gguf"]
 
     requirements = {
         "max_context": options_ns.context,
@@ -254,6 +374,11 @@ def main(argv=None):
         "budget_usd_hr": options_ns.budget_usd_hr,
         "ttft_ms_target": options_ns.ttft_ms,
         "interruptible": options_ns.interruptible,
+        "serving_model": options_ns.serve_model,
+        "serving_repo_is_gguf": serving_repo_is_gguf,
+        "hf_file": options_ns.hf_file,
+        "mmproj_file": options_ns.mmproj_file,
+        "no_mmproj": options_ns.no_mmproj,
     }
 
     try:
@@ -272,7 +397,7 @@ def main(argv=None):
     if options_ns.json:
         console.emit(json.dumps(plan, indent=2, ensure_ascii=False))
     else:
-        console.emit(render_report(geometry, options))
+        console.emit(render_report(geometry, options, plan))
     console.emit("\nDeploy plan written to: {}".format(target))
     return 0
 

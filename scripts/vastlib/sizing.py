@@ -159,18 +159,55 @@ def weights_bytes(param_count, quant):
     return int(param_count * BYTES_PER_PARAM[quant])
 
 
+def cache_layers(geometry):
+    """Layers that hold a growing KV cache; num_layers when the config does not say.
+
+    None means undetermined and falls back to every layer. Zero is a real answer - a fully
+    recurrent model caches nowhere - so it must not be confused with the fallback.
+    """
+    count = getattr(geometry, "num_cache_layers", None)
+    if count is None:
+        return geometry.num_layers
+    return max(0, min(int(count), geometry.num_layers))
+
+
 def kv_cache_bytes(geometry, context, concurrency, kv_dtype_bytes=2.0):
-    """2 (K and V) * layers * kv_heads * head_dim * dtype * context * concurrency.
+    """2 (K and V) * caching_layers * kv_heads * head_dim * dtype * context * concurrency.
 
     Reads num_key_value_heads, so GQA and MLA models are not overestimated as MHA.
+
+    Multiplies by the number of layers that actually hold a KV cache, not by every layer.
+    Hybrid architectures interleave linear-attention or SSM layers whose state is a fixed
+    size per sequence; counting those as full attention overestimates a long-context plan
+    several-fold and steers the recommendation into a more expensive GPU class. The count
+    comes from the model's own `layer_types`, and geometry.cache_layers_source records
+    whether that was read or assumed. See recurrent_state_bytes for the other half.
     """
     return int(
         2
-        * geometry.num_layers
+        * cache_layers(geometry)
         * geometry.num_key_value_heads
         * geometry.head_dim
         * kv_dtype_bytes
         * context
+        * concurrency
+    )
+
+
+def recurrent_state_bytes(geometry, concurrency, state_dtype_bytes=2.0):
+    """Fixed per-sequence state held by the layers that do not keep a KV cache.
+
+    A linear-attention or SSM layer carries a head_dim x head_dim matrix per KV head that
+    does not grow with context. Approximated, and small either way: it is included so a
+    hybrid model's non-attention layers are charged something rather than nothing.
+    """
+    linear_layers = max(geometry.num_layers - cache_layers(geometry), 0)
+    return int(
+        linear_layers
+        * geometry.num_key_value_heads
+        * geometry.head_dim
+        * geometry.head_dim
+        * state_dtype_bytes
         * concurrency
     )
 
@@ -192,13 +229,17 @@ def total_required_bytes(geometry, quant, context, concurrency, stack, num_gpus=
     kv_dtype_bytes = 1.0 if quant in ("fp8", "int8") else 2.0
     weights = weights_bytes(geometry.param_count, quant)
     cache = kv_cache_bytes(geometry, context, concurrency, kv_dtype_bytes)
+    recurrent = recurrent_state_bytes(geometry, concurrency, kv_dtype_bytes)
     overhead = overhead_bytes(geometry, concurrency, stack)
     return {
         "weights": weights,
         "kv_cache": cache,
+        "recurrent_state": recurrent,
         "overhead": overhead,
-        "total": weights + cache + overhead * num_gpus,
+        "total": weights + cache + recurrent + overhead * num_gpus,
         "kv_dtype_bytes": kv_dtype_bytes,
+        "cache_layers": cache_layers(geometry),
+        "cache_layers_source": getattr(geometry, "cache_layers_source", "all_layers"),
     }
 
 

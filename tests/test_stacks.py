@@ -51,15 +51,94 @@ def test_plan_server_args_are_appended_verbatim():
 def test_sglang_args_use_its_own_flag_names():
     args = stacks.server_args(plan(stack="sglang"))
     assert "--context-length" in args
-    assert args[args.index("--tp") + 1] == "1"
+    # Spelled in full: "--tp" resolves only through argparse prefix matching upstream.
+    assert args[args.index("--tensor-parallel-size") + 1] == "1"
+    assert "--tp" not in args
     assert "--max-model-len" not in args
 
 
 def test_llamacpp_args_use_its_own_flag_names():
     args = stacks.server_args(plan(stack="llamacpp"))
-    assert args[args.index("-c") + 1] == "32768"
     assert args[args.index("-np") + 1] == "8"
     assert "-ngl" in args
+    assert "-hf" in args
+
+
+def test_llamacpp_ctx_size_is_the_total_across_slots_not_per_slot():
+    """llama.cpp divides -c across -np slots; the plan's max_context is per sequence."""
+    args = stacks.server_args(plan(stack="llamacpp"))
+    assert args[args.index("-c") + 1] == str(32768 * 8)
+
+
+def test_per_sequence_context_is_the_same_for_every_stack():
+    """The same plan must buy every slot the same context regardless of stack."""
+    per_sequence = {}
+    for stack, flag in (("vllm", "--max-model-len"), ("sglang", "--context-length")):
+        args = stacks.server_args(plan(stack=stack))
+        per_sequence[stack] = int(args[args.index(flag) + 1])
+    llamacpp = stacks.server_args(plan(stack="llamacpp"))
+    slots = int(llamacpp[llamacpp.index("-np") + 1])
+    per_sequence["llamacpp"] = int(llamacpp[llamacpp.index("-c") + 1]) // slots
+    assert len(set(per_sequence.values())) == 1, per_sequence
+
+
+def test_llamacpp_serves_a_named_gguf_file_when_the_plan_picks_one():
+    args = stacks.server_args(plan(stack="llamacpp", hf_file="model-Q8_0.gguf"))
+    assert args[args.index("--hf-file") + 1] == "model-Q8_0.gguf"
+
+
+def test_llamacpp_omits_hf_file_when_the_plan_does_not_name_one():
+    assert "--hf-file" not in stacks.server_args(plan(stack="llamacpp"))
+
+
+def test_llamacpp_can_opt_out_of_the_multimodal_projector():
+    assert "--no-mmproj" in stacks.server_args(plan(stack="llamacpp", no_mmproj=True))
+    assert "--no-mmproj" not in stacks.server_args(plan(stack="llamacpp"))
+
+
+def test_llamacpp_serves_the_plans_model_not_its_geometry_source():
+    """plan["model"] is the artifact to serve; geometry_model is only a sizing source."""
+    args = stacks.server_args(plan(
+        stack="llamacpp",
+        model="somebody/Model-GGUF",
+        geometry_model="original/Model",
+    ))
+    assert args[args.index("-hf") + 1] == "somebody/Model-GGUF"
+    assert "original/Model" not in args
+
+
+def test_memory_tuning_flag_is_spelled_per_stack_and_never_leaks():
+    """A vLLM-only flag reaching llama-server crash-loops a billing container."""
+    vllm = stacks.server_args(plan(stack="vllm"))
+    assert vllm[vllm.index("--gpu-memory-utilization") + 1] == "0.90"
+
+    sglang = stacks.server_args(plan(stack="sglang"))
+    assert sglang[sglang.index("--mem-fraction-static") + 1] == "0.90"
+    assert "--gpu-memory-utilization" not in sglang
+
+    llamacpp = stacks.server_args(plan(stack="llamacpp"))
+    assert "--gpu-memory-utilization" not in llamacpp
+    assert "--mem-fraction-static" not in llamacpp
+
+
+def test_foreign_flag_in_plan_server_args_is_rejected_before_deploying():
+    with pytest.raises(ValueError) as excinfo:
+        stacks.server_args(plan(stack="llamacpp",
+                                server_args=["--gpu-memory-utilization", "0.90"]))
+    message = str(excinfo.value)
+    assert "--gpu-memory-utilization" in message
+    assert "llama-server" in message
+
+
+def test_foreign_flag_check_accepts_equals_form():
+    with pytest.raises(ValueError):
+        stacks.server_args(plan(stack="llamacpp",
+                                server_args=["--max-model-len=32768"]))
+
+
+def test_validate_plan_allows_a_stacks_own_extra_flags():
+    stacks.validate_plan(plan(stack="llamacpp", server_args=["-fa", "on"]))
+    stacks.validate_plan(plan(stack="vllm", server_args=["--swap-space", "4"]))
 
 
 def test_env_flags_are_docker_flag_format():
@@ -124,3 +203,97 @@ def test_select_stack_prefers_llamacpp_for_gguf():
 def test_select_stack_defaults_to_vllm():
     choice = stacks.select_stack({"concurrency": 4, "prompt_completion_ratio": 3})
     assert choice["stack"] == "vllm"
+
+
+def test_llamacpp_offloads_every_layer():
+    args = stacks.server_args(plan(stack="llamacpp"))
+    assert args[args.index("-ngl") + 1] == "999"
+
+
+def test_llamacpp_advertises_the_plan_model_over_the_api():
+    """verify_endpoint matches plan["model"] against /v1/models; without an alias it fails."""
+    args = stacks.server_args(plan(stack="llamacpp", model="vendor/Model-GGUF"))
+    assert args[args.index("--alias") + 1] == "vendor/Model-GGUF"
+
+
+def test_llamacpp_flags_are_rejected_in_a_vllm_plan():
+    """The symmetric case: llama.cpp flags reaching vLLM crash it just as hard."""
+    for flag in ("-ngl", "-np", "-c", "--hf-file", "--ctx-size"):
+        with pytest.raises(ValueError) as excinfo:
+            stacks.server_args(plan(stack="vllm", server_args=[flag, "1"]))
+        assert flag in str(excinfo.value)
+
+
+def test_llamacpp_flags_are_rejected_in_an_sglang_plan():
+    for flag in ("-ngl", "-np", "--hf-file"):
+        with pytest.raises(ValueError):
+            stacks.server_args(plan(stack="sglang", server_args=[flag, "1"]))
+
+
+def test_sglang_flags_are_rejected_in_a_llamacpp_plan():
+    for flag in ("--mem-fraction-static", "--context-length", "--model-path", "--tp"):
+        with pytest.raises(ValueError):
+            stacks.server_args(plan(stack="llamacpp", server_args=[flag, "1"]))
+
+
+def test_foreign_flag_is_caught_anywhere_in_the_list_not_just_first():
+    with pytest.raises(ValueError) as excinfo:
+        stacks.server_args(plan(
+            stack="llamacpp",
+            server_args=["-fa", "on", "--gpu-memory-utilization", "0.90"]))
+    assert "--gpu-memory-utilization" in str(excinfo.value)
+
+
+def test_kv_unified_is_rejected_because_it_breaks_the_context_arithmetic():
+    """-c is multiplied by the slot count; a unified buffer is not divided by it."""
+    with pytest.raises(ValueError) as excinfo:
+        stacks.server_args(plan(stack="llamacpp", server_args=["--kv-unified"]))
+    message = str(excinfo.value)
+    assert "--kv-unified" in message
+    assert "sized" in message
+
+
+def test_vllm_int8_uses_a_quantization_name_vllm_actually_accepts():
+    """vLLM validates --quantization against a fixed list; a bare "int8" exits at boot."""
+    args = stacks.server_args(plan(stack="vllm", quantization="int8"))
+    assert args[args.index("--quantization") + 1] == "int8_per_channel_weight_only"
+
+
+def test_sglang_omits_quantization_for_int8_rather_than_inventing_a_name():
+    args = stacks.server_args(plan(stack="sglang", quantization="int8"))
+    assert "--quantization" not in args
+
+
+def test_awq_and_gptq_keep_their_short_names():
+    for quant, expected in (("awq-int4", "awq"), ("gptq-int4", "gptq")):
+        args = stacks.server_args(plan(stack="vllm", quantization=quant))
+        assert args[args.index("--quantization") + 1] == expected
+
+
+def test_llamacpp_never_receives_a_quantization_flag():
+    """The GGUF file already is the quantization."""
+    for quant in ("int8", "fp8", "awq-int4", "gguf-q4_k_m"):
+        assert "--quantization" not in stacks.server_args(
+            plan(stack="llamacpp", quantization=quant))
+
+
+def test_mmproj_file_is_passed_as_a_resolvable_url():
+    args = stacks.server_args(plan(
+        stack="llamacpp", model="vendor/Model-GGUF", mmproj_file="mmproj-F16.gguf"))
+    url = args[args.index("--mmproj-url") + 1]
+    assert url == "https://huggingface.co/vendor/Model-GGUF/resolve/main/mmproj-F16.gguf"
+
+
+def test_no_mmproj_wins_over_a_named_projector():
+    args = stacks.server_args(plan(
+        stack="llamacpp", mmproj_file="mmproj-F16.gguf", no_mmproj=True))
+    assert "--no-mmproj" in args
+    assert "--mmproj-url" not in args
+
+
+def test_plan_without_a_model_is_rejected_before_deploying():
+    broken = plan()
+    del broken["model"]
+    with pytest.raises(ValueError) as excinfo:
+        stacks.validate_plan(broken)
+    assert "model" in str(excinfo.value)

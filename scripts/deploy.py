@@ -677,6 +677,11 @@ def main(argv=None):
         console.error("no deploy plan found for {!r}; run size_model.py first".format(
             options.plan))
         return 1
+    try:
+        stacks.validate_plan(plan)
+    except ValueError as exc:
+        console.error(str(exc))
+        return 1
     label = options.label or plan.get("label") or "deployment"
     hf_token = os.environ.get("HF_TOKEN")
     generated_key = generate_api_key()

@@ -34,7 +34,7 @@ def test_plan_matches_the_documented_schema():
         "disk_gb", "server_args", "estimates",
     }
     assert set(plan["memory"]) == {
-        "weights_gb", "kv_cache_gb", "overhead_gb", "total_required_gb"
+        "weights_gb", "kv_cache_gb", "recurrent_state_gb", "overhead_gb", "total_required_gb"
     }
     assert set(plan["gpu"]) >= {"min_vram_gb", "tensor_parallel", "candidates"}
     assert set(plan["estimates"]) == {"decode_tok_s_per_stream", "aggregate_tok_s", "basis"}
@@ -44,8 +44,8 @@ def test_plan_memory_numbers_are_gb_and_consistent():
     plan = size_model.build_plan(geometry(), requirements())
     memory = plan["memory"]
     assert abs(
-        memory["weights_gb"] + memory["kv_cache_gb"] + memory["overhead_gb"]
-        - memory["total_required_gb"]
+        memory["weights_gb"] + memory["kv_cache_gb"] + memory["recurrent_state_gb"]
+        + memory["overhead_gb"] - memory["total_required_gb"]
     ) < 0.05
 
 
@@ -56,8 +56,8 @@ def test_plan_memory_numbers_reconcile_for_a_multi_gpu_plan():
     assert plan["gpu"]["tensor_parallel"] == 2
     memory = plan["memory"]
     assert abs(
-        memory["weights_gb"] + memory["kv_cache_gb"] + memory["overhead_gb"]
-        - memory["total_required_gb"]
+        memory["weights_gb"] + memory["kv_cache_gb"] + memory["recurrent_state_gb"]
+        + memory["overhead_gb"] - memory["total_required_gb"]
     ) < 0.05
 
 
@@ -163,3 +163,266 @@ def test_main_errors_when_nothing_fits(monkeypatch, capsys):
     output = capsys.readouterr()
     assert "no gpu configuration" in (output.out + output.err).lower()
     assert "context" in (output.out + output.err).lower()  # names the binding constraint
+
+
+def test_plan_stores_no_stack_specific_tuning_flag():
+    """A vLLM flag stored in the plan reaches every stack's launch command verbatim."""
+    for stack in ("vllm", "sglang", "llamacpp"):
+        plan = size_model.build_plan(geometry(), requirements(stack=stack))
+        assert plan["server_args"] == []
+
+
+def test_each_stack_gets_its_own_memory_tuning_flag():
+    from vastlib import stacks
+
+    assert "--gpu-memory-utilization" in stacks.server_args(
+        size_model.build_plan(geometry(), requirements(stack="vllm")))
+    assert "--mem-fraction-static" in stacks.server_args(
+        size_model.build_plan(geometry(), requirements(stack="sglang")))
+    llamacpp = stacks.server_args(
+        size_model.build_plan(geometry(), requirements(stack="llamacpp")))
+    assert "--gpu-memory-utilization" not in llamacpp
+
+
+def test_plan_separates_the_geometry_source_from_the_served_artifact():
+    plan = size_model.build_plan(
+        geometry(), requirements(serving_model="vendor/Model-GGUF", stack="llamacpp",
+                                 hf_file="Model-Q8_0.gguf"))
+    assert plan["model"] == "vendor/Model-GGUF"
+    assert plan["geometry_model"] == "meta-llama/Llama-3.1-8B-Instruct"
+    assert plan["hf_file"] == "Model-Q8_0.gguf"
+
+
+def test_plan_defaults_the_served_artifact_to_the_repo_that_was_sized():
+    plan = size_model.build_plan(geometry(), requirements())
+    assert plan["model"] == plan["geometry_model"] == "meta-llama/Llama-3.1-8B-Instruct"
+
+
+def test_report_states_how_many_layers_hold_a_kv_cache():
+    options = size_model.three_options(geometry(), requirements())
+    report = size_model.render_report(geometry(), options)
+    assert "layers holding KV" in report
+    # The assumption must be visible when the config does not declare layer_types.
+    assert "assumed" in report
+
+
+def borrowed_geometry():
+    """A GGUF repo sized against a different base repo, as fetch_geometry returns it."""
+    from dataclasses import replace
+
+    return replace(
+        geometry(),
+        repo_id="vendor/Model-GGUF",
+        geometry_repo_id="meta-llama/Llama-3.1-8B-Instruct",
+        gguf_files=("Model-Q4_K_M.gguf", "Model-Q8_0.gguf"),
+        mmproj_files=("mmproj-Model-F16.gguf",),
+    )
+
+
+def hybrid_geometry():
+    config = dict(load("hf_llama31_8b_config.json"))
+    config["layer_types"] = (["linear_attention"] * 3 + ["full_attention"]) * 8
+    return hf.parse_config("vendor/hybrid", config, None)
+
+
+def test_a_gguf_repo_is_never_planned_onto_a_stack_that_cannot_load_it():
+    """vLLM needs a config.json the GGUF repo does not have: a boot failure while billing."""
+    plan = size_model.build_plan(
+        borrowed_geometry(), requirements(stack=None, quantization="int8"))
+    assert plan["stack"] == "llamacpp"
+
+
+def test_asking_for_vllm_with_a_gguf_repo_is_refused_rather_than_silently_changed():
+    with pytest.raises(ValueError) as excinfo:
+        size_model.build_plan(
+            borrowed_geometry(), requirements(stack="vllm", quantization="int8"))
+    message = str(excinfo.value)
+    assert "GGUF" in message
+    assert "llamacpp" in message
+
+
+def test_naming_a_gguf_file_also_forces_the_llamacpp_stack():
+    plan = size_model.build_plan(
+        geometry(), requirements(stack=None, hf_file="Model-Q8_0.gguf"))
+    assert plan["stack"] == "llamacpp"
+
+
+def test_borrowed_geometry_is_recorded_as_the_sizing_source_not_the_served_repo():
+    plan = size_model.build_plan(borrowed_geometry(), requirements(stack="llamacpp"))
+    assert plan["model"] == "vendor/Model-GGUF"
+    assert plan["geometry_model"] == "meta-llama/Llama-3.1-8B-Instruct"
+
+
+def test_report_discloses_a_borrowed_geometry_and_lists_the_servable_files():
+    info = borrowed_geometry()
+    options = size_model.three_options(info, requirements(stack="llamacpp"))
+    report = size_model.render_report(info, options)
+    assert "no config.json" in report
+    assert "meta-llama/Llama-3.1-8B-Instruct" in report
+    assert "Model-Q8_0.gguf" in report
+    assert "--hf-file" in report          # more than one file: the operator must choose
+    assert "mmproj-Model-F16.gguf" in report
+
+
+def test_report_warns_loudly_when_serve_model_points_somewhere_unverified():
+    """--serve-model is never fetched, so the whole report describes another repository."""
+    info = geometry()
+    plan = size_model.build_plan(
+        info, requirements(stack="llamacpp", serving_model="vendor/Typo-GGUF"))
+    report = size_model.render_report(info, size_model.three_options(
+        info, requirements(stack="llamacpp")), plan)
+    assert "vendor/Typo-GGUF" in report
+    assert "DIFFERENT REPOSITORY" in report
+
+
+def test_report_shows_the_hybrid_layer_split_with_its_source():
+    info = hybrid_geometry()
+    options = size_model.three_options(info, requirements())
+    report = size_model.render_report(info, options)
+    assert "8 of 32" in report
+    assert "layer_types" in report
+    assert "24 keep a fixed-size recurrent state" in report
+    assert "recurrent =" in report
+
+
+def test_plan_records_the_layer_count_used_for_the_kv_formula():
+    plan = size_model.build_plan(hybrid_geometry(), requirements())
+    assert plan["geometry"]["num_cache_layers"] == 8
+    assert plan["geometry"]["num_hidden_layers"] == 32
+    assert plan["geometry"]["cache_layers_source"] == "layer_types"
+
+
+def stub_probe(monkeypatch, is_gguf=True):
+    monkeypatch.setattr(
+        size_model.hf, "probe_serving_repo",
+        lambda repo_id, **k: {
+            "repo_id": repo_id, "has_config": not is_gguf, "is_gguf": is_gguf,
+            "gguf_files": ("Model-Q8_0.gguf",) if is_gguf else (),
+            "mmproj_files": (),
+        })
+
+
+def test_cli_flags_reach_the_plan(monkeypatch, capsys):
+    monkeypatch.setattr(size_model.hf, "fetch_geometry", lambda *a, **k: geometry())
+    stub_probe(monkeypatch)
+    exit_code = size_model.main([
+        "--model", "meta-llama/Llama-3.1-8B-Instruct", "--quant", "int8",
+        "--context", "8192", "--concurrency", "4", "--stack", "llamacpp",
+        "--serve-model", "vendor/Model-GGUF",
+        "--hf-file", "Model-Q8_0.gguf",
+        "--mmproj-file", "mmproj-F16.gguf",
+        "--label", "cli-wiring",
+    ])
+    assert exit_code == 0
+    stored = json.loads(paths.plan_path("cli-wiring").read_text(encoding="utf-8"))
+    assert stored["model"] == "vendor/Model-GGUF"
+    assert stored["geometry_model"] == "meta-llama/Llama-3.1-8B-Instruct"
+    assert stored["hf_file"] == "Model-Q8_0.gguf"
+    assert stored["mmproj_file"] == "mmproj-F16.gguf"
+    assert "no_mmproj" not in stored
+
+
+def test_no_mmproj_cli_flag_reaches_the_plan(monkeypatch):
+    monkeypatch.setattr(size_model.hf, "fetch_geometry", lambda *a, **k: geometry())
+    size_model.main([
+        "--model", "x/y", "--quant", "int8", "--context", "8192",
+        "--stack", "llamacpp", "--no-mmproj", "--label", "no-mmproj",
+    ])
+    stored = json.loads(paths.plan_path("no-mmproj").read_text(encoding="utf-8"))
+    assert stored["no_mmproj"] is True
+
+
+def test_the_generated_plan_launches_cleanly_on_every_stack():
+    """Whatever build_plan writes must survive validate_plan for its own stack."""
+    from vastlib import stacks
+
+    for stack in stacks.STACKS:
+        plan = size_model.build_plan(geometry(), requirements(stack=stack))
+        stacks.validate_plan(plan)
+        assert stacks.server_args(plan)
+
+
+def test_serve_model_pointing_at_a_gguf_repo_forces_llamacpp(monkeypatch):
+    """The --serve-model door onto the same crash: a GGUF repo handed to vLLM."""
+    monkeypatch.setattr(size_model.hf, "fetch_geometry", lambda *a, **k: geometry())
+    stub_probe(monkeypatch, is_gguf=True)
+    assert size_model.main([
+        "--model", "meta-llama/Llama-3.1-8B-Instruct", "--quant", "int8",
+        "--context", "8192", "--serve-model", "vendor/Model-GGUF", "--label", "forced",
+    ]) == 0
+    stored = json.loads(paths.plan_path("forced").read_text(encoding="utf-8"))
+    assert stored["stack"] == "llamacpp"
+
+
+def test_serve_model_gguf_with_an_explicit_vllm_stack_is_refused(monkeypatch, capsys):
+    monkeypatch.setattr(size_model.hf, "fetch_geometry", lambda *a, **k: geometry())
+    stub_probe(monkeypatch, is_gguf=True)
+    exit_code = size_model.main([
+        "--model", "meta-llama/Llama-3.1-8B-Instruct", "--quant", "int8",
+        "--context", "8192", "--stack", "vllm",
+        "--serve-model", "vendor/Model-GGUF", "--label", "refused",
+    ])
+    assert exit_code == 1
+    error = capsys.readouterr().err
+    assert "vendor/Model-GGUF" in error
+    assert "llamacpp" in error
+
+
+def test_serve_model_pointing_at_safetensors_leaves_the_stack_alone(monkeypatch):
+    """A non-GGUF --serve-model target must not be dragged onto llama.cpp."""
+    monkeypatch.setattr(size_model.hf, "fetch_geometry", lambda *a, **k: geometry())
+    stub_probe(monkeypatch, is_gguf=False)
+    assert size_model.main([
+        "--model", "meta-llama/Llama-3.1-8B-Instruct", "--quant", "fp8",
+        "--context", "8192", "--serve-model", "vendor/Mirror", "--label", "mirror",
+    ]) == 0
+    stored = json.loads(paths.plan_path("mirror").read_text(encoding="utf-8"))
+    assert stored["stack"] == "vllm"
+
+
+def test_a_serve_model_typo_is_caught_before_any_plan_is_written(monkeypatch, capsys):
+    monkeypatch.setattr(size_model.hf, "fetch_geometry", lambda *a, **k: geometry())
+
+    def missing(repo_id, **kwargs):
+        raise size_model.hf.RepoNotFoundError("404 for {}".format(repo_id))
+
+    monkeypatch.setattr(size_model.hf, "probe_serving_repo", missing)
+    exit_code = size_model.main([
+        "--model", "meta-llama/Llama-3.1-8B-Instruct", "--quant", "fp8",
+        "--serve-model", "vendor/Typo", "--label", "typo",
+    ])
+    assert exit_code == 1
+    assert "vendor/Typo" in capsys.readouterr().err
+    assert not paths.plan_path("typo").exists()
+
+
+def test_contradictory_mmproj_flags_are_refused(monkeypatch, capsys):
+    monkeypatch.setattr(size_model.hf, "fetch_geometry", lambda *a, **k: geometry())
+    exit_code = size_model.main([
+        "--model", "x/y", "--stack", "llamacpp", "--quant", "int8",
+        "--mmproj-file", "mmproj-F16.gguf", "--no-mmproj", "--label", "conflict",
+    ])
+    assert exit_code == 1
+    assert "--no-mmproj" in capsys.readouterr().err
+
+
+def test_hf_file_with_a_non_llamacpp_stack_says_which_flag_caused_the_refusal():
+    """The repo is plain safetensors; blaming the repo would mislead."""
+    with pytest.raises(ValueError) as excinfo:
+        size_model.build_plan(
+            geometry(), requirements(stack="vllm", hf_file="Model-Q8_0.gguf"))
+    assert "--hf-file" in str(excinfo.value)
+
+
+def test_sizing_never_probes_a_serve_model_equal_to_the_sized_model(monkeypatch):
+    """No pointless request when --serve-model just repeats --model."""
+    monkeypatch.setattr(size_model.hf, "fetch_geometry", lambda *a, **k: geometry())
+    calls = []
+    monkeypatch.setattr(
+        size_model.hf, "probe_serving_repo",
+        lambda repo_id, **k: calls.append(repo_id) or {"is_gguf": False})
+    size_model.main([
+        "--model", "meta-llama/Llama-3.1-8B-Instruct", "--quant", "fp8",
+        "--serve-model", "meta-llama/Llama-3.1-8B-Instruct", "--label", "same",
+    ])
+    assert calls == []

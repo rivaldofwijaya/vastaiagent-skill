@@ -143,3 +143,224 @@ def test_missing_index_is_not_fatal():
 
     info = hf.fetch_geometry("x/y", token=None, opener=Opener())
     assert not info.param_source_is_index()
+
+
+class _RouteOpener:
+    """Serves canned JSON per URL substring; 404s anything unrouted."""
+
+    def __init__(self, routes):
+        self.routes = routes
+        self.seen = []
+
+    def open(self, request, timeout=None):
+        import io
+        import json as json_module
+        import urllib.error
+
+        url = request.get_full_url()
+        self.seen.append(url)
+        for fragment, body in self.routes.items():
+            if fragment in url:
+                return io.BytesIO(json_module.dumps(body).encode("utf-8"))
+        raise urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b""))
+
+
+def gguf_repo_api_payload():
+    return {
+        "cardData": {"base_model": "vendor/Base-27B"},
+        "siblings": [
+            {"rfilename": "README.md"},
+            {"rfilename": "Model-Q8_0.gguf"},
+            {"rfilename": "Model-Q4_K_M.gguf"},
+            {"rfilename": "mmproj-Model-F16.gguf"},
+        ],
+    }
+
+
+def test_gguf_only_repo_is_sized_against_the_base_repo_it_names():
+    opener = _RouteOpener({
+        "api/models/vendor/Model-GGUF": gguf_repo_api_payload(),
+        "vendor/Base-27B/resolve/main/config.json": load("hf_llama31_8b_config.json"),
+    })
+    info = hf.fetch_geometry("vendor/Model-GGUF", opener=opener)
+
+    # The repository to serve and the repository sized against are recorded separately.
+    assert info.repo_id == "vendor/Model-GGUF"
+    assert info.geometry_repo_id == "vendor/Base-27B"
+    assert info.geometry_is_borrowed()
+    assert info.num_layers == 32
+
+
+def test_gguf_only_repo_reports_its_servable_files_and_projectors():
+    opener = _RouteOpener({
+        "api/models/vendor/Model-GGUF": gguf_repo_api_payload(),
+        "vendor/Base-27B/resolve/main/config.json": load("hf_llama31_8b_config.json"),
+    })
+    info = hf.fetch_geometry("vendor/Model-GGUF", opener=opener)
+    assert info.gguf_files == ("Model-Q4_K_M.gguf", "Model-Q8_0.gguf")
+    assert info.mmproj_files == ("mmproj-Model-F16.gguf",)
+
+
+def test_gguf_repo_without_a_base_model_refuses_rather_than_guessing():
+    payload = gguf_repo_api_payload()
+    payload["cardData"] = {}
+    opener = _RouteOpener({"api/models/vendor/Model-GGUF": payload})
+    with pytest.raises(hf.UnsupportedArchitecture) as excinfo:
+        hf.fetch_geometry("vendor/Model-GGUF", opener=opener)
+    assert "--serve-model" in str(excinfo.value)
+
+
+def test_a_genuinely_missing_repo_still_reports_the_config_404():
+    opener = _RouteOpener({})
+    with pytest.raises(hf.ModelInfoError) as excinfo:
+        hf.fetch_geometry("nobody/nothing", opener=opener)
+    message = str(excinfo.value)
+    assert "config.json" in message
+    assert "repository id" in message
+
+
+def test_layer_types_are_read_from_the_config():
+    config = dict(load("hf_llama31_8b_config.json"))
+    config["layer_types"] = (
+        ["linear_attention"] * 3 + ["full_attention"]
+    ) * 8
+    info = hf.parse_config("vendor/hybrid", config, None)
+    assert info.num_cache_layers == 8
+    assert info.cache_layers_source == "layer_types"
+
+
+def test_unrecognised_layer_type_is_assumed_to_cache():
+    config = dict(load("hf_llama31_8b_config.json"))
+    config["num_hidden_layers"] = 4
+    config["layer_types"] = ["full_attention", "sliding_attention", "chunked", "whatever"]
+    info = hf.parse_config("vendor/unknown", config, None)
+    assert info.num_cache_layers == 4
+
+
+def test_a_transport_failure_is_not_reported_as_a_bad_repo_id():
+    """An HF outage must not tell the operator their repository id is wrong."""
+    import io
+    import urllib.error
+
+    class Opener:
+        def open(self, request, timeout=None):
+            url = request.get_full_url()
+            if "config.json" in url:
+                raise urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b""))
+            raise urllib.error.HTTPError(url, 503, "Service Unavailable", {}, io.BytesIO(b""))
+
+    with pytest.raises(hf.ModelInfoError) as excinfo:
+        hf.fetch_geometry("vendor/Model-GGUF", opener=Opener())
+    message = str(excinfo.value)
+    assert "503" in message
+    assert "Check the repository id" not in message
+
+
+def test_a_gated_base_repository_still_asks_for_a_token():
+    import io
+    import urllib.error
+
+    class Opener:
+        def open(self, request, timeout=None):
+            import json as json_module
+
+            url = request.get_full_url()
+            if "api/models" in url:
+                return io.BytesIO(
+                    json_module.dumps(gguf_repo_api_payload()).encode("utf-8"))
+            if "vendor/Base-27B" in url:
+                raise urllib.error.HTTPError(url, 403, "Forbidden", {}, io.BytesIO(b""))
+            raise urllib.error.HTTPError(url, 404, "Not Found", {}, io.BytesIO(b""))
+
+    with pytest.raises(hf.GatedModelError) as excinfo:
+        hf.fetch_geometry("vendor/Model-GGUF", opener=Opener())
+    assert "HF_TOKEN" in str(excinfo.value)
+
+
+def test_a_base_model_that_is_itself_gguf_only_stops_after_one_hop():
+    outer = gguf_repo_api_payload()
+    inner = {"cardData": {"base_model": "vendor/Third"},
+             "siblings": [{"rfilename": "Base.gguf"}]}
+    opener = _RouteOpener({
+        "api/models/vendor/Model-GGUF": outer,
+        "api/models/vendor/Base-27B": inner,
+    })
+    with pytest.raises(hf.UnsupportedArchitecture) as excinfo:
+        hf.fetch_geometry("vendor/Model-GGUF", opener=opener)
+    message = str(excinfo.value)
+    # Names both repositories, so the operator can see how it got there.
+    assert "vendor/Model-GGUF" in message
+    assert "vendor/Base-27B" in message
+    assert "api/models/vendor/Third" not in " ".join(opener.seen)
+
+
+def test_base_model_given_as_a_list_or_mapping_is_unwrapped():
+    for card_value in (["vendor/Base-27B"], {"repo": "vendor/Base-27B"}):
+        payload = gguf_repo_api_payload()
+        payload["cardData"] = {"base_model": card_value}
+        opener = _RouteOpener({
+            "api/models/vendor/Model-GGUF": payload,
+            "vendor/Base-27B/resolve/main/config.json": load("hf_llama31_8b_config.json"),
+        })
+        info = hf.fetch_geometry("vendor/Model-GGUF", opener=opener)
+        assert info.geometry_repo_id == "vendor/Base-27B", card_value
+
+
+def test_an_unusable_base_model_value_is_refused_not_turned_into_a_url():
+    payload = gguf_repo_api_payload()
+    payload["cardData"] = {"base_model": 12345}
+    opener = _RouteOpener({"api/models/vendor/Model-GGUF": payload})
+    with pytest.raises(hf.UnsupportedArchitecture):
+        hf.fetch_geometry("vendor/Model-GGUF", opener=opener)
+    assert not any("12345" in url for url in opener.seen)
+
+
+def test_uppercase_mmproj_filenames_are_not_offered_as_servable_weights():
+    payload = gguf_repo_api_payload()
+    payload["siblings"] = [
+        {"rfilename": "MMProj-Model-F16.gguf"}, {"rfilename": "Model-Q8_0.gguf"}]
+    opener = _RouteOpener({
+        "api/models/vendor/Model-GGUF": payload,
+        "vendor/Base-27B/resolve/main/config.json": load("hf_llama31_8b_config.json"),
+    })
+    info = hf.fetch_geometry("vendor/Model-GGUF", opener=opener)
+    assert info.gguf_files == ("Model-Q8_0.gguf",)
+    assert info.mmproj_files == ("MMProj-Model-F16.gguf",)
+
+
+def test_probe_serving_repo_identifies_a_gguf_distribution():
+    """The live check that stops a GGUF repo reaching vLLM; stubbed everywhere else."""
+    opener = _RouteOpener({"api/models/vendor/Model-GGUF": gguf_repo_api_payload()})
+    probe = hf.probe_serving_repo("vendor/Model-GGUF", opener=opener)
+    assert probe["is_gguf"] is True
+    assert probe["has_config"] is False
+    assert probe["gguf_files"] == ("Model-Q4_K_M.gguf", "Model-Q8_0.gguf")
+
+
+def test_probe_serving_repo_reports_safetensors_as_not_gguf():
+    opener = _RouteOpener({
+        "vendor/Mirror/resolve/main/config.json": load("hf_llama31_8b_config.json"),
+        "api/models/vendor/Mirror": {"siblings": [{"rfilename": "model.safetensors"}]},
+    })
+    probe = hf.probe_serving_repo("vendor/Mirror", opener=opener)
+    assert probe["is_gguf"] is False
+    assert probe["has_config"] is True
+
+
+def test_probe_serving_repo_raises_for_a_repository_that_does_not_exist():
+    with pytest.raises(hf.RepoNotFoundError):
+        hf.probe_serving_repo("nobody/nothing", opener=_RouteOpener({}))
+
+
+def test_the_first_base_model_listed_is_the_one_sized_against():
+    """A card listing several bases must resolve deterministically, not to the last."""
+    payload = gguf_repo_api_payload()
+    payload["cardData"] = {"base_model": ["vendor/Base-27B", "vendor/Other-Base"]}
+    opener = _RouteOpener({
+        "api/models/vendor/Model-GGUF": payload,
+        "vendor/Base-27B/resolve/main/config.json": load("hf_llama31_8b_config.json"),
+        "vendor/Other-Base/resolve/main/config.json": load("hf_llama31_8b_config.json"),
+    })
+    info = hf.fetch_geometry("vendor/Model-GGUF", opener=opener)
+    assert info.geometry_repo_id == "vendor/Base-27B"
+    assert not any("Other-Base" in url for url in opener.seen)

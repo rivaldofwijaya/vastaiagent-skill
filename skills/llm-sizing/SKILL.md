@@ -83,6 +83,34 @@ default is the native maximum capped at 32768), `--concurrency` (default `4`),
 supported quantization values are `fp32`, `bf16`, `fp16`, `fp8`, `int8`, `awq-int4`,
 `gptq-int4`, and `gguf-q4_k_m`.
 
+`--context` is **per sequence**, on every stack. Each of `--concurrency` slots gets that
+much. Do not divide it by the concurrency to compensate for anything.
+
+### GGUF models
+
+A GGUF repository ships no `config.json`, so it cannot be sized directly. Pass it to `--model`
+anyway: the script reads the `base_model` its model card names, sizes against that repository,
+and records both roles in the plan — `geometry_model` is what was measured, `model` is what
+gets served. The report says when it did this. If the card names no base model, the script
+refuses rather than guessing; size against the base repository explicitly with
+`--model <base-repo> --serve-model <gguf-repo>`.
+
+Add `--hf-file <name>` when the repository ships more than one `.gguf`, which is the common
+case: without it llama.cpp resolves to `Q4_K_M`, or to whichever file happens to come first.
+The report lists the servable files. `--mmproj-file <name>` picks a specific multimodal
+projector when the repository ships several, and `--no-mmproj` skips the projector that `-hf`
+otherwise pulls automatically. These flags apply to the llama.cpp path only.
+
+Only llama.cpp can load GGUF, so a GGUF plan is routed to `--stack llamacpp` automatically. If
+`--stack vllm` or `--stack sglang` was asked for with a GGUF repository, the script refuses
+rather than writing a plan that cannot boot.
+
+`--serve-model` names a repository the sizing never measured, so the script checks it live: it
+must exist, and if it is a GGUF distribution the plan is routed to llama.cpp (or refused, if a
+different stack was named). What is *not* checked is whether its weights are really a
+conversion of the model that was sized — the report says so in a banner, and confirming that
+is the operator's job.
+
 ## Step 3 — ground the recommended configuration in live prices
 
 ```
