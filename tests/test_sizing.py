@@ -393,3 +393,92 @@ def test_full_attention_interval_rounds_up():
         "head_dim": 128, "max_position_embeddings": 8192, "full_attention_interval": 4,
     }
     assert hf.parse_config("vendor/h", config, None).num_cache_layers == 16
+
+
+class _FakeGeometry:
+    """Minimal stand-in: download_gb reads only these three attributes."""
+
+    def __init__(self, param_count, file_sizes=()):
+        self.param_count = param_count
+        self.file_sizes = tuple(file_sizes)
+
+    def file_size(self, name):
+        for filename, size in self.file_sizes:
+            if filename == name:
+                return size
+        return None
+
+
+def test_image_download_allowance_is_separate_from_the_disk_allowance():
+    """The disk figure is padded so a pull cannot fill the volume. Billing a padded
+    number as transfer would overstate the bill in the same way excluding it
+    understated it."""
+    for stack in ("vllm", "sglang", "llamacpp"):
+        assert sizing.IMAGE_DOWNLOAD_GB[stack] < sizing.IMAGE_DISK_ALLOWANCE_GB[stack]
+
+
+def test_safetensors_download_is_weights_plus_the_image_allowance():
+    geometry = _FakeGeometry(param_count=8_000_000_000)
+    total, source = sizing.download_gb(geometry, "int8", "vllm")
+    # 8e9 params x 1 byte = 8.0 GB, plus the vLLM image allowance.
+    assert total == pytest.approx(8.0 + sizing.IMAGE_DOWNLOAD_GB["vllm"], rel=1e-6)
+    assert "weights_bytes(int8)" in source
+    assert "image allowance" in source
+
+
+def test_gguf_download_sums_only_the_selected_files():
+    """The reported session's repository held five quantizations. Charging all of them
+    would overstate the download several-fold."""
+    geometry = _FakeGeometry(param_count=27_000_000_000, file_sizes=(
+        ("Model-Q4_K_M.gguf", 16_000_000_000),
+        ("Model-Q8_0.gguf", 28_000_000_000),
+        ("mmproj-Model-F16.gguf", 600_000_000),
+    ))
+    total, source = sizing.download_gb(
+        geometry, "gguf-q4_k_m", "llamacpp",
+        hf_file="Model-Q4_K_M.gguf", mmproj_file="mmproj-Model-F16.gguf")
+    assert total == pytest.approx(
+        16.0 + 0.6 + sizing.IMAGE_DOWNLOAD_GB["llamacpp"], rel=1e-6)
+    assert source.startswith("hf file sizes")
+
+
+def test_no_mmproj_excludes_the_projector_from_the_download():
+    geometry = _FakeGeometry(param_count=27_000_000_000, file_sizes=(
+        ("Model-Q4_K_M.gguf", 16_000_000_000),
+        ("mmproj-Model-F16.gguf", 600_000_000),
+    ))
+    total, _ = sizing.download_gb(
+        geometry, "gguf-q4_k_m", "llamacpp",
+        hf_file="Model-Q4_K_M.gguf", mmproj_file="mmproj-Model-F16.gguf",
+        no_mmproj=True)
+    assert total == pytest.approx(16.0 + sizing.IMAGE_DOWNLOAD_GB["llamacpp"], rel=1e-6)
+
+
+def test_gguf_without_a_named_file_falls_back_and_says_so():
+    """-hf with no --hf-file resolves server-side to Q4_K_M or the first file; we do not
+    know which, so we must not claim a file's size as if we did."""
+    geometry = _FakeGeometry(param_count=27_000_000_000, file_sizes=(
+        ("Model-Q4_K_M.gguf", 16_000_000_000),
+    ))
+    total, source = sizing.download_gb(geometry, "gguf-q4_k_m", "llamacpp")
+    assert "weights_bytes(gguf-q4_k_m)" in source
+    assert "no --hf-file named" in source
+    assert total > sizing.IMAGE_DOWNLOAD_GB["llamacpp"]
+
+
+def test_a_missing_hf_size_falls_back_rather_than_charging_zero():
+    """A gated or failed size lookup must not fail sizing, and must not report free
+    transfer."""
+    geometry = _FakeGeometry(param_count=27_000_000_000, file_sizes=())
+    total, source = sizing.download_gb(
+        geometry, "gguf-q4_k_m", "llamacpp", hf_file="Model-Q4_K_M.gguf")
+    assert "weights_bytes(gguf-q4_k_m)" in source
+    assert total == pytest.approx(
+        sizing.gb(sizing.weights_bytes(27_000_000_000, "gguf-q4_k_m"))
+        + sizing.IMAGE_DOWNLOAD_GB["llamacpp"], rel=1e-6)
+
+
+def test_an_unknown_stack_uses_the_default_image_allowance():
+    geometry = _FakeGeometry(param_count=1_000_000_000)
+    total, _ = sizing.download_gb(geometry, "bf16", "not-a-stack")
+    assert total == pytest.approx(2.0 + sizing.DEFAULT_IMAGE_DOWNLOAD_GB, rel=1e-6)

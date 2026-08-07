@@ -325,3 +325,56 @@ def recommended_disk_gb(param_count, quant, stack="vllm"):
     weights_gb = gb(weights_bytes(param_count, quant))
     image_gb = IMAGE_DISK_ALLOWANCE_GB.get(stack, DEFAULT_IMAGE_DISK_ALLOWANCE_GB)
     return int(max(30, weights_gb * 2 + 20 + image_gb))
+
+
+# Billed transfer volume for a container image pull, per serving stack. Deliberately
+# SEPARATE from IMAGE_DISK_ALLOWANCE_GB above: that one is a disk allowance, padded so a
+# pull cannot run the volume out of space. Reusing a padded figure as a billed transfer
+# volume would overstate the bill. These are compressed-layer approximations for the
+# images pinned in stacks.IMAGES; revisit them if those pins change.
+IMAGE_DOWNLOAD_GB = {
+    "vllm": 8,
+    "sglang": 8,
+    "llamacpp": 2,
+}
+DEFAULT_IMAGE_DOWNLOAD_GB = IMAGE_DOWNLOAD_GB["vllm"]
+
+
+def download_gb(geometry, quant, stack, hf_file=None, mmproj_file=None, no_mmproj=False):
+    """Estimated one-off inbound transfer for a deployment: (gb, source_string).
+
+    This is an ESTIMATE and its source string is what makes that auditable, in the same
+    style as geometry.param_count_source. Two bases exist:
+
+      "hf file sizes"  - the real byte sizes of the exact .gguf files this plan will load,
+                         read from the repository's blob listing. Only reachable when the
+                         file is named, because -hf alone resolves server-side and we do
+                         not know which file it would pick.
+      "weights_bytes"  - params x bytes-per-param, the same arithmetic sizing already
+                         does for VRAM. Used for safetensors stacks, and as the fallback
+                         whenever a size lookup was gated, failed, or returned nothing.
+
+    Never raises: a failed size lookup must not fail sizing. Egress is deliberately not
+    estimated - inference response volume is unknowable at plan time.
+    """
+    image_gb = IMAGE_DOWNLOAD_GB.get(stack, DEFAULT_IMAGE_DOWNLOAD_GB)
+    image_note = "{} GB {} image allowance".format(image_gb, stack)
+
+    weights_source = "weights_bytes({})".format(quant)
+    if stack == "llamacpp" and not hf_file:
+        weights_gb = gb(weights_bytes(geometry.param_count, quant))
+        source = "{} + {} (no --hf-file named)".format(weights_source, image_note)
+        return round(weights_gb + image_gb, 2), source
+
+    if stack == "llamacpp":
+        wanted = [hf_file]
+        if mmproj_file and not no_mmproj:
+            wanted.append(mmproj_file)
+        sizes = [geometry.file_size(name) for name in wanted]
+        if all(size is not None for size in sizes):
+            files_gb = gb(sum(sizes))
+            return (round(files_gb + image_gb, 2),
+                    "hf file sizes + {}".format(image_note))
+
+    weights_gb = gb(weights_bytes(geometry.param_count, quant))
+    return round(weights_gb + image_gb, 2), "{} + {}".format(weights_source, image_note)
