@@ -198,3 +198,9 @@ def test_gpu_catalog_reference_contains_no_prices():
     text = read_text(SKILLS_DIR / "llm-sizing" / "references" / "gpu-catalog.md")
     assert "$" not in text
     assert "/hr" not in text
+
+
+def test_deploy_skill_passes_the_all_in_projection_to_preflight():
+    text = (SKILLS_DIR / "vastai-deploy" / "SKILL.md").read_text(encoding="utf-8")
+    assert "--projected-transfer-usd" in text
+    assert "transfer_usd_once" in text

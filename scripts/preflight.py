@@ -159,12 +159,28 @@ def spendable_balance(user):
     return None, None
 
 
-def check_balance(user, projected_usd):
+def _projection_detail(projected_usd, projected_transfer_usd):
+    """Describe the projection, naming the transfer portion when the caller gave one.
+
+    projected_usd is the caller's SINGLE TOTAL - compute plus transfer. The transfer
+    figure is the portion of it, shown so a refusal can say which part the credit failed
+    to cover. It is never added on top: that would double-count and refuse affordable
+    deployments.
+    """
+    if projected_transfer_usd is None:
+        return "projected run cost ${:.2f}".format(projected_usd)
+    compute = projected_usd - projected_transfer_usd
+    return ("projected run cost ${:.2f} (compute ${:.2f} + estimated one-off transfer "
+            "~${:.2f})".format(projected_usd, compute, projected_transfer_usd))
+
+
+def check_balance(user, projected_usd, projected_transfer_usd=None):
     amount, field = spendable_balance(user)
+    projection = _projection_detail(projected_usd, projected_transfer_usd)
     if amount is None:
         detail = (
             "balance unknown (no numeric `credit` or `balance` field in the account "
-            "response), projected run cost ${:.2f}".format(projected_usd)
+            "response), {}".format(projection)
         )
         return _result(
             "balance", True, detail,
@@ -172,17 +188,18 @@ def check_balance(user, projected_usd):
             "be checked. Confirm you have enough funds at "
             "https://cloud.vast.ai/billing/ before deploying.",
         )
-    detail = "{} ${:.2f}, projected run cost ${:.2f}".format(field, amount, projected_usd)
+    detail = "{} ${:.2f}, {}".format(field, amount, projection)
     if projected_usd and amount < projected_usd:
         return _result(
             "balance", False, detail,
             "Add credit at https://cloud.vast.ai/billing/ before deploying, or choose a "
-            "cheaper offer. vast.ai destroys instances when the balance runs out.",
+            "cheaper offer. vast.ai destroys instances when the balance runs out. Note "
+            "the one-off transfer is paid in full even by a run that fails to load.",
         )
     return _result("balance", True, detail)
 
 
-def run_all(projected_usd=0.0, client=None):
+def run_all(projected_usd=0.0, client=None, projected_transfer_usd=None):
     checks = []
 
     for check in (check_interpreter, check_credentials, check_state_dir):
@@ -203,7 +220,7 @@ def run_all(projected_usd=0.0, client=None):
     if not ssh_access["ok"]:
         return {"ok": False, "checks": checks}
 
-    balance = check_balance(user, projected_usd)
+    balance = check_balance(user, projected_usd, projected_transfer_usd)
     checks.append(balance)
     return {"ok": balance["ok"], "checks": checks}
 
@@ -212,6 +229,10 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="Check everything needed before spending money.")
     parser.add_argument("--projected-usd", type=float, default=0.0,
                         help="projected cost of the run being prepared")
+    parser.add_argument("--projected-transfer-usd", type=float, default=None,
+                        help="the estimated one-off transfer portion OF --projected-usd "
+                             "(find_offers.py reports it as transfer_usd_once); shown as "
+                             "a breakdown, never added on top")
     parser.add_argument("--json", action="store_true", help="emit machine-readable output")
     parser.add_argument("--offline", action="store_true",
                         help="skip the live auth and balance checks")
@@ -221,7 +242,8 @@ def main(argv=None):
         checks = [check_interpreter(), check_credentials(), check_state_dir()]
         result = {"ok": all(check["ok"] for check in checks), "checks": checks}
     else:
-        result = run_all(options.projected_usd)
+        result = run_all(options.projected_usd,
+                         projected_transfer_usd=options.projected_transfer_usd)
 
     if options.json:
         console.emit(json.dumps(result, indent=2))

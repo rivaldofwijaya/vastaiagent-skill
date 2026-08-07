@@ -34,8 +34,17 @@ interpreter you will use. A wrong resolution must be visible, not silent.
 Before an operation that could spend money, run:
 
 ```
-<PY> <BUNDLE>/scripts/preflight.py --projected-usd <estimated-cost-of-this-run>
+<PY> <BUNDLE>/scripts/preflight.py --projected-usd <compute-plus-transfer> --projected-transfer-usd <transfer>
 ```
+
+> `--projected-usd` is the **all-in** figure for the run: the offer's `$/hr` times the hours
+> you expect, **plus** its `transfer_usd_once`. `--projected-transfer-usd` is that transfer
+> portion again on its own, so a refusal can say which part the credit failed to cover; it is
+> never added on top. Both come from `find_offers.py --json` (`dph_total` and
+> `transfer_usd_once`). Quoting compute alone is what let a near-limit account past this
+> gate: the one-off download is paid in full even by a run that fails to load, and in one
+> measured session it was 37% of the bill. Run Step 3 first when you do not have these
+> numbers yet; `--projected-usd 0` is honest only when you genuinely have no projection.
 
 The CLI also accepts `--json` for machine-readable checks and `--offline` to skip live
 authentication and balance checks intentionally. If any check fails, relay its remediation

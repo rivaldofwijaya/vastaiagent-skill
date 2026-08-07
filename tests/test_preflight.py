@@ -248,3 +248,42 @@ def test_ssh_check_malformed_key_report_omits_the_key_body(tmp_path):
     result = preflight.check_ssh_access(StubClient(), home=tmp_path)
     assert "not-a-valid-key-at-all" not in result["detail"]
     assert "not-a-valid-key-at-all" not in result["remediation"]
+
+
+def test_balance_detail_breaks_the_projection_down_when_transfer_is_named():
+    result = preflight.check_balance(
+        {"credit": 10.0}, projected_usd=0.62, projected_transfer_usd=0.22)
+    assert "$0.62" in result["detail"]
+    assert "$0.22" in result["detail"]
+    assert "transfer" in result["detail"]
+    assert result["ok"] is True
+
+
+def test_balance_refusal_says_which_part_the_credit_failed_to_cover():
+    """A near-limit account that passes on compute alone and fails on the true total is
+    exactly the case the compute-only gate let through."""
+    result = preflight.check_balance(
+        {"credit": 0.45}, projected_usd=0.62, projected_transfer_usd=0.22)
+    assert result["ok"] is False
+    assert "$0.22" in result["detail"]
+    assert "transfer" in result["detail"]
+
+
+def test_transfer_is_a_portion_of_the_projection_not_an_addition():
+    """--projected-usd is the caller's single total. Adding transfer to it again would
+    double-count and refuse deployments that are affordable."""
+    result = preflight.check_balance(
+        {"credit": 0.65}, projected_usd=0.62, projected_transfer_usd=0.22)
+    assert result["ok"] is True
+
+
+def test_omitting_the_transfer_figure_leaves_the_detail_line_unchanged():
+    old = preflight.check_balance({"credit": 10.0}, projected_usd=0.62)
+    assert "transfer" not in old["detail"]
+    assert "projected run cost $0.62" in old["detail"]
+
+
+def test_cli_accepts_projected_transfer_usd():
+    parser_argv = ["--offline", "--projected-usd", "0.62",
+                   "--projected-transfer-usd", "0.22"]
+    assert preflight.main(parser_argv) in (0, 1)   # parses; offline skips the live checks
