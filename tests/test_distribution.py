@@ -118,5 +118,5 @@ def test_all_destroy_instance_commands_are_actionable():
         for path in sorted((REPO_ROOT / "skills").rglob("*.md"))
     )
     skill_commands = _destroy_instance_commands(skill_text)
-    assert len(skill_commands) == 3
+    assert len(skill_commands) == 4
     assert all("--yes" in command for command in skill_commands)

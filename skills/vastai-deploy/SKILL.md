@@ -42,6 +42,15 @@ authentication and balance checks intentionally. If any check fails, relay its r
 exactly as printed — it is already written for the user's platform. Do not continue in a
 degraded mode and do not work around a TLS failure.
 
+Preflight also checks SSH access: it reads the first public key it finds in `~/.ssh`
+(`id_ed25519.pub`, then `id_rsa.pub`, then `id_ecdsa.pub`) and registers it with the
+vast.ai account if it is not already there. **It fails when there is no local public
+key**, and the remediation is `ssh-keygen -t ed25519`. Do not work around this: every
+instance is created with `runtype: "ssh"`, and without a registered key a container that
+dies at boot leaves no way in and no diagnosis. This bundle never writes to `~/.ssh` and
+never generates key material; the user runs `ssh-keygen` themselves. `deploy.py` repeats
+the same check before it creates anything, so skipping this step does not skip the check.
+
 ## Step 2 — get a plan
 
 If the user does not already have a deploy plan, run the `llm-sizing` skill first. A plan
@@ -104,8 +113,22 @@ recipe `destroy.py --instance <id> --yes` when an instance id is known.
 After the registry row is committed, the script polls `actual_status` until it is `running`.
 It then reconciles the mapped host port, waits for `/v1/models`, and uses the verification
 function from `verify_endpoint.py` as the gate. Weight download and CUDA graph capture can take
-more than ten minutes; report progress rather than assuming failure. If the server never
-answers, the script fetches container logs from the API. Match what they say against
+more than ten minutes, so a long wait is not by itself evidence of failure. While it waits, the
+script checks the container's state on every poll and reads the container log tail about once a
+minute. It aborts as soon as the container reaches `exited` or `error`, disappears from the
+account's instance list, or its log contains a known-fatal line (`exiting due to model loading
+error`, `error loading model`, `failed to load model`, `CUDA out of memory`,
+`torch.OutOfMemoryError`, `unrecognized argument`). On abort it prints the log tail *before*
+returning, while the container still exists, then names the reason and the destroy command. So
+a wait that is still going is a genuinely slow load, not a dead process — say that, and keep
+waiting.
+
+The heartbeat line reports only what was checked: elapsed time, the timeout, the container
+state, and the endpoint's own error. It does not claim weights are downloading unless the log
+says so.
+
+An abort never destroys anything. The instance keeps billing until the user runs the
+`destroy.py --instance <id> --yes` command the script printed. Match the log output against
 `references/troubleshooting.md` and propose a specific fix. Do not guess.
 
 If verification fails, the instance is not destroyed: it keeps running and keeps billing. Run
@@ -129,13 +152,13 @@ has `tokens_exact: true`. Otherwise it is a streamed-chunk count and is approxim
 with `tokens_exact: false`; never present that fallback as an exact token rate.
 
 **Always state this caveat**: the endpoint is exposed over vast.ai's mapped public port,
-which is plain HTTP. The generated API key controls access, but traffic is unencrypted. Offer
-the `ssh -L` tunnel alternative for anyone who needs confidentiality; the exact recommended
-command suppresses the remote shell:
-
-```
-ssh -N -L 8000:localhost:8000 -p <ssh-port> root@<ip>
-```
+which is plain HTTP. The generated API key controls access, but traffic is unencrypted.
+For anyone who needs confidentiality, offer the `ssh -L` tunnel — **copy the exact command
+out of the deployment report** rather than typing one. The report builds it from the
+instance's `ssh_host` and `ssh_port`; vast.ai reaches instances through a proxy host, not
+their public IP, so a command built from the IP and the mapped API port does not work. When
+vast.ai has not reported those two fields the report says so instead of printing a command,
+and the user reads them from the instance's page in the vast.ai console.
 
 Then use `http://localhost:8000/v1` as the base URL. This bundle does not do TLS termination.
 

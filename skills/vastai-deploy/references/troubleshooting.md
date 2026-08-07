@@ -78,3 +78,21 @@ If `deploy.py` warns about a leftover `deploy-attempt-*.json`, an earlier create
 have succeeded without a registry row. Do not retry immediately. Check the attempt with
 `status.py` or in the vast.ai console, find the instance id and destroy it if it exists, then
 remove or otherwise resolve the stale attempt before starting a new deployment.
+
+## `deploy.py` aborted the wait on a fatal log line
+
+The wait loop reads the container log tail about once a minute and stops as soon as it sees
+a line that means the server is not coming up. The instance is still running and still
+billing; the abort printed the log tail, the matched line, and the destroy command. What
+each match means:
+
+| Matched line | What it means | What to do |
+|---|---|---|
+| `CUDA out of memory`, `torch.OutOfMemoryError` | The weights plus KV cache do not fit the card. | See `CUDA out of memory at startup` above: halve `--max-context`, lower concurrency, quantize, or re-size onto a bigger card. Destroy this instance first. |
+| `error loading model`, `failed to load model` | The weights were fetched but the server could not read them — wrong format for the stack, a corrupt or partial download, or a GGUF file the image's llama.cpp build does not support. | Confirm the stack matches the format (GGUF needs `llamacpp`), and that `hf_file` names a file that exists in the repository. |
+| `exiting due to model loading error` | llama.cpp's own summary of the line above; the specific cause is a few lines earlier in the tail. | Read the lines above the match in the printed tail. |
+| `unrecognized argument` | A flag in the plan's `server_args` is not one this server accepts. | The named flag is in the message. Remove it from the plan JSON, or re-run `size_model.py` to regenerate the plan. `deploy.py --dry-run` shows the exact command before anything is created. |
+
+If the log tail is empty or has not been published yet, retry with `status.py logs <id>`. If
+it stays empty, the container may have died before writing anything: SSH in with the tunnel
+host and port from the deployment report and look at `/var/log/onstart.log`.
