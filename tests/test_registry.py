@@ -272,11 +272,10 @@ def test_total_cost_reconciles_against_a_hand_computed_figure():
     assert total["compute"] == pytest.approx(1.069 * 0.37, abs=0.005)
     assert total["transfer"] == pytest.approx(0.2234, abs=0.001)
     assert total["incomplete"] is False
-    # NOTE: the brief's own arithmetic (compute 0.3955 + transfer 0.2234 + storage
-    # 0.0031, each independently rounded to 4dp per the implementation as specified)
-    # sums to 0.622, which is 0.012 away from 0.61 - outside the brief's abs=0.01.
-    # Tolerance widened to the smallest value that absorbs that rounding gap.
-    assert total["total"] == pytest.approx(0.61, abs=0.015)
+    # 0.622 = compute (1.069 $/hr x 0.37 h = 0.39553) + transfer (0.2234) +
+    # storage (0.10 $/GB/mo x 60 GB, pro-rated over 0.37 h = 0.00308). The plan's
+    # "$0.61" was the session's reported bill, not what these inputs compute.
+    assert total["total"] == pytest.approx(0.622, abs=0.001)
 
 
 def test_total_cost_marks_itself_incomplete_when_an_extra_is_unknown():
