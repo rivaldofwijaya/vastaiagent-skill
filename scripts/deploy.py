@@ -639,15 +639,7 @@ def _emit_instance_failure(client, instance_id, detail, secrets_to_hide,
     safe_detail = _redact(detail, *secrets_to_hide)
     console.error(safe_detail)
     if not logs_already_reported:
-        try:
-            console.emit(console.heading("Container logs"))
-            logs = client.instance_logs(instance_id)
-            console.emit(_redact(logs, *secrets_to_hide))
-        except Exception as exc:
-            console.warn(
-                "could not fetch logs: {}; container logs are often unavailable for a few "
-                "moments after creation, retry with: status.py logs {}".format(
-                    _redact(str(exc), *secrets_to_hide), instance_id))
+        _report_log_tail(client, instance_id, secrets_to_hide)
     if still_running:
         console.emit("DEPLOYMENT VERIFICATION FAILED: the instance is still running and still "
                      "billing. Destroy it with:")
