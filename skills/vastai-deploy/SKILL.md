@@ -18,9 +18,11 @@ description: Use when a user wants to actually deploy an LLM to a vast.ai GPU in
    searching inside it — do not walk into the filesystem root. Remember every directory you
    visited before that boundary — step 3 needs them.
 3. Otherwise, from each directory the walk visited (never the filesystem root itself), glob
-   one level down for `*/scripts/vastlib/` and `.claude/*/scripts/vastlib/`. This is what
-   finds a split install, where the walk goes up past `.claude/skills/` while the scripts sit
-   in a sibling branch such as `.claude/vastai-agent-skill/scripts/vastlib/`. If exactly one
+   one level down for `*/scripts/vastlib/`, including inside your harness's own convention
+   directory if it has one (a dot-prefixed directory such as `.claude/` is one example):
+   `.claude/*/scripts/vastlib/`. This is what finds a split install, where the walk goes up
+   past a harness's skills directory (such as `.claude/skills/`) while the scripts sit in a
+   sibling branch (such as `.claude/vastai-agent-skill/scripts/vastlib/`). If exactly one
    directory matches, its `scripts/vastlib/` parent is the root. If several match, ask the
    user which one, listing them — do not pick silently.
 4. Otherwise, ask the user for the path to their checkout. Do not guess.

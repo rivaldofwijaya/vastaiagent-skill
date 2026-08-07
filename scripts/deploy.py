@@ -44,6 +44,7 @@ FATAL_LOG_MARKERS = (
     "cuda out of memory",
     "torch.outofmemoryerror",
     "unrecognized argument",
+    "rope_scaling` must be a dictionary",
 )
 
 
