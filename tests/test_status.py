@@ -402,3 +402,41 @@ def test_cost_rollup_carries_the_all_in_breakdown_per_deployment():
     # See test_the_session_reconciles_to_the_real_bill for the 0.622 derivation;
     # the plan's "$0.61" was the session's reported bill, not this computation.
     assert item["total_cost"]["total"] == pytest.approx(0.622, abs=0.001)
+
+
+def test_emit_cost_text_handles_unidentifiable_live_drift_without_crashing(capsys):
+    """registry._unidentifiable_live_drift always sets instance_id=None; cost_rollup
+    surfaces that as a per_deployment item with instance_id None, and the integrity
+    warning system exists precisely to report it - not to crash the cost command."""
+    drift = [{
+        "instance_id": None,
+        "kind": "unidentifiable_live",
+        "detail": "live instance was returned that could not be matched to a registry "
+                  "row (gpu_name=unknown, rate=unknown/hr, ip=unknown)",
+        "live": {"dph_total": 0.5},
+    }]
+    rollup = status.cost_rollup([], NOW, drift=drift)
+    item = rollup["per_deployment"][0]
+    assert item["instance_id"] is None
+
+    status._emit_cost_text(rollup, [], NOW)  # must not raise
+
+    output = capsys.readouterr().out
+    assert "untracked" in output
+
+
+def test_cost_breakdown_shows_recorded_final_cost_without_fabricating_zero_inputs():
+    """A destroyed row can carry a frozen final_cost_usd even when dph_total and
+    created_at are both absent. The equation must not fabricate 0.00 h x $0.000/hr -
+    unknown is not zero."""
+    row = {
+        "instance_id": 9, "label": "gone", "model": "vendor/M", "stack": "llamacpp",
+        "gpu_name": "RTX 4090", "num_gpus": 1,
+        "status": "destroyed", "destroyed_at": 1_000_100,
+        "final_cost_usd": 0.55,
+    }
+    text = "\n".join(status._cost_breakdown_lines(row, 1_003_600))
+    assert "compute" in text
+    assert "$0.55" in text
+    assert "0.000" not in text
+    assert "0.00 h" not in text

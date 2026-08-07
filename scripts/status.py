@@ -460,9 +460,16 @@ def _cost_breakdown_lines(row, now, indent="  "):
     if total["compute"] is None:
         lines.append("{}compute  : unknown ({})".format(
             indent, ", ".join(registry.unknown_cost_fields(row)) or "no rate"))
+    elif hours is None or rate is None:
+        # A destroyed row can carry a frozen final_cost_usd (registry.final_or_
+        # accrued_cost_usd) even when dph_total/created_at are missing. Showing the
+        # equation would fabricate 0.00 h / $0.000/hr for inputs that are genuinely
+        # unknown - "unknown is not zero" applies here too.
+        lines.append("{}compute  : ${:.2f}  (recorded final cost; rate and interval "
+                     "unknown)".format(indent, total["compute"]))
     else:
         lines.append("{}compute  : {:.2f} h x ${:.3f}/hr = ${:.2f}".format(
-            indent, hours or 0.0, rate or 0.0, total["compute"]))
+            indent, hours, rate, total["compute"]))
 
     if total["transfer"] is None:
         lines.append("{}transfer : unknown (no inbound-transfer rate recorded for this "
@@ -508,7 +515,8 @@ def _emit_cost_text(rollup, warnings, now):
             _format_money(registry.hourly_rate_usd(item), 3)
             if registry.hourly_rate_usd(item) is not None else "unknown",
             _format_money(item.get("accrued_usd"), 2)))
-        row = registry.get(item.get("instance_id"))
+        instance_id = item.get("instance_id")
+        row = registry.get(instance_id) if instance_id is not None else None
         if row is not None:
             for line in _cost_breakdown_lines(row, now, indent="    "):
                 console.emit(line)
