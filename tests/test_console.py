@@ -41,3 +41,29 @@ def test_table_aligns_columns():
     lines = text.splitlines()
     assert lines[0].startswith("gpu       dph")
     assert lines[1].startswith("RTX 4090  0.34")
+
+
+def test_money_estimate_formats_a_normal_known_value():
+    assert console.money_estimate(0.2081) == "~$0.21"
+
+
+def test_money_estimate_reports_unknown_for_none():
+    """None is genuinely unknown and must not be confused with a known sub-cent amount."""
+    assert console.money_estimate(None) == "unknown"
+
+
+def test_money_estimate_marks_a_known_nonzero_subcent_value_distinguishably():
+    """Live evidence (offer 24936690): inet_down_cost=1.3020833333333334e-05 produced a
+    real, nonzero transfer_usd_once of 0.0002 that "~${:.2f}" formatting rendered as
+    "~$0.00" -- a false claim the transfer was free. It must render distinguishably from
+    both "unknown" and a genuine "~$0.00"."""
+    rendered = console.money_estimate(0.0002)
+    assert rendered != "~$0.00"
+    assert rendered != "unknown"
+    assert rendered == "~<$0.01"
+
+
+def test_money_estimate_reads_a_genuine_exact_zero_as_free():
+    """A real $0.00/GB rate really is free; it must not be conflated with the sub-cent
+    "we know it's not zero but it rounds away" case."""
+    assert console.money_estimate(0.0) == "~$0.00"

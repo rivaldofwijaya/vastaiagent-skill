@@ -475,27 +475,27 @@ def _cost_breakdown_lines(row, now, indent="  "):
         lines.append("{}transfer : unknown (no inbound-transfer rate recorded for this "
                      "instance)".format(indent))
     else:
-        lines.append("{}transfer : ~${:.2f}  (estimated one-off download at "
-                     "${}/GB)".format(indent, total["transfer"],
+        lines.append("{}transfer : {}  (estimated one-off download at "
+                     "${}/GB)".format(indent, console.money_estimate(total["transfer"]),
                                       row.get("inet_down_cost")))
 
     if total["storage"] is None:
         lines.append("{}storage  : unknown (no storage rate or disk size recorded)".format(
             indent))
     else:
-        lines.append("{}storage  : ~${:.2f}  (estimated: ${}/GB/mo x {} GB, "
-                     "pro-rated)".format(indent, total["storage"],
+        lines.append("{}storage  : {}  (estimated: ${}/GB/mo x {} GB, "
+                     "pro-rated)".format(indent, console.money_estimate(total["storage"]),
                                           row.get("storage_cost"), row.get("disk_gb")))
 
     if total["total"] is None:
         lines.append("{}total    : unknown".format(indent))
     elif total["incomplete"]:
-        lines.append("{}total    : ~${:.2f}  (INCOMPLETE - a component above is "
+        lines.append("{}total    : {}  (INCOMPLETE - a component above is "
                      "unknown, so this is a floor, not the bill)".format(
-                         indent, total["total"]))
+                         indent, console.money_estimate(total["total"])))
     else:
-        lines.append("{}total    : ~${:.2f}  (compute is measured; transfer and storage "
-                     "are estimated)".format(indent, total["total"]))
+        lines.append("{}total    : {}  (compute is measured; transfer and storage "
+                     "are estimated)".format(indent, console.money_estimate(total["total"])))
     return lines
 
 

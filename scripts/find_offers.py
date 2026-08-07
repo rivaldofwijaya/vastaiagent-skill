@@ -74,7 +74,13 @@ def rank(offers, plan):
         storage_cost = _rate(offer, "storage_cost")
         annotated["storage_cost"] = storage_cost
 
-        transfer_once = _product(download_gb, down_cost)
+        # inet_down_cost is $/GiB, not $/decimal-GB (vast.ai's "TB" is 1024 of its "GB",
+        # so its "GB" is binary). download_gb stays decimal everywhere it is a volume the
+        # operator reads; only here, at the point the rate is applied, is it converted.
+        download_gib = (
+            None if download_gb is None
+            else sizing.gib(download_gb * sizing.BYTES_PER_GB))
+        transfer_once = _product(download_gib, down_cost)
         annotated["transfer_usd_once"] = (
             None if transfer_once is None else round(transfer_once, 4))
         # vast.ai reports storage_cost as $/GB/month; the volume is the plan's disk_gb.
@@ -192,7 +198,7 @@ def render(result, plan):
             "${:.2f}".format(offer["daily_usd"]),
             "${:.2f}".format(offer["monthly_usd"]),
             # Separate column, ~-prefixed: this is the only estimated money on the row.
-            "unknown" if one_off is None else "~${:.2f}".format(one_off),
+            console.money_estimate(one_off),
             "{:.3f}".format(float(offer.get("reliability2", 0))),
             "{:.0f} Mbps".format(float(offer.get("inet_down", 0))),
             offer.get("geolocation", "?"),
@@ -211,9 +217,10 @@ def render(result, plan):
     if download is not None:
         lines.append(
             "'+ one-off' is ESTIMATED inbound transfer, billed once at startup: "
-            "~{:.1f} GB (basis: {}) x the offer's $/GB rate. $/day and $/mo above are "
-            "compute only. A failed load still pays the one-off in full. Egress is not "
-            "estimated; --json carries inet_up_cost as a rate.".format(
+            "~{:.1f} GB (basis: {}), converted to GiB (vast.ai's $/GB rate is actually "
+            "per-GiB: 1 GiB = 1.073741824 GB) x the offer's rate. $/day and $/mo above "
+            "are compute only. A failed load still pays the one-off in full. Egress is "
+            "not estimated; --json carries inet_up_cost as a rate.".format(
                 download, (plan.get("artifact") or {}).get("download_gb_source", "?")))
     return "\n".join(lines)
 

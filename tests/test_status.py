@@ -425,6 +425,17 @@ def test_emit_cost_text_handles_unidentifiable_live_drift_without_crashing(capsy
     assert "untracked" in output
 
 
+def test_cost_breakdown_marks_a_known_subcent_component_instead_of_showing_free():
+    """A short run's pro-rated storage charge is routinely sub-cent (a measured session's
+    was ~$0.003). Naive "~${:.2f}" formatting would print "~$0.00" - a false claim the
+    charge was free - for a real, known, nonzero amount. It must render distinguishably."""
+    row = priced_row(storage_cost=0.10, disk_gb=60)
+    now = 1_000_000 + int(0.01 * 3600)  # 0.01 h: storage_cost * disk_gb * h / 720 is subcent
+    text = "\n".join(status._cost_breakdown_lines(row, now))
+    assert "storage  : ~$0.00" not in text
+    assert "~<$0.01" in text
+
+
 def test_cost_breakdown_shows_recorded_final_cost_without_fabricating_zero_inputs():
     """A destroyed row can carry a frozen final_cost_usd even when dph_total and
     created_at are both absent. The equation must not fabricate 0.00 h x $0.000/hr -

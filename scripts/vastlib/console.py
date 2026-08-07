@@ -77,6 +77,25 @@ def error(text, stream=None):
     emit("✗ ERROR: {}".format(text), stream if stream is not None else sys.stderr)
 
 
+def money_estimate(value, decimals=2):
+    """Format a `~`-prefixed estimated dollar amount, or "unknown" for `None`.
+
+    A known, nonzero value that would round to zero at `decimals` places (a real
+    sub-cent charge) renders as an explicit floor - "~<$0.01" - instead of
+    "~$0.00". The naive "~${:.2f}".format(value) collapses that case into the
+    same text as a free transfer, which is a false claim: the charge is real, we
+    just rounded it away. A genuine exact zero (a real $0.00/GB rate) still
+    prints "~$0.00" - it really is free, and that is a different fact from "we
+    know it's not zero but can't show the cents".
+    """
+    if value is None:
+        return "unknown"
+    threshold = 10 ** (-decimals)
+    if value != 0 and abs(value) < threshold:
+        return "~<${:.{}f}".format(threshold, decimals)
+    return "~${:.{}f}".format(value, decimals)
+
+
 def table(headers, rows):
     """Render a left-aligned plain-text table with two spaces between columns."""
     all_rows = [list(headers)] + [list(row) for row in rows]

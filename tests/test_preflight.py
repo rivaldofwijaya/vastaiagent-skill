@@ -283,6 +283,15 @@ def test_omitting_the_transfer_figure_leaves_the_detail_line_unchanged():
     assert "projected run cost $0.62" in old["detail"]
 
 
+def test_projection_detail_marks_a_known_subcent_transfer_instead_of_free():
+    """The same '$0.00 reads as free' exposure applies to the projection line: a real,
+    known, sub-cent transfer must not render indistinguishably from a free one."""
+    result = preflight.check_balance(
+        {"credit": 10.0}, projected_usd=0.1002, projected_transfer_usd=0.0002)
+    assert "~$0.00" not in result["detail"]
+    assert "~<$0.01" in result["detail"]
+
+
 def test_cli_accepts_projected_transfer_usd():
     parser_argv = ["--offline", "--projected-usd", "0.62",
                    "--projected-transfer-usd", "0.22"]

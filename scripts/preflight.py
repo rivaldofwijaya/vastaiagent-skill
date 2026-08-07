@@ -171,7 +171,8 @@ def _projection_detail(projected_usd, projected_transfer_usd):
         return "projected run cost ${:.2f}".format(projected_usd)
     compute = projected_usd - projected_transfer_usd
     return ("projected run cost ${:.2f} (compute ${:.2f} + estimated one-off transfer "
-            "~${:.2f})".format(projected_usd, compute, projected_transfer_usd))
+            "{})".format(projected_usd, compute,
+                         console.money_estimate(projected_transfer_usd)))
 
 
 def check_balance(user, projected_usd, projected_transfer_usd=None):

@@ -197,8 +197,12 @@ def test_rank_carries_the_three_rate_fields_through():
 
 
 def test_rank_computes_the_one_off_transfer_from_the_plans_download_estimate():
+    """inet_down_cost is $/GiB, not $/decimal-GB (vast.ai's "GB" is binary); the plan's
+    28.6 decimal-GB volume is converted to GiB before pricing. See
+    test_rank_converts_the_download_volume_to_gib_before_pricing_it for the derivation."""
     ranked = find_offers.rank([priced_offer()], plan())
-    assert ranked[0]["transfer_usd_once"] == pytest.approx(28.6 * 0.0078125, abs=0.001)
+    expected = 28.6 * 1_000_000_000 / (1024 ** 3) * 0.0078125
+    assert ranked[0]["transfer_usd_once"] == pytest.approx(expected, abs=0.001)
 
 
 def test_a_missing_rate_field_yields_none_not_zero():
@@ -233,7 +237,8 @@ def test_daily_and_monthly_stay_compute_only():
 def test_first_day_is_compute_plus_transfer_plus_prorated_storage():
     ranked = find_offers.rank([priced_offer()], plan())
     row = ranked[0]
-    expected = (1.069 * 24) + (28.6 * 0.0078125) + (0.10 * 60 * (1 / 30.0))
+    transfer = 28.6 * 1_000_000_000 / (1024 ** 3) * 0.0078125  # decimal GB -> GiB, then priced
+    expected = (1.069 * 24) + transfer + (0.10 * 60 * (1 / 30.0))
     assert row["first_day_usd"] == pytest.approx(expected, abs=0.01)
 
 
@@ -253,7 +258,9 @@ def test_the_table_shows_the_one_off_transfer_in_its_own_column():
               "used_relaxation": None, "tried": [], "dropped_incapable": 0}
     text = find_offers.render(result, plan())
     assert "+ one-off" in text
-    assert "~$0.22" in text
+    # 28.6 decimal GB -> GiB, then priced at 0.0078125 $/GiB; see
+    # test_rank_converts_the_download_volume_to_gib_before_pricing_it for the derivation.
+    assert "~$0.21" in text
 
 
 def test_a_legacy_card_is_annotated_and_not_dropped():
@@ -300,3 +307,57 @@ def test_the_table_shows_the_legacy_note():
     text = find_offers.render(result, plan(quantization="int8"))
     assert "legacy arch" in text
     assert "slow long-context prefill" in text
+
+
+def test_rank_converts_the_download_volume_to_gib_before_pricing_it():
+    """inet_down_cost is a $/GiB rate (vast.ai reports its "TB" as 1024 of its "GB", so
+    its "GB" is binary). download_gb is decimal (10^9 bytes), as it must stay for the
+    volume shown to the operator. Multiplying decimal GB directly by a per-GiB rate
+    overstates the charge by 2^30/10^9 = 1.073741824 (~7.4%).
+
+    Derivation, auditable: 28.6 decimal GB = 28.6 * 1e9 / 2**30 GiB
+    = 26.635825634002686 GiB; 26.635825634002686 * 0.0078125 $/GiB
+    = 0.20809238776564598, which rounds to 0.2081.
+    """
+    ranked = find_offers.rank([priced_offer()], plan())
+    expected = round(28.6 * 1_000_000_000 / (1024 ** 3) * 0.0078125, 4)
+    assert expected == pytest.approx(0.2081, abs=0.0001)
+    assert ranked[0]["transfer_usd_once"] == pytest.approx(expected, abs=1e-9)
+
+
+def test_the_closing_notes_stated_gib_conversion_matches_the_arithmetic_performed():
+    """The basis string must be checkable: a reader following its literal recipe must
+    land on the same number rank() actually produced, not the old (wrong) GB-direct
+    multiplication."""
+    result = {"offers": find_offers.rank([priced_offer()], plan()),
+              "used_relaxation": None, "tried": [], "dropped_incapable": 0}
+    text = find_offers.render(result, plan())
+    assert "GiB" in text
+
+    row = result["offers"][0]
+    download_gb = plan()["artifact"]["download_gb"]
+    recomputed = round(
+        (download_gb * 1_000_000_000 / (1024 ** 3)) * row["inet_down_cost"], 4)
+    assert recomputed == row["transfer_usd_once"]
+
+
+def test_a_known_nonzero_subcent_transfer_does_not_render_as_free():
+    """Live evidence: offer 24936690 had a real, nonzero transfer_usd_once of 0.0002,
+    which naive "~${:.2f}" formatting renders as "~$0.00" - a false claim the transfer
+    was free. It must render distinguishably from both unknown and a genuine $0.00."""
+    ranked = find_offers.rank([priced_offer(id=24936690)], plan())
+    ranked[0]["transfer_usd_once"] = 0.0002  # the live, known, nonzero value
+    result = {"offers": ranked, "used_relaxation": None, "tried": [], "dropped_incapable": 0}
+    text = find_offers.render(result, plan())
+    assert "~$0.00" not in text
+    assert "~<$0.01" in text
+
+
+def test_an_unknown_transfer_still_renders_unknown_not_the_subcent_marker():
+    offer = priced_offer()
+    del offer["inet_down_cost"]
+    ranked = find_offers.rank([offer], plan())
+    result = {"offers": ranked, "used_relaxation": None, "tried": [], "dropped_incapable": 0}
+    text = find_offers.render(result, plan())
+    assert "unknown" in text
+    assert "~<$0.01" not in text
