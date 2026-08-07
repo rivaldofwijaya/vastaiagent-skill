@@ -793,7 +793,7 @@ def ensure_ssh_key_registered(client, secrets_to_hide=()):
         console.error("could not check or register the account's SSH keys: {}".format(
             _redact(str(exc), *secrets_to_hide)))
         console.emit("Nothing was created. Retry, or check "
-                     "https://cloud.vast.ai/manage-keys/ if it persists.", stream=sys.stderr)
+                     "https://cloud.vast.ai/manage-keys/ if it persists.")
         return False
     console.emit(_redact("  ssh key: {} - {}".format(
         chosen["path"].name, outcome["detail"]), *secrets_to_hide))
