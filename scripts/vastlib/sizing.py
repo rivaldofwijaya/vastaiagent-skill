@@ -252,13 +252,22 @@ def tp_is_valid(geometry, tp):
     return geometry.num_attention_heads % tp == 0 and geometry.num_key_value_heads % tp == 0
 
 
-def viable_configs(geometry, quant, context, concurrency, stack):
-    """Every (gpu, count) pair that fits, cheapest-to-satisfy first by total VRAM."""
+def viable_configs(geometry, quant, context, concurrency, stack, max_gpus=None):
+    """Every (gpu, count) pair that fits, cheapest-to-satisfy first by total VRAM.
+
+    max_gpus is a CEILING, not a pin: sizing's job is to find what fits, so `max_gpus=1`
+    expresses "price this on one card" exactly while `max_gpus=2` still lets a single-card
+    answer win when one exists. It matters most for llama.cpp, where multi-GPU tensor
+    split is materially less efficient than vLLM's tensor parallelism.
+    """
     results = []
+    ceiling = MAX_TENSOR_PARALLEL if max_gpus is None else int(max_gpus)
     for key, gpu in GPU_CATALOG.items():
         if quant == "fp8" and not gpu.supports_fp8:
             continue
         for count in (1, 2, 4, 8):
+            if count > ceiling:
+                break
             if not tp_is_valid(geometry, count):
                 continue
             breakdown = total_required_bytes(

@@ -204,3 +204,8 @@ def test_deploy_skill_passes_the_all_in_projection_to_preflight():
     text = (SKILLS_DIR / "vastai-deploy" / "SKILL.md").read_text(encoding="utf-8")
     assert "--projected-transfer-usd" in text
     assert "transfer_usd_once" in text
+
+
+def test_sizing_skill_documents_the_gpu_count_control():
+    text = read_text(SKILLS_DIR / "llm-sizing" / "SKILL.md")
+    assert "--max-gpus" in text

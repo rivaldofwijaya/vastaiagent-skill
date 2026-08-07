@@ -506,3 +506,31 @@ def test_the_report_warns_prominently_when_the_context_was_extended():
     assert "YaRN" in report or "RoPE" in report
     assert "degrad" in report.lower()
     assert plan["artifact"]["download_gb_source"] in report
+
+
+def big_geometry():
+    """A model that needs more than one catalog card at bf16."""
+    return hf.parse_config("vendor/Big", {
+        "architectures": ["LlamaForCausalLM"], "num_hidden_layers": 80,
+        "hidden_size": 8192, "num_attention_heads": 64, "num_key_value_heads": 8,
+        "vocab_size": 128256, "max_position_embeddings": 131072,
+        "torch_dtype": "bfloat16",
+    }, None)
+
+
+def test_max_gpus_one_yields_tensor_parallel_one():
+    geo = big_geometry()
+    unbounded = size_model.build_plan(geo, {"quantization": "int8"})
+    assert unbounded["gpu"]["tensor_parallel"] > 1
+    capped = size_model.build_plan(geo, {"quantization": "int8", "max_gpus": 1})
+    assert capped["gpu"]["tensor_parallel"] == 1
+
+
+def test_a_model_that_fits_on_no_single_card_names_the_ceiling_in_the_error():
+    geo = big_geometry()
+    with pytest.raises(ValueError) as excinfo:
+        size_model.build_plan(
+            geo, {"quantization": "fp32", "max_context": 131072, "max_gpus": 1})
+    message = str(excinfo.value)
+    assert "--max-gpus" in message
+    assert "1" in message

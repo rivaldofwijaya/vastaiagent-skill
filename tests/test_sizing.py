@@ -482,3 +482,30 @@ def test_an_unknown_stack_uses_the_default_image_allowance():
     geometry = _FakeGeometry(param_count=1_000_000_000)
     total, _ = sizing.download_gb(geometry, "bf16", "not-a-stack")
     assert total == pytest.approx(2.0 + sizing.DEFAULT_IMAGE_DOWNLOAD_GB, rel=1e-6)
+
+
+def test_max_gpus_caps_the_configurations_enumerated():
+    geo = llama_70b_like()  # the file's existing large-model helper
+    unbounded = sizing.viable_configs(geo, "bf16", 32768, 4, "vllm")
+    capped = sizing.viable_configs(geo, "bf16", 32768, 4, "vllm", max_gpus=1)
+    assert any(config["num_gpus"] > 1 for config in unbounded)
+    assert all(config["num_gpus"] == 1 for config in capped)
+
+
+def test_max_gpus_is_a_ceiling_not_a_pin():
+    """--max-gpus 2 must still let a single-card answer win when one exists.
+
+    bf16 forces every catalog card into a >=2-GPU configuration for this geometry (the
+    smallest, an H200 pair, still needs 2 cards), which would make this assertion
+    impossible to satisfy - so this test uses int8, where a single H200 already fits.
+    """
+    geo = llama_70b_like()
+    capped = sizing.viable_configs(geo, "int8", 32768, 4, "vllm", max_gpus=2)
+    assert any(config["num_gpus"] == 1 for config in capped)
+    assert all(config["num_gpus"] <= 2 for config in capped)
+
+
+def test_omitting_max_gpus_reproduces_the_current_enumeration():
+    geo = llama_70b_like()
+    assert (sizing.viable_configs(geo, "bf16", 32768, 4, "vllm")
+            == sizing.viable_configs(geo, "bf16", 32768, 4, "vllm", max_gpus=None))

@@ -101,18 +101,26 @@ def build_plan(geometry, requirements):
     context, context_extension = resolve_context(geometry, requirements)
     concurrency = int(requirements.get("concurrency", 4))
 
-    configs = sizing.viable_configs(geometry, quant, context, concurrency, stack)
+    max_gpus = requirements.get("max_gpus")
+    configs = sizing.viable_configs(
+        geometry, quant, context, concurrency, stack, max_gpus=max_gpus)
     if not configs:
         breakdown = sizing.total_required_bytes(
             geometry, quant, context, concurrency, stack, num_gpus=1
         )
+        ceiling_note = ""
+        if max_gpus:
+            ceiling_note = (" The search was also capped at {} GPU(s) by --max-gpus; "
+                            "raising or dropping that flag is another relaxation."
+                            .format(int(max_gpus)))
         raise ValueError(
             "no GPU configuration in the catalog fits {} at {} with {} tokens of context "
             "and concurrency {}: it needs {:.1f} GB. The binding constraint is context x "
             "concurrency (KV cache = {:.1f} GB). Try a shorter context, lower concurrency, "
-            "or a smaller quantization.".format(
+            "or a smaller quantization.{}".format(
                 geometry.repo_id, quant, context, concurrency,
                 sizing.gb(breakdown["total"]), sizing.gb(breakdown["kv_cache"]),
+                ceiling_note,
             )
         )
 
@@ -218,7 +226,8 @@ def three_options(geometry, requirements):
     stack = resolve_stack(geometry, requirements)
     context, _ = resolve_context(geometry, requirements)
     concurrency = int(requirements.get("concurrency", 4))
-    configs = sizing.viable_configs(geometry, quant, context, concurrency, stack)
+    configs = sizing.viable_configs(
+        geometry, quant, context, concurrency, stack, max_gpus=requirements.get("max_gpus"))
     if not configs:
         return []
 
@@ -388,6 +397,10 @@ def main(argv=None):
     parser.add_argument("--quant", default="bf16", choices=sorted(sizing.BYTES_PER_PARAM))
     parser.add_argument("--context", type=int, default=None)
     parser.add_argument("--concurrency", type=int, default=4)
+    parser.add_argument("--max-gpus", type=int, default=None,
+                        help="ceiling on GPUs per instance; --max-gpus 1 prices the "
+                             "model on a single card. A ceiling, not a pin: a smaller "
+                             "configuration still wins if one fits")
     parser.add_argument("--workload-ratio", type=float, default=10.0,
                         help="prompt:completion token ratio; 10 suits coding agents")
     parser.add_argument("--budget-usd-hr", type=float, default=None)
@@ -443,6 +456,7 @@ def main(argv=None):
     requirements = {
         "max_context": options_ns.context,
         "concurrency": options_ns.concurrency,
+        "max_gpus": options_ns.max_gpus,
         "quantization": options_ns.quant,
         "stack": options_ns.stack,
         "prompt_completion_ratio": options_ns.workload_ratio,
