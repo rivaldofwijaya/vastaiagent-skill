@@ -525,6 +525,25 @@ def _emit_cost_text(rollup, warnings, now):
             console.warn(warning["message"])
 
 
+def _resolve_instance(options):
+    """One instance id from either argument form: (instance_id, error_message).
+
+    destroy.py took --instance while these subcommands took a positional, and the two
+    appear in adjacent commands in the same documented workflows. Both forms now work in
+    both tools; naming the same id twice is fine, naming two different ones is not.
+    """
+    positional = getattr(options, "instance", None)
+    flag = getattr(options, "instance_flag", None)
+    if positional is None and flag is None:
+        return None, ("no instance id given. Pass it either way: "
+                      "status.py {} <id>  or  status.py {} --instance <id>".format(
+                          options.command, options.command))
+    if positional is not None and flag is not None and positional != flag:
+        return None, ("two different instance ids were given: {} as a positional and {} "
+                      "via --instance. Pass one.".format(positional, flag))
+    return (positional if positional is not None else flag), None
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Inspect and cost tracked deployments. Integrity warnings "
@@ -543,7 +562,8 @@ def main(argv=None):
     list_parser.add_argument("--json", action="store_true")
 
     status_parser = sub.add_parser("status", help="detail for one deployment")
-    status_parser.add_argument("instance", type=int)
+    status_parser.add_argument("instance", type=int, nargs="?", default=None)
+    status_parser.add_argument("--instance", dest="instance_flag", type=int, default=None)
     status_parser.add_argument("--json", action="store_true")
 
     cost_parser = sub.add_parser(
@@ -553,13 +573,22 @@ def main(argv=None):
     cost_parser.add_argument("--json", action="store_true")
 
     logs_parser = sub.add_parser("logs", help="container logs for one deployment")
-    logs_parser.add_argument("instance", type=int)
+    logs_parser.add_argument("instance", type=int, nargs="?", default=None)
+    logs_parser.add_argument("--instance", dest="instance_flag", type=int, default=None)
 
     connect_parser = sub.add_parser("connect", help="describe and check one endpoint")
-    connect_parser.add_argument("instance", type=int)
+    connect_parser.add_argument("instance", type=int, nargs="?", default=None)
+    connect_parser.add_argument("--instance", dest="instance_flag", type=int, default=None)
     connect_parser.add_argument("--consumer", default=None)
 
     options = parser.parse_args(argv)
+
+    if options.command in ("status", "logs", "connect"):
+        instance_id, error = _resolve_instance(options)
+        if error:
+            console.error(error)
+            return 1
+        options.instance = instance_id
 
     key = api.load_api_key()
     known_rows = registry.load().get("deployments", [])

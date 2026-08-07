@@ -302,3 +302,50 @@ def test_teardown_summary_shows_the_all_in_cost():
     assert "compute" in text and "transfer" in text and "storage" in text
     assert "~$0.22" in text
     assert "total" in text
+
+
+@pytest.mark.parametrize("form", [["47040806"], ["--instance", "47040806"]])
+def test_both_argument_forms_reach_the_same_target(form, monkeypatch):
+    calls = []
+    monkeypatch.setattr(destroy, "destroy",
+                        lambda _c, instance_id, _n, confirmed=False:
+                        calls.append(instance_id) or {"ok": True, "detail": "gone"})
+    monkeypatch.setattr(destroy.api, "load_api_key", lambda: "sk-test")
+    destroy.main(form + ["--yes"])
+    assert calls == [47040806]
+
+
+def test_conflicting_positional_and_flag_error_naming_both(capsys):
+    assert destroy.main(["47040806", "--instance", "99", "--yes"]) == 1
+    text = "".join(capsys.readouterr())
+    assert "47040806" in text and "99" in text
+
+
+def test_the_same_id_in_both_forms_is_accepted(monkeypatch):
+    calls = []
+    monkeypatch.setattr(destroy, "destroy",
+                        lambda _c, instance_id, _n, confirmed=False:
+                        calls.append(instance_id) or {"ok": True, "detail": "gone"})
+    monkeypatch.setattr(destroy.api, "load_api_key", lambda: "sk-test")
+    destroy.main(["47040806", "--instance", "47040806", "--yes"])
+    assert calls == [47040806]
+
+
+@pytest.mark.parametrize("selector", [["47040806"], ["--instance", "47040806"]])
+def test_all_with_any_instance_selector_is_an_error(selector, capsys):
+    assert destroy.main(selector + ["--all", "--yes"]) == 1
+    assert "--all" in "".join(capsys.readouterr())
+
+
+def test_nothing_supplied_is_an_error(capsys):
+    assert destroy.main(["--yes"]) == 1
+    text = "".join(capsys.readouterr())
+    assert "--instance" in text
+
+
+@pytest.mark.parametrize("form", [["47040806"], ["--instance", "47040806"]])
+def test_neither_form_bypasses_the_yes_confirmation(form, monkeypatch):
+    monkeypatch.setattr(destroy.api, "load_api_key", lambda: "sk-test")
+    monkeypatch.setattr(destroy, "destroy", lambda *a, **k: pytest.fail(
+        "destroy must not run without --yes"))
+    assert destroy.main(form) == 2

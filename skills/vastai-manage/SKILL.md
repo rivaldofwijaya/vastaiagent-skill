@@ -61,6 +61,10 @@ warnings; they never trigger teardown.
 Add `--json` for the detail object. This reports the label, model, live status, uptime, rate,
 spend, and last verified time. It does not print the endpoint bearer key.
 
+`status`, `logs`, and `connect` all accept either a positional instance id or
+`--instance <instance-id>` (e.g. `status.py status --instance <instance-id>`); naming the same
+id both ways is fine, naming two different ids is an error.
+
 **Cost rollup:**
 
 ```
@@ -153,6 +157,10 @@ Show the summary first. After the user explicitly confirms, destroy one instance
 ```
 <PY> <BUNDLE>/scripts/destroy.py --instance <instance-id> --yes
 ```
+
+`destroy.py` also accepts the instance id as a positional, matching `status.py`:
+`destroy.py <instance-id> --yes`. Naming the same id both ways is fine, naming two different
+ids is an error, and `--yes` is required to destroy anything either way.
 
 Use `--all` instead of `--instance` to target every billable deployment in the registry, and
 add `--json` when the completed results need to be machine-readable:

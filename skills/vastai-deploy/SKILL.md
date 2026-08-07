@@ -135,7 +135,8 @@ that registry write succeeds. A failed or uncertain create response retains the 
 At startup, leftover breadcrumbs produce a warning because an instance may exist and still be
 billing. Do not retry blindly: check the retained attempt with `status.py` or in the vast.ai
 console, and destroy any instance you find before retrying. The output also names the cleanup
-recipe `destroy.py --instance <id> --yes` when an instance id is known.
+recipe `destroy.py --instance <id> --yes` when an instance id is known (`destroy.py <id> --yes`
+works the same way).
 
 After the registry row is committed, the script polls `actual_status` until it is `running`.
 It then reconciles the mapped host port, waits for `/v1/models`, and uses the verification

@@ -440,3 +440,51 @@ def test_cost_breakdown_shows_recorded_final_cost_without_fabricating_zero_input
     assert "$0.55" in text
     assert "0.000" not in text
     assert "0.00 h" not in text
+
+
+def _offline(monkeypatch):
+    monkeypatch.setattr(status.api, "load_api_key", lambda: "sk-test")
+    monkeypatch.setattr(status.api, "VastClient", lambda *a, **k: StubClient())
+
+
+@pytest.mark.parametrize("command", ["status", "logs", "connect"])
+@pytest.mark.parametrize("form", [["47040806"], ["--instance", "47040806"]])
+def test_both_argument_forms_resolve_the_same_instance(command, form, monkeypatch):
+    seen = {}
+
+    def record(_client, instance_id, *args, **kwargs):
+        seen["id"] = instance_id
+        return {"ok": False, "detail": "stop here"}
+
+    _offline(monkeypatch)
+    monkeypatch.setattr(status, "status_one", record)
+    monkeypatch.setattr(status, "connect_one", record)
+    # The `logs` branch reads the row itself; make that fail closed the same way.
+    monkeypatch.setattr(status.registry, "get",
+                        lambda instance_id: record(None, instance_id) and None)
+    status.main([command] + form)
+    assert seen["id"] == 47040806
+
+
+def test_neither_form_supplied_is_an_error_naming_both(monkeypatch, capsys):
+    _offline(monkeypatch)
+    assert status.main(["status"]) == 1
+    output = capsys.readouterr()
+    assert "--instance" in output.out + output.err
+
+
+def test_conflicting_forms_error_and_name_both_values(monkeypatch, capsys):
+    _offline(monkeypatch)
+    assert status.main(["status", "47040806", "--instance", "99"]) == 1
+    output = capsys.readouterr()
+    text = output.out + output.err
+    assert "47040806" in text and "99" in text
+
+
+def test_the_same_id_in_both_forms_is_accepted(monkeypatch):
+    seen = {}
+    _offline(monkeypatch)
+    monkeypatch.setattr(status, "status_one", lambda _c, instance_id, _n: seen.update(
+        id=instance_id) or {"ok": False, "detail": "stop"})
+    status.main(["status", "47040806", "--instance", "47040806"])
+    assert seen["id"] == 47040806

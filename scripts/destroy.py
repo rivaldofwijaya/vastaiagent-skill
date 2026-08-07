@@ -343,14 +343,54 @@ def destroy(client, instance_id: int, now: int, confirmed: bool) -> dict:
                 row, instance_id, confirmation.get("instance"), None, secrets_to_hide)}
 
 
+def _resolve_selection(options):
+    """Which instance(s) this invocation names: (instance_id_or_None, error_message).
+
+    Three failure cases, each with its own message, because the argparse group that used
+    to enforce this cannot hold a positional:
+
+      nothing supplied              - the user meant something and typed it wrong
+      positional and --instance
+        naming DIFFERENT ids        - ambiguous; guessing could destroy the wrong instance
+      an instance selector + --all  - contradictory scope
+
+    A positional and --instance naming the SAME id is accepted; it is redundant, not wrong.
+    """
+    positional = options.instance
+    flag = options.instance_flag
+    if positional is not None and flag is not None and positional != flag:
+        return None, ("two different instance ids were given: {} as a positional and {} "
+                      "via --instance. Pass one.".format(positional, flag))
+    chosen = positional if positional is not None else flag
+    if options.all and chosen is not None:
+        return None, ("--all destroys every tracked deployment and cannot be combined "
+                      "with instance {}. Pass one or the other.".format(chosen))
+    if not options.all and chosen is None:
+        return None, ("no instance id given. Pass it either way: destroy.py <id> --yes  "
+                      "or  destroy.py --instance <id> --yes. Use --all --yes to destroy "
+                      "every tracked deployment.")
+    return chosen, None
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Destroy a tracked vast.ai deployment.")
-    group = parser.add_mutually_exclusive_group(required=True)
-    group.add_argument("--instance", type=int)
-    group.add_argument("--all", action="store_true", help="destroy every tracked deployment")
-    parser.add_argument("--yes", action="store_true", help="confirm; without this nothing happens")
+    # No argparse mutually exclusive group: a positional cannot join one, and accepting
+    # the positional is the whole point. The exclusivity is validated after parse instead,
+    # with a distinct message per case.
+    parser.add_argument("instance", type=int, nargs="?", default=None)
+    parser.add_argument("--instance", dest="instance_flag", type=int, default=None)
+    parser.add_argument("--all", action="store_true",
+                        help="destroy every tracked deployment")
+    parser.add_argument("--yes", action="store_true",
+                        help="confirm; without this nothing happens")
     parser.add_argument("--json", action="store_true")
     options = parser.parse_args(argv)
+
+    targets_or_error = _resolve_selection(options)
+    if targets_or_error[1] is not None:
+        console.error(targets_or_error[1])
+        return 1
+    selected_instance = targets_or_error[0]
 
     key = api.load_api_key()
     if not key:
@@ -363,7 +403,7 @@ def main(argv=None) -> int:
         targets = [row["instance_id"] for row in registry.load()["deployments"]
                    if registry.is_billable(row)]
     else:
-        targets = [options.instance]
+        targets = [selected_instance]
 
     if not targets:
         console.emit("Nothing to destroy.")
