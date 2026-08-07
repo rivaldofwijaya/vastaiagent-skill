@@ -90,8 +90,16 @@ def rank(offers, plan):
         annotated["first_month_usd"] = (
             None if first_month is None else round(first_month, 2))
 
+        # Advisory only - nothing is dropped. A pre-Ampere card is slow at long-context
+        # prefill, which is invisible in a $/hr column and was how a V100 x2 ranked first
+        # for a long-context int8 workload.
+        annotated["legacy_arch"] = sizing.is_legacy_arch(offer.get("gpu_name"))
+
         ranked.append(annotated)
-    ranked.sort(key=lambda item: float(item.get("dph_total") or 0.0))
+    # Price first, exactly as before; the legacy flag only breaks a tie, so a cheaper
+    # legacy card still ranks above a pricier current one.
+    ranked.sort(key=lambda item: (float(item.get("dph_total") or 0.0),
+                                  bool(item.get("legacy_arch"))))
     return ranked
 
 
@@ -188,7 +196,9 @@ def render(result, plan):
             "{:.3f}".format(float(offer.get("reliability2", 0))),
             "{:.0f} Mbps".format(float(offer.get("inet_down", 0))),
             offer.get("geolocation", "?"),
-            "OVER BUDGET" if offer["over_budget"] else "",
+            "OVER BUDGET" if offer["over_budget"] else (
+                "legacy arch - slow long-context prefill"
+                if offer.get("legacy_arch") else ""),
         ])
     lines.append(console.table(
         ["offer", "gpu", "vram", "$/hr", "$/day", "$/mo", "+ one-off", "rel", "down",

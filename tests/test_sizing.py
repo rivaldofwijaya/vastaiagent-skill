@@ -528,3 +528,21 @@ def test_max_gpus_one_still_works_after_the_ceiling_guard():
     capped = sizing.viable_configs(geo, "int8", 32768, 4, "vllm", max_gpus=1)
     assert all(config["num_gpus"] == 1 for config in capped)
     assert any(config["num_gpus"] == 1 for config in capped)
+
+
+@pytest.mark.parametrize("name", [
+    "Tesla V100-SXM2-32GB", "Tesla P100", "Quadro RTX 6000", "Tesla T4", "GTX 1080 Ti",
+])
+def test_pre_ampere_cards_are_recognised_as_legacy(name):
+    assert sizing.is_legacy_arch(name) is True
+
+
+@pytest.mark.parametrize("name", ["RTX 4090", "A100 SXM4", "H100 SXM", "RTX A6000"])
+def test_catalog_cards_are_not_legacy(name):
+    assert sizing.is_legacy_arch(name) is False
+
+
+def test_an_unrecognised_name_is_not_annotated():
+    """Same posture as gpu_supports_quant: the unclassifiable is not silently labelled."""
+    assert sizing.is_legacy_arch("SuperGPU 9000") is False
+    assert sizing.is_legacy_arch(None) is False

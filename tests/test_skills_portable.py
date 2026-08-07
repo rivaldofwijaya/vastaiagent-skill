@@ -209,3 +209,16 @@ def test_deploy_skill_passes_the_all_in_projection_to_preflight():
 def test_sizing_skill_documents_the_gpu_count_control():
     text = read_text(SKILLS_DIR / "llm-sizing" / "SKILL.md")
     assert "--max-gpus" in text
+
+
+def test_no_skill_or_script_still_calls_the_field_candidates():
+    for path in list(skill_text_files()) + sorted(
+            (REPO_ROOT / "scripts").rglob("*.py")):
+        assert '"candidates"' not in read_text(path), path
+        assert "gpu.candidates" not in read_text(path), path
+
+
+def test_deploy_skill_says_reference_gpus_is_not_a_filter():
+    text = (SKILLS_DIR / "vastai-deploy" / "SKILL.md").read_text(encoding="utf-8")
+    assert "reference_gpus" in text
+    assert "not sent to the offer search" in text

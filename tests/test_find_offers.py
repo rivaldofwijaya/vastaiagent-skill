@@ -18,7 +18,7 @@ def plan(**overrides):
         "quantization": "fp8", "stack": "vllm", "disk_gb": 60,
         "memory": {"weights_gb": 8.0, "kv_cache_gb": 8.0,
                     "overhead_gb": 3.0, "total_required_gb": 19.0},
-        "gpu": {"min_vram_gb": 24, "tensor_parallel": 1, "candidates": ["RTX_4090"]},
+        "gpu": {"min_vram_gb": 24, "tensor_parallel": 1, "reference_gpus": ["RTX_4090"]},
         "requirements": {"max_context": 32768, "concurrency": 8, "budget_usd_hr": 0.60},
         "artifact": {"download_gb": 28.6, "download_gb_source": "hf file sizes"},
     }
@@ -254,3 +254,49 @@ def test_the_table_shows_the_one_off_transfer_in_its_own_column():
     text = find_offers.render(result, plan())
     assert "+ one-off" in text
     assert "~$0.22" in text
+
+
+def test_a_legacy_card_is_annotated_and_not_dropped():
+    """A V100 does run int8 - slowly. Hiding it would state a hardware fact more strongly
+    than the catalog supports; not saying anything hid a real generational gap."""
+    offers = [priced_offer(id=1, gpu_name="Tesla V100-SXM2-32GB", dph_total=0.297),
+              priced_offer(id=2, gpu_name="RTX 4090", dph_total=0.297)]
+    ranked = find_offers.rank(offers, plan(quantization="int8"))
+    assert len(ranked) == 2
+    by_id = {row["id"]: row for row in ranked}
+    assert by_id[1]["legacy_arch"] is True
+    assert by_id[2]["legacy_arch"] is False
+
+
+def test_at_equal_price_a_legacy_offer_ranks_below_a_current_one():
+    offers = [priced_offer(id=1, gpu_name="Tesla V100-SXM2-32GB", dph_total=0.297),
+              priced_offer(id=2, gpu_name="RTX 4090", dph_total=0.297)]
+    ranked = find_offers.rank(offers, plan(quantization="int8"))
+    assert [row["id"] for row in ranked] == [2, 1]
+
+
+def test_ranking_is_still_by_price_first():
+    offers = [priced_offer(id=1, gpu_name="RTX 4090", dph_total=0.90),
+              priced_offer(id=2, gpu_name="Tesla V100-SXM2-32GB", dph_total=0.30)]
+    ranked = find_offers.rank(offers, plan(quantization="int8"))
+    assert [row["id"] for row in ranked] == [2, 1]
+
+
+def test_annotation_changes_no_offer_set():
+    offers = [priced_offer(id=1, gpu_name="Tesla V100-SXM2-32GB"),
+              priced_offer(id=2, gpu_name="SuperGPU 9000"),
+              priced_offer(id=3, gpu_name="RTX 4090")]
+    ranked = find_offers.rank(offers, plan(quantization="int8"))
+    assert sorted(row["id"] for row in ranked) == [1, 2, 3]
+
+
+def test_the_table_shows_the_legacy_note():
+    # dph_total is pinned under plan()'s default $0.60/hr budget so the OVER BUDGET
+    # marker (which shares this column) does not mask the legacy-arch note under test.
+    result = {"offers": find_offers.rank(
+                  [priced_offer(gpu_name="Tesla V100-SXM2-32GB", dph_total=0.30)],
+                  plan(quantization="int8")),
+              "used_relaxation": None, "tried": [], "dropped_incapable": 0}
+    text = find_offers.render(result, plan(quantization="int8"))
+    assert "legacy arch" in text
+    assert "slow long-context prefill" in text

@@ -165,7 +165,11 @@ def build_plan(geometry, requirements):
         "gpu": {
             "min_vram_gb": int(sizing.gib(gpu.vram_bytes)),
             "tensor_parallel": chosen["num_gpus"],
-            "candidates": [config["gpu_key"] for config in configs[:4]],
+            # What sizing considered, for the record. NOT sent to the offer search: only
+            # min_vram_gb and tensor_parallel reach the API, and the returned offers
+            # routinely contain GPUs absent from this list. It was named `candidates`,
+            # which read as an enforced filter.
+            "reference_gpus": [config["gpu_key"] for config in configs[:4]],
         },
         "disk_gb": sizing.recommended_disk_gb(geometry.param_count, quant, stack),
         "server_args": [],

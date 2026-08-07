@@ -139,6 +139,36 @@ def gpu_supports_quant(gpu_name, quant):
     return True
 
 
+def is_legacy_arch(gpu_name):
+    """Whether a vast.ai gpu_name is a pre-Ampere card, for advisory annotation only.
+
+    Recognition reuses LEGACY_ARCH_PATTERNS / LEGACY_ARCH_REGEXES rather than deriving a
+    second generational boundary: those are the cards this bundle already classifies, and
+    inventing a different cut-off would be a hardware claim the catalog cannot support.
+
+    This does NOT hide an offer. A V100 runs int8 - slowly, and its long-context prefill
+    is where the generational gap bites hardest. gpu_supports_quant already returns True
+    for every quantization outside bf16 and fp8, which is why an int8 plan can rank a
+    V100 first; the answer is to make the gap visible, not to decide for the operator.
+
+    An unrecognised name is NOT annotated, the same posture gpu_supports_quant takes.
+    """
+    entry = _match_catalog_entry(gpu_name)
+    if entry is not None:
+        # The catalog holds no pre-Ampere card, so any match is current-generation.
+        return False
+    normalized = _normalize_gpu_name(gpu_name)
+    if not normalized:
+        return False
+    for pattern in LEGACY_ARCH_PATTERNS:
+        if pattern in normalized:
+            return True
+    for regex in LEGACY_ARCH_REGEXES:
+        if regex.search(normalized):
+            return True
+    return False
+
+
 def gb(byte_count):
     """Bytes -> decimal gigabytes (10^9), the unit vendors quote model sizes in."""
     return byte_count / BYTES_PER_GB

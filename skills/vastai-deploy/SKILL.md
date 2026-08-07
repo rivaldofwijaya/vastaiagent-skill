@@ -79,11 +79,18 @@ control how many offers the API query may return, `--json` for the ranked result
 default and are tried in this order: halve context, quantize to fp8, then allow interruptible
 instances.
 
-Present the top candidates with live $/hr, projected daily and monthly cost, location,
+Present the top offers with live $/hr, projected daily and monthly cost, location,
 reliability, and the other fields shown by the script. If an offer was found only after a
 relaxation, say which one and what the user gave up. If nothing matched after all attempted
 relaxations, say so and include the script's non-zero result; do not present an unavailable
 price.
+
+> `deploy-plan.json` records `gpu.reference_gpus`: the GPU keys sizing considered. It is
+> **not sent to the offer search** — only `gpu.min_vram_gb` and `gpu.tensor_parallel` become
+> API requirements, so returned offers routinely include cards absent from that list. Offers
+> on pre-Ampere hardware are marked `legacy arch — slow long-context prefill` in the table and
+> carry `legacy_arch: true` in `--json`. Nothing is hidden: those cards do run the workload,
+> just slowly at long context, and at equal price they rank below a current-generation offer.
 
 ## Step 4 — approval gate
 

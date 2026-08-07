@@ -36,7 +36,7 @@ def test_plan_matches_the_documented_schema():
     assert set(plan["memory"]) == {
         "weights_gb", "kv_cache_gb", "recurrent_state_gb", "overhead_gb", "total_required_gb"
     }
-    assert set(plan["gpu"]) >= {"min_vram_gb", "tensor_parallel", "candidates"}
+    assert set(plan["gpu"]) >= {"min_vram_gb", "tensor_parallel", "reference_gpus"}
     assert set(plan["estimates"]) == {"decode_tok_s_per_stream", "aggregate_tok_s", "basis"}
 
 
@@ -552,3 +552,11 @@ def test_max_gpus_none_is_unaffected_by_the_ceiling_guard():
     geo = big_geometry()
     plan = size_model.build_plan(geo, {"quantization": "int8", "max_gpus": None})
     assert plan["gpu"]["tensor_parallel"] > 1
+
+
+def test_the_plan_names_reference_gpus_not_candidates():
+    """A populated list named `candidates` reads as an enforced filter. Only min_vram_gb
+    and tensor_parallel ever reach the API."""
+    plan = size_model.build_plan(geometry(), {"quantization": "int8"})
+    assert "candidates" not in plan["gpu"]
+    assert plan["gpu"]["reference_gpus"]
