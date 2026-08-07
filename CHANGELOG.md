@@ -5,7 +5,7 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.0.1] - 2026-08-08
 
 ### Fixed
 
@@ -16,6 +16,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it is billed once at startup and paid in full even by a run that fails to
   load — and a first-day all-in figure. The hourly, daily, and monthly figures
   keep their compute-only meaning.
+
+### Documentation
+
+- The README now covers what 1.0 actually does: the compute/transfer/storage
+  breakdown, the trained-context refusal and `--allow-context-extension`,
+  `--max-gpus`, preflight's SSH-key and state checks, that the download is
+  billed once at startup and paid even by a failed run, and that `status.py`
+  and `destroy.py` accept a positional instance id as well as `--instance`.
 
 ## [1.0.0] - 2026-08-07
 
@@ -110,4 +118,5 @@ without explicit approval.
   and `skills/vastai-deploy/references/troubleshooting.md` documents the
   remedy.
 
+[1.0.1]: https://github.com/rivaldofwijaya/vastai-agent-skill/releases/tag/v1.0.1
 [1.0.0]: https://github.com/rivaldofwijaya/vastai-agent-skill/releases/tag/v1.0.0
