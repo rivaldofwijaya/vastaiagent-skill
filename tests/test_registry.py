@@ -254,6 +254,24 @@ def test_extras_returns_a_named_breakdown():
         0.10 * 60 * (0.37 / (24 * 30)), abs=0.001)
 
 
+def test_extras_does_not_round_a_known_tiny_storage_charge_down_to_free():
+    """A 1-second-old run's pro-rated storage charge is real, known, and tiny enough that
+    round(x, 4) collapses it to exactly 0.0 - a stored claim of "free" for a charge that
+    is neither unknown nor actually free. This is reachable in normal use (any very
+    short-lived instance), not a corner case.
+
+    Derivation, auditable: $0.10/GB/mo x 60 GB x (1/3600) h / 720 h-per-month
+    = 2.3148148148148148e-06, which round(x, 4) turns into exactly 0.0 (confirmed below).
+    """
+    now = 1_000_000 + 1  # 1 second of billed time
+    true_charge = 0.10 * 60 * (1 / 3600.0) / (24 * 30)
+    assert round(true_charge, 4) == 0.0  # confirms the collapse this guards against
+
+    extras = registry.estimated_extras_usd(priced_row(), now)
+    assert extras["storage"] != 0.0
+    assert extras["storage"] == pytest.approx(true_charge)
+
+
 def test_a_row_written_before_this_change_reports_unknown_not_zero():
     """Old rows lack the fields entirely. Reporting $0.00 would say the transfer was
     free; reporting unknown says what is true."""

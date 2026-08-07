@@ -365,6 +365,34 @@ def test_a_known_nonzero_subcent_transfer_does_not_render_as_free():
     assert "~<$0.01" in text
 
 
+def test_rank_does_not_round_an_even_tinier_known_transfer_down_to_free():
+    """Live evidence: offer 35822237 carried inet_down_cost=1.3020833333333333e-06 against
+    a 12.0 decimal-GB download. round(transfer_once, 4) collapses that true charge to
+    exactly 0.0 - a stored claim of "free" for a real, known, nonzero amount - and
+    money_estimate never gets a chance to catch it, because it only ever sees the
+    already-collapsed 0.0.
+
+    Derivation, auditable: 12.0 decimal GB = 12.0 * 1e9 / 2**30 GiB = 11.175870895385742
+    GiB; 11.175870895385742 GiB * 1.3020833333333333e-06 $/GiB = 1.4551915228366852e-05,
+    which round(x, 4) turns into exactly 0.0 (confirmed below) but must not.
+    """
+    rate = 1.3020833333333333e-06
+    small_plan = plan()
+    small_plan["artifact"]["download_gb"] = 12.0
+    gib = 12.0 * 1_000_000_000 / (1024 ** 3)
+    true_charge = gib * rate
+    assert round(true_charge, 4) == 0.0  # confirms the collapse this guards against
+
+    ranked = find_offers.rank([priced_offer(id=35822237, inet_down_cost=rate)], small_plan)
+    assert ranked[0]["transfer_usd_once"] != 0.0
+    assert ranked[0]["transfer_usd_once"] == pytest.approx(true_charge)
+
+    result = {"offers": ranked, "used_relaxation": None, "tried": [], "dropped_incapable": 0}
+    text = find_offers.render(result, small_plan)
+    assert "~$0.00" not in text
+    assert "~<$0.01" in text
+
+
 def test_an_unknown_transfer_still_renders_unknown_not_the_subcent_marker():
     offer = priced_offer()
     del offer["inet_down_cost"]

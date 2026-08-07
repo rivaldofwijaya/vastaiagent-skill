@@ -12,7 +12,7 @@ import sys
 import time
 from pathlib import Path
 
-from vastlib import api, console, paths, sizing
+from vastlib import api, console, money, paths, sizing
 from vastlib.redaction import redact
 
 HOURS_PER_DAY = 24
@@ -81,12 +81,13 @@ def rank(offers, plan):
             None if download_gb is None
             else sizing.gib(download_gb * sizing.BYTES_PER_GB))
         transfer_once = _product(download_gib, down_cost)
-        annotated["transfer_usd_once"] = (
-            None if transfer_once is None else round(transfer_once, 4))
+        # round_nonzero, not round: a real, tiny charge must not be stored as an exact
+        # 0.0, which every downstream consumer (console.money_estimate, --json,
+        # teardown_summary) would then read as a claim the charge was free.
+        annotated["transfer_usd_once"] = money.round_nonzero(transfer_once)
         # vast.ai reports storage_cost as $/GB/month; the volume is the plan's disk_gb.
         storage_month = _product(storage_cost, disk_gb)
-        annotated["storage_usd_month"] = (
-            None if storage_month is None else round(storage_month, 4))
+        annotated["storage_usd_month"] = money.round_nonzero(storage_month)
 
         storage_day = None if storage_month is None else storage_month / DAYS_PER_MONTH
         first_day = _sum_or_none(annotated["daily_usd"], transfer_once, storage_day)

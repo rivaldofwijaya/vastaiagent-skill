@@ -9,7 +9,7 @@ reconcile rather than silently overwritten.
 import math
 import time
 
-from vastlib import api, paths
+from vastlib import api, money, paths
 
 REQUIRED_FIELDS = ("instance_id", "label", "model", "stack")
 
@@ -215,7 +215,10 @@ def estimated_extras_usd(row, now):
     disk_gb = _coerce_float(row.get("disk_gb"))
     hours = _billed_hours(row, now)
     if storage_rate is not None and disk_gb is not None and hours is not None:
-        storage = round(storage_rate * disk_gb * hours / HOURS_PER_MONTH, 4)
+        # round_nonzero, not round: a real, tiny pro-rated charge (routine for a
+        # short-lived instance) must not be stored as an exact 0.0, which every
+        # downstream consumer would then read as a claim the charge was free.
+        storage = money.round_nonzero(storage_rate * disk_gb * hours / HOURS_PER_MONTH)
 
     return {"transfer": transfer, "storage": storage}
 
@@ -240,7 +243,7 @@ def total_cost_usd(row, now):
         "compute": compute,
         "transfer": extras["transfer"],
         "storage": extras["storage"],
-        "total": None if compute is None else round(sum(known), 4),
+        "total": None if compute is None else money.round_nonzero(sum(known)),
         "incomplete": incomplete,
     }
 
