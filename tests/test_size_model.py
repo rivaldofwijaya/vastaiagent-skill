@@ -426,3 +426,27 @@ def test_sizing_never_probes_a_serve_model_equal_to_the_sized_model(monkeypatch)
         "--serve-model", "meta-llama/Llama-3.1-8B-Instruct", "--label", "same",
     ])
     assert calls == []
+
+
+def test_plan_records_the_download_estimate_and_its_basis():
+    plan = size_model.build_plan(geometry(), {"quantization": "int8"})
+    artifact = plan["artifact"]
+    assert artifact["download_gb"] > 0
+    assert "weights_bytes(int8)" in artifact["download_gb_source"]
+
+
+def test_the_download_estimate_is_a_separate_field_from_the_disk_figure():
+    """disk_gb is a provisioning number with padding in it; download_gb is a billed
+    volume. Folding one into the other is what made the bill wrong."""
+    plan = size_model.build_plan(geometry(), {"quantization": "int8"})
+    assert plan["artifact"]["download_gb"] != plan["disk_gb"]
+
+
+def test_the_report_labels_the_download_estimate_as_an_estimate():
+    geo = geometry()
+    plan = size_model.build_plan(geo, {"quantization": "int8"})
+    report = size_model.render_report(geo, size_model.three_options(
+        geo, {"quantization": "int8"}), plan)
+    assert "~" in report
+    assert "one-off download" in report
+    assert plan["artifact"]["download_gb_source"] in report

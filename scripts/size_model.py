@@ -154,6 +154,20 @@ def build_plan(geometry, requirements):
         plan["mmproj_file"] = requirements["mmproj_file"]
     if requirements.get("no_mmproj"):
         plan["no_mmproj"] = True
+
+    # The one-off inbound transfer this deployment will be billed for. Recorded here
+    # because find_offers is the only place that has the per-GB rate, and it has no
+    # geometry to derive a volume from. Estimated, and its basis travels with it.
+    download, download_source = sizing.download_gb(
+        geometry, quant, stack,
+        hf_file=requirements.get("hf_file"),
+        mmproj_file=requirements.get("mmproj_file"),
+        no_mmproj=bool(requirements.get("no_mmproj")),
+    )
+    plan["artifact"] = {
+        "download_gb": download,
+        "download_gb_source": download_source,
+    }
     return plan
 
 
@@ -282,6 +296,13 @@ def render_report(geometry, options, plan=None):
         sizing.gb(breakdown["overhead"] * options[0]["config"]["num_gpus"])))
     lines.append("  total required                              = {:.2f} GB".format(
         sizing.gb(breakdown["total"])))
+
+    artifact = (plan or {}).get("artifact") or {}
+    if artifact.get("download_gb") is not None:
+        lines.append("\n  one-off download (est.) = ~{:.1f} GB  (basis: {})".format(
+            artifact["download_gb"], artifact["download_gb_source"]))
+        lines.append("  This is transfer volume, billed once at startup at the offer's "
+                     "$/GB rate. find_offers.py turns it into dollars.")
 
     rows = []
     for option in options:
