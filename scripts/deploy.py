@@ -914,13 +914,15 @@ def main(argv=None):
         "  cost  : ${:.3f}/hr = ${:.2f}/day = ${:.2f}/month".format(
             projection["hourly"], projection["daily"], projection["monthly"]),
         *secrets_to_hide))
+    transfer_value = projection["transfer_usd_once"]
+    estimated_word = "estimated " if transfer_value is not None else ""
     console.emit(_redact(
-        "  + one-off : {} estimated inbound transfer, billed once at startup, paid "
-        "in full even if the deployment fails to load".format(
-            console.money_estimate(projection["transfer_usd_once"])),
+        "  xfer  : {} {}inbound transfer, billed once at startup, paid in full even "
+        "if the deployment fails to load".format(
+            console.money_estimate(transfer_value), estimated_word),
         *secrets_to_hide))
     console.emit(_redact(
-        "  first day : {} all-in (compute + transfer + pro-rated storage)".format(
+        "  day 1 : {} all-in (compute + transfer + pro-rated storage)".format(
             console.money_estimate(projection["first_day_usd"])),
         *secrets_to_hide))
     console.emit(_redact(

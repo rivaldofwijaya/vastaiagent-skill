@@ -1404,11 +1404,35 @@ def test_gate_names_the_one_off_transfer_as_estimated_and_paid_even_on_failure(
     assert client.created == []
     output = capsys.readouterr().out
     assert "~$0.22" in output
-    assert "one-off" in output
+    assert "xfer" in output
+    assert "inbound transfer" in output
     assert "estimated" in output
     assert "fails to load" in output
     assert "~$8.38" in output
-    assert "first day" in output
+    assert "day 1" in output
+
+
+def test_gate_labels_all_share_the_same_colon_column(monkeypatch, capsys):
+    """model/gpu/cost/xfer/day 1/quote are the same block; a staggered colon on the two
+    new lines would visibly break the convention every other line in it follows."""
+    priced = offer()
+    priced.update({"transfer_usd_once": 0.2234, "first_day_usd": 8.3834})
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    write_offers_cache(offers=[priced])
+    client = StubClient()
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+
+    deploy.main(["--plan", "llama31-8b-fp8", "--offer", "111"])
+
+    output = capsys.readouterr().out
+    labeled = [line for line in output.splitlines()
+               if line.startswith("  ") and ":" in line
+               and line.split(":", 1)[0].strip() in
+               {"model", "gpu", "cost", "xfer", "day 1", "quote"}]
+    assert len(labeled) == 6
+    colon_columns = {line.index(":") for line in labeled}
+    assert colon_columns == {8}
 
 
 def test_gate_prints_unknown_not_dollar_zero_when_rates_are_missing(monkeypatch, capsys):
@@ -1424,6 +1448,11 @@ def test_gate_prints_unknown_not_dollar_zero_when_rates_are_missing(monkeypatch,
     output = capsys.readouterr().out
     assert "unknown" in output
     assert "$0.00" not in output
+    assert "fails to load" in output
+    # "estimated" must not attach itself to an unknown value - there is nothing to
+    # call an estimate when there is no number at all.
+    assert "unknown estimated" not in output
+    assert "unknown inbound transfer" in output
 
 
 def test_gate_renders_a_subcent_transfer_as_a_floor_not_zero(monkeypatch, capsys):
