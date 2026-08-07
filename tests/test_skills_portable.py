@@ -222,3 +222,98 @@ def test_deploy_skill_says_reference_gpus_is_not_a_filter():
     text = (SKILLS_DIR / "vastai-deploy" / "SKILL.md").read_text(encoding="utf-8")
     assert "reference_gpus" in text
     assert "not sent to the offer search" in text
+
+
+@pytest.mark.parametrize("path", all_skill_files(), ids=lambda path: path.parent.name)
+def test_bundle_root_ladder_has_four_steps_in_order(path):
+    body = skill_body(path)
+    ladder = body[body.index("## Step 0"):body.index("## Step 1")]
+    env = ladder.index("VASTAI_LLM_ROOT")
+    walk = ladder.index("walk upward")
+    glob = ladder.index("*/scripts/vastlib/")
+    ask = ladder.index("ask the user")
+    assert env < walk < glob < ask, ladder
+
+
+@pytest.mark.parametrize("path", all_skill_files(), ids=lambda path: path.parent.name)
+def test_the_downward_glob_covers_the_split_install_layout(path):
+    ladder = skill_body(path)
+    ladder = ladder[ladder.index("## Step 0"):ladder.index("## Step 1")]
+    assert ".claude/*/scripts/vastlib/" in ladder
+    # Several matches must be disambiguated by asking, never by a silent pick.
+    assert "more than one" in ladder or "several" in ladder
+    assert "list" in ladder.lower()
+
+
+@pytest.mark.parametrize("path", all_skill_files(), ids=lambda path: path.parent.name)
+def test_the_env_var_is_named_as_the_answer_for_split_installs(path):
+    ladder = skill_body(path)
+    ladder = ladder[ladder.index("## Step 0"):ladder.index("## Step 1")]
+    assert "split" in ladder.lower()
+
+
+def test_readme_documents_the_env_var_for_the_split_layout():
+    text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "VASTAI_LLM_ROOT" in text
+    assert "split" in text.lower()
+
+
+def _resolve_root(start, env=None):
+    """The four-step ladder, implemented exactly as the SKILL.md files describe it.
+
+    Mirrors the documented procedure so the documentation and this test cannot drift:
+    if this function needs a step the skills do not state, the skills are wrong.
+    """
+    if env:
+        return [Path(env)]
+    visited = []
+    current = Path(start).resolve()
+    while True:
+        visited.append(current)
+        if (current / "scripts" / "vastlib").is_dir():
+            return [current]
+        if current.parent == current:
+            break
+        current = current.parent
+    matches = []
+    for directory in visited:
+        for pattern in ("*/scripts/vastlib", ".claude/*/scripts/vastlib"):
+            # A walk that reaches the real filesystem root can encounter
+            # platform-special directories (e.g. macOS's /.resolve) that raise
+            # OSError on stat instead of behaving like an empty directory.
+            # Skip what can't be globbed rather than letting the walk crash.
+            try:
+                hits = sorted(directory.glob(pattern))
+            except OSError:
+                continue
+            for hit in hits:
+                root = hit.parent.parent
+                if root not in matches:
+                    matches.append(root)
+    return matches
+
+
+def test_a_single_tree_layout_resolves_by_walking_up(tmp_path):
+    root = tmp_path / "bundle"
+    (root / "scripts" / "vastlib").mkdir(parents=True)
+    start = root / "skills" / "llm-sizing"
+    start.mkdir(parents=True)
+    assert _resolve_root(start) == [root]
+
+
+def test_a_split_layout_resolves_by_the_downward_glob(tmp_path):
+    claude = tmp_path / ".claude"
+    start = claude / "skills" / "llm-sizing"
+    start.mkdir(parents=True)
+    root = claude / "vastai-agent-skill"
+    (root / "scripts" / "vastlib").mkdir(parents=True)
+    assert _resolve_root(start) == [root]
+
+
+def test_two_matching_candidates_are_both_returned_for_the_agent_to_ask_about(tmp_path):
+    claude = tmp_path / ".claude"
+    start = claude / "skills" / "llm-sizing"
+    start.mkdir(parents=True)
+    for name in ("vastai-agent-skill", "vastai-agent-skill-old"):
+        (claude / name / "scripts" / "vastlib").mkdir(parents=True)
+    assert len(_resolve_root(start)) == 2
