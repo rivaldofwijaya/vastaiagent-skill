@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 import verify_endpoint
-from vastlib import api, console, paths, registry, stacks
+from vastlib import api, console, paths, registry, sshkeys, stacks
 from vastlib.redaction import redact
 
 DEFAULT_WAIT_S = 1800
@@ -772,6 +772,34 @@ def _post_creation(client, instance_id, plan, timeout_s, json_output, generated_
         return 1
 
 
+def ensure_ssh_key_registered(client, secrets_to_hide=()):
+    """Refuse to create an instance that would have no diagnostic way into it.
+
+    preflight.py runs the same check, but it is a separate documented step that
+    deploy.py never invokes; a skipped Step 1 would otherwise still produce a
+    billing instance with no way in. Both paths call sshkeys.ensure_registered, so
+    they cannot drift.
+    """
+    keys = sshkeys.local_public_keys()
+    if not keys:
+        console.error("no SSH public key found in ~/.ssh, so this instance would have no "
+                      "way in if the model server fails to start")
+        console.emit(sshkeys.KEYGEN_REMEDIATION, stream=sys.stderr)
+        return False
+    chosen = keys[0]
+    try:
+        outcome = sshkeys.ensure_registered(client, chosen["key"])
+    except api.ApiError as exc:
+        console.error("could not check or register the account's SSH keys: {}".format(
+            _redact(str(exc), *secrets_to_hide)))
+        console.emit("Nothing was created. Retry, or check "
+                     "https://cloud.vast.ai/manage-keys/ if it persists.", stream=sys.stderr)
+        return False
+    console.emit(_redact("  ssh key: {} - {}".format(
+        chosen["path"].name, outcome["detail"]), *secrets_to_hide))
+    return True
+
+
 def main(argv=None):
     _warn_leftover_attempts()
     import os
@@ -860,6 +888,9 @@ def main(argv=None):
         console.emit(_redact(
             "FORCE: a second billing instance is being created under existing label {!r}."
             .format(label), *secrets_to_hide))
+
+    if not ensure_ssh_key_registered(client, secrets_to_hide):
+        return 1
 
     try:
         instance_id = create(client, plan, offer, generated_key, hf_token, label)

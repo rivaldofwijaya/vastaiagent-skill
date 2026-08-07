@@ -15,6 +15,17 @@ def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setenv("VASTAI_LLM_HOME", str(tmp_path / "state"))
 
 
+@pytest.fixture(autouse=True)
+def local_ssh_key(monkeypatch, tmp_path):
+    """Every deploy path now checks for a registered SSH key. Give the suite one by
+    default; the tests that care about its absence override this."""
+    from vastlib import sshkeys
+
+    key = {"path": tmp_path / ".ssh" / "id_ed25519.pub",
+           "key": "ssh-ed25519 AAAAKEY registered@host"}
+    monkeypatch.setattr(sshkeys, "local_public_keys", lambda home=None: [key])
+
+
 def plan():
     return {
         "label": "llama31-8b-fp8", "model": "meta-llama/Llama-3.1-8B-Instruct",
@@ -70,6 +81,14 @@ class StubClient:
 
     def destroy_instance(self, instance_id):
         self.destroyed.append(instance_id)
+
+    def list_ssh_keys(self):
+        return {"ssh_keys": [{"public_key": "ssh-ed25519 AAAAKEY registered@host"}]}
+
+    def attach_ssh_key(self, public_key):
+        self.attached = getattr(self, "attached", [])
+        self.attached.append(public_key)
+        return {"success": True}
 
 
 def test_generated_key_is_long_and_unique():
@@ -1180,3 +1199,51 @@ def test_llamacpp_dry_run_uses_a_plan_the_sizing_script_actually_wrote(monkeypat
     assert "-c 65536" in onstart          # 16384 per sequence x 4 slots
     assert "-hf vendor/Model-GGUF" in onstart
     assert "--hf-file Model-Q8_0.gguf" in onstart
+
+
+def test_deploy_refuses_to_create_without_a_local_ssh_key(monkeypatch, capsys):
+    from vastlib import sshkeys
+
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    write_offers_cache()
+    client = StubClient()
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+    monkeypatch.setattr(sshkeys, "local_public_keys", lambda home=None: [])
+
+    exit_code = deploy.main(["--plan", "llama31-8b-fp8", "--offer", "111", "--yes"])
+    assert exit_code == 1
+    assert client.created == []
+    assert "ssh-keygen -t ed25519" in capsys.readouterr().err
+
+
+def test_deploy_registers_an_unregistered_key_before_creating(monkeypatch, capsys):
+    from vastlib import sshkeys
+
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    write_offers_cache()
+    client = StubClient()
+    client.list_ssh_keys = lambda: {"ssh_keys": []}
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+    monkeypatch.setattr(deploy, "_post_creation", lambda *a, **k: 0)
+
+    assert deploy.main(["--plan", "llama31-8b-fp8", "--offer", "111", "--yes"]) == 0
+    assert getattr(client, "attached", []) == ["ssh-ed25519 AAAAKEY registered@host"]
+    assert len(client.created) == 1
+
+
+def test_deploy_refuses_to_create_when_the_ssh_api_fails(monkeypatch, capsys):
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    write_offers_cache()
+    client = StubClient()
+
+    def boom():
+        raise api.ApiError("HTTP 500")
+
+    client.list_ssh_keys = boom
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+
+    assert deploy.main(["--plan", "llama31-8b-fp8", "--offer", "111", "--yes"]) == 1
+    assert client.created == []
