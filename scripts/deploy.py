@@ -77,11 +77,19 @@ def generate_api_key():
 
 
 def plan_projection(plan, offer):
+    """hourly/daily/monthly are compute-only rates, unchanged by the keys below.
+
+    transfer_usd_once and first_day_usd are read straight off the offer - find_offers.rank
+    already computed them onto the offers cache that _lookup_offer reads from - never
+    recomputed here. Each is None, not 0.0, when the offer carries no rate for it.
+    """
     hourly = float(offer.get("dph_total") or 0.0)
     return {
         "hourly": round(hourly, 4),
         "daily": round(hourly * HOURS_PER_DAY, 2),
         "monthly": round(hourly * HOURS_PER_DAY * DAYS_PER_MONTH, 2),
+        "transfer_usd_once": offer.get("transfer_usd_once"),
+        "first_day_usd": offer.get("first_day_usd"),
     }
 
 
@@ -905,6 +913,15 @@ def main(argv=None):
     console.emit(_redact(
         "  cost  : ${:.3f}/hr = ${:.2f}/day = ${:.2f}/month".format(
             projection["hourly"], projection["daily"], projection["monthly"]),
+        *secrets_to_hide))
+    console.emit(_redact(
+        "  + one-off : {} estimated inbound transfer, billed once at startup, paid "
+        "in full even if the deployment fails to load".format(
+            console.money_estimate(projection["transfer_usd_once"])),
+        *secrets_to_hide))
+    console.emit(_redact(
+        "  first day : {} all-in (compute + transfer + pro-rated storage)".format(
+            console.money_estimate(projection["first_day_usd"])),
         *secrets_to_hide))
     console.emit(_redact(
         "  quote : from find_offers.py cache, fetched {}. Not a live re-check; vast.ai "
