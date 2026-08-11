@@ -22,7 +22,7 @@ description: Use when a user wants to actually deploy an LLM to a vast.ai GPU in
    directory if it has one (a dot-prefixed directory such as `.claude/` is one example):
    `.claude/*/scripts/vastlib/`. This is what finds a split install, where the walk goes up
    past a harness's skills directory (such as `.claude/skills/`) while the scripts sit in a
-   sibling branch (such as `.claude/vastai-agent-skill/scripts/vastlib/`). If exactly one
+   sibling branch (such as `.claude/vastaiagent-skill/scripts/vastlib/`). If exactly one
    directory matches, its `scripts/vastlib/` parent is the root. If several match,
    ask the user which one, listing them — do not pick silently.
 4. Otherwise, ask the user for the path to their checkout. Do not guess.

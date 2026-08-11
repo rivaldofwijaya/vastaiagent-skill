@@ -299,7 +299,7 @@ def test_a_split_layout_resolves_by_the_downward_glob(tmp_path):
     claude = tmp_path / ".claude"
     start = claude / "skills" / "llm-sizing"
     start.mkdir(parents=True)
-    root = claude / "vastai-agent-skill"
+    root = claude / "vastaiagent-skill"
     (root / "scripts" / "vastlib").mkdir(parents=True)
     assert _resolve_root(start) == [root]
 
@@ -308,7 +308,7 @@ def test_two_matching_candidates_are_both_returned_for_the_agent_to_ask_about(tm
     claude = tmp_path / ".claude"
     start = claude / "skills" / "llm-sizing"
     start.mkdir(parents=True)
-    for name in ("vastai-agent-skill", "vastai-agent-skill-old"):
+    for name in ("vastaiagent-skill", "vastaiagent-skill-old"):
         (claude / name / "scripts" / "vastlib").mkdir(parents=True)
     assert len(_resolve_root(start)) == 2
 

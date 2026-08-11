@@ -118,5 +118,5 @@ without explicit approval.
   and `skills/vastai-deploy/references/troubleshooting.md` documents the
   remedy.
 
-[1.0.1]: https://github.com/rivaldofwijaya/vastai-agent-skill/releases/tag/v1.0.1
-[1.0.0]: https://github.com/rivaldofwijaya/vastai-agent-skill/releases/tag/v1.0.0
+[1.0.1]: https://github.com/rivaldofwijaya/vastaiagent-skill/releases/tag/v1.0.1
+[1.0.0]: https://github.com/rivaldofwijaya/vastaiagent-skill/releases/tag/v1.0.0
