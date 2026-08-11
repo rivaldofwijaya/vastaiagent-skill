@@ -5,6 +5,21 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.2] - 2026-08-11
+
+### Changed
+
+- The project is now named `vastaiagent-skill` throughout: the Python package,
+  the Claude Code plugin, the repository, and the documented checkout paths.
+  The repository moved to
+  `https://github.com/rivaldofwijaya/vastaiagent-skill`; GitHub redirects the
+  old URL, so an existing clone keeps working, but a remote pointing at
+  `vastai-agent-skill` is worth updating with
+  `git remote set-url origin https://github.com/rivaldofwijaya/vastaiagent-skill.git`.
+  Nothing else changed — no script, flag, plan format, or output moved, and the
+  three skill names (`llm-sizing`, `vastai-deploy`, `vastai-manage`) are
+  unchanged.
+
 ## [1.0.1] - 2026-08-08
 
 ### Fixed
@@ -118,5 +133,6 @@ without explicit approval.
   and `skills/vastai-deploy/references/troubleshooting.md` documents the
   remedy.
 
+[1.0.2]: https://github.com/rivaldofwijaya/vastaiagent-skill/releases/tag/v1.0.2
 [1.0.1]: https://github.com/rivaldofwijaya/vastaiagent-skill/releases/tag/v1.0.1
 [1.0.0]: https://github.com/rivaldofwijaya/vastaiagent-skill/releases/tag/v1.0.0
