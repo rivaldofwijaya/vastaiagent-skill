@@ -1,4 +1,4 @@
-# vastai-agent-skill
+# vastaiagent-skill
 
 Deploy and manage an LLM inference endpoint on [vast.ai](https://vast.ai) from your AI coding
 agent. It picks a cost-effective GPU configuration for a given model, rents the machine, starts
@@ -24,7 +24,7 @@ you want to serve a gated model. `pytest` is used for development only.
 Clone the repository anywhere you like:
 
 ```
-git clone https://github.com/rivaldofwijaya/vastai-agent-skill.git
+git clone https://github.com/rivaldofwijaya/vastaiagent-skill.git
 ```
 
 Without git, download the repository zip from the project page and unpack it. Nothing in the

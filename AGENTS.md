@@ -1,4 +1,4 @@
-# vastai-agent-skill
+# vastaiagent-skill
 
 Three skills for renting GPUs on vast.ai and serving an LLM on them. Each lives in
 `skills/<name>/SKILL.md`; read the one that matches the request.
