@@ -90,11 +90,14 @@ def test_tls_failure_is_reported_as_tls_not_as_generic_failure():
 def test_balance_check_fails_when_projected_cost_exceeds_balance():
     result = preflight.check_balance({"balance": 1.0}, projected_usd=8.16)
     assert result["ok"] is False
+    assert result["status"] == "failed"
     assert "8.16" in result["detail"]
 
 
 def test_balance_check_passes_with_headroom():
-    assert preflight.check_balance({"balance": 25.0}, projected_usd=8.16)["ok"] is True
+    result = preflight.check_balance({"balance": 25.0}, projected_usd=8.16)
+    assert result["ok"] is True
+    assert result["status"] == "verified"
 
 
 def test_preflight_uses_credit_when_balance_is_zero():
@@ -111,8 +114,32 @@ def test_preflight_uses_credit_when_balance_is_zero():
 
 def test_preflight_reports_unknown_when_no_balance_field_is_present():
     result = preflight.check_balance({"email": "a@b.c"}, projected_usd=1.50)
+    assert result["ok"] is True
+    assert result["status"] == "could-not-verify"
     assert "$0.00" not in result["detail"]
     assert "unknown" in result["detail"].lower()
+
+
+def test_unknown_balance_stays_non_failing_and_renders_as_a_warning(monkeypatch, capsys):
+    monkeypatch.setenv("VASTAI_API_KEY", "k")
+    monkeypatch.setattr(
+        preflight.sshkeys, "local_public_keys",
+        lambda home=None: [{"path": Path("id_ed25519.pub"), "key": ED25519 + " me@here"}])
+    client = StubClient(user={"email": "a@b.c"})
+
+    result = preflight.run_all(projected_usd=1.50, client=client)
+    balance = next(check for check in result["checks"] if check["name"] == "balance")
+    assert result["ok"] is True
+    assert balance["status"] == "could-not-verify"
+
+    monkeypatch.setattr(preflight, "run_all", lambda *args, **kwargs: result)
+    assert preflight.main([]) == 0
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    balance_line = next(line for line in output.splitlines() if "balance:" in line)
+    assert balance_line.startswith("⚠ WARNING:")
+    assert not balance_line.startswith("✓")
+    assert balance["remediation"] in output
 
 
 def test_run_all_stops_at_first_failure(monkeypatch, tmp_path):

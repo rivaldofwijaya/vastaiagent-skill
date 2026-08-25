@@ -23,8 +23,11 @@ def env_set_command(name, value_placeholder):
     ).format(name=name, value=value_placeholder)
 
 
-def _result(name, ok, detail, remediation=""):
-    return {"name": name, "ok": ok, "detail": detail, "remediation": remediation}
+def _result(name, ok, detail, remediation="", status=None):
+    result = {"name": name, "ok": ok, "detail": detail, "remediation": remediation}
+    if status is not None:
+        result["status"] = status
+    return result
 
 
 def check_interpreter():
@@ -188,6 +191,7 @@ def check_balance(user, projected_usd, projected_transfer_usd=None):
             "vast.ai did not return a usable credit or balance figure, so this could not "
             "be checked. Confirm you have enough funds at "
             "https://cloud.vast.ai/billing/ before deploying.",
+            status="could-not-verify",
         )
     detail = "{} ${:.2f}, {}".format(field, amount, projection)
     if projected_usd and amount < projected_usd:
@@ -196,8 +200,9 @@ def check_balance(user, projected_usd, projected_transfer_usd=None):
             "Add credit at https://cloud.vast.ai/billing/ before deploying, or choose a "
             "cheaper offer. vast.ai destroys instances when the balance runs out. Note "
             "the one-off transfer is paid in full even by a run that fails to load.",
+            status="failed",
         )
-    return _result("balance", True, detail)
+    return _result("balance", True, detail, status="verified")
 
 
 def run_all(projected_usd=0.0, client=None, projected_transfer_usd=None):
@@ -252,7 +257,10 @@ def main(argv=None):
 
     console.emit(console.heading("Preflight"))
     for check in result["checks"]:
-        if check["ok"]:
+        if check.get("status") == "could-not-verify":
+            console.warn("{}: {}".format(check["name"], check["detail"]))
+            console.emit(check["remediation"])
+        elif check["ok"]:
             console.ok("{}: {}".format(check["name"], check["detail"]))
         else:
             console.emit("✗ {}: {}".format(check["name"], check["detail"]))

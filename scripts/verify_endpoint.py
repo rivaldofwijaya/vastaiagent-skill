@@ -257,10 +257,13 @@ def _advertised_context_length(payload, model):
     return None
 
 
-def _context_probe_completion(base_url, api_key, model, opener=None):
-    """Send a SMALL max_tokens request, proving the server accepts a request at the
-    configured window without asking it to emit the entire window as output. Used only
-    when the server does not advertise its context length via /v1/models.
+def _context_probe_completion(base_url, api_key, model, requested_context=None,
+                              opener=None):
+    """Send a SMALL max_tokens request, confirming the completion endpoint responds.
+
+    This does not exercise the configured window. It is used only when the server does
+    not advertise its context length via /v1/models, and therefore returns an explicit
+    could-not-verify result when the small request succeeds.
     """
     url = base_url.rstrip("/") + "/v1/chat/completions"
     body = {
@@ -275,26 +278,26 @@ def _context_probe_completion(base_url, api_key, model, opener=None):
             payload = json.loads(raw_body)
     except urllib.error.HTTPError as exc:
         detail = _redact(exc.read().decode("utf-8", errors="replace"), api_key)
-        return {"ok": False, "accepted_tokens": None,
+        return {"ok": False, "status": "failed", "accepted_tokens": None,
                 "detail": "server rejected a {}-token context probe: {}".format(
                     CONTEXT_PROBE_TOKENS, detail[:300])}
     except urllib.error.URLError as exc:
-        return {"ok": False, "accepted_tokens": None,
+        return {"ok": False, "status": "failed", "accepted_tokens": None,
                 "detail": "could not reach {}: {}".format(
                     url, _redact(str(exc.reason), api_key))}
     except ssl.SSLError:
         raise
     except TRANSIENT_CONNECTION_ERRORS as exc:
-        return {"ok": False, "accepted_tokens": None,
+        return {"ok": False, "status": "failed", "accepted_tokens": None,
                 "detail": _transient_connection_detail(exc)}
     except ValueError:
         detail = _redact(raw_body, api_key)[:300]
-        return {"ok": False, "accepted_tokens": None,
+        return {"ok": False, "status": "failed", "accepted_tokens": None,
                 "detail": "server returned a non-JSON response for a {}-token context "
                          "probe: {}".format(CONTEXT_PROBE_TOKENS, detail)}
 
     if not isinstance(payload, dict):
-        return {"ok": False, "accepted_tokens": None,
+        return {"ok": False, "status": "failed", "accepted_tokens": None,
                 "detail": "server returned no completion for a {}-token context "
                          "probe".format(CONTEXT_PROBE_TOKENS)}
     if "error" in payload:
@@ -305,12 +308,12 @@ def _context_probe_completion(base_url, api_key, model, opener=None):
                 error_message = json.dumps(error, ensure_ascii=False)
         else:
             error_message = str(error)
-        return {"ok": False, "accepted_tokens": None,
+        return {"ok": False, "status": "failed", "accepted_tokens": None,
                 "detail": "server returned an error for a {}-token context probe: {}".format(
                     CONTEXT_PROBE_TOKENS, _redact(str(error_message), api_key)[:300])}
     choices = payload.get("choices")
     if not isinstance(choices, list) or not choices:
-        return {"ok": False, "accepted_tokens": None,
+        return {"ok": False, "status": "failed", "accepted_tokens": None,
                 "detail": "server returned no completion for a {}-token context "
                          "probe".format(CONTEXT_PROBE_TOKENS)}
     choice = choices[0]
@@ -326,13 +329,17 @@ def _context_probe_completion(base_url, api_key, model, opener=None):
     if not isinstance(content, str) or not content.strip():
         detail = "server returned a completion with no content for a {}-token context " \
             "probe".format(CONTEXT_PROBE_TOKENS)
-        return {"ok": False, "accepted_tokens": None,
+        return {"ok": False, "status": "failed", "accepted_tokens": None,
                 "detail": _redact(detail, api_key)}
 
-    detail = ("server accepted a {}-token completion probe; no advertised context "
-              "window was found in /v1/models, so the true window is unverified"
-              ).format(CONTEXT_PROBE_TOKENS)
-    return {"ok": True, "accepted_tokens": None, "detail": _redact(detail, api_key)}
+    requested = ("the requested {}-token context".format(requested_context)
+                 if requested_context is not None else "the requested context")
+    detail = ("server accepted a {}-token completion probe, but {} was never "
+              "exercised; no advertised context window was found in /v1/models, "
+              "so the true window could not be verified").format(
+                  CONTEXT_PROBE_TOKENS, requested)
+    return {"ok": True, "status": "could-not-verify", "accepted_tokens": None,
+            "detail": _redact(detail, api_key)}
 
 
 def probe_context_limit(base_url, api_key, model, requested_context, opener=None):
@@ -351,17 +358,17 @@ def probe_context_limit(base_url, api_key, model, requested_context, opener=None
             payload = json.loads(raw_body)
     except urllib.error.HTTPError as exc:
         detail = _redact(exc.read().decode("utf-8", errors="replace"), api_key)
-        return {"ok": False, "accepted_tokens": None,
+        return {"ok": False, "status": "failed", "accepted_tokens": None,
                 "detail": "HTTP {} from /v1/models while probing context: {}".format(
                     exc.code, detail[:200])}
     except urllib.error.URLError as exc:
-        return {"ok": False, "accepted_tokens": None,
+        return {"ok": False, "status": "failed", "accepted_tokens": None,
                 "detail": "could not reach {}: {}".format(
                     models_url, _redact(str(exc.reason), api_key))}
     except ssl.SSLError:
         raise
     except TRANSIENT_CONNECTION_ERRORS as exc:
-        return {"ok": False, "accepted_tokens": None,
+        return {"ok": False, "status": "failed", "accepted_tokens": None,
                 "detail": _transient_connection_detail(exc)}
     except ValueError:
         payload = None
@@ -372,7 +379,7 @@ def probe_context_limit(base_url, api_key, model, requested_context, opener=None
             advertised)
         if requested_context is None:
             detail += ("; the plan's requested context was unavailable for comparison")
-            return {"ok": True, "accepted_tokens": advertised,
+            return {"ok": True, "status": "verified", "accepted_tokens": advertised,
                     "detail": _redact(detail, api_key)}
         requested_context = int(requested_context)
         if requested_context > advertised:
@@ -383,7 +390,7 @@ def probe_context_limit(base_url, api_key, model, requested_context, opener=None
                 "was not enough KV-cache memory for the requested window — re-run with "
                 "a smaller context or a larger/more-VRAM card."
             ).format(requested_context, advertised)
-            return {"ok": False, "accepted_tokens": advertised,
+            return {"ok": False, "status": "failed", "accepted_tokens": advertised,
                     "detail": _redact(detail, api_key)}
         if requested_context < advertised:
             detail += (
@@ -391,9 +398,11 @@ def probe_context_limit(base_url, api_key, model, requested_context, opener=None
                 "server is configured more generously than requested, which is not a "
                 "failure".format(requested_context)
             )
-        return {"ok": True, "accepted_tokens": advertised, "detail": _redact(detail, api_key)}
+        return {"ok": True, "status": "verified", "accepted_tokens": advertised,
+                "detail": _redact(detail, api_key)}
 
-    return _context_probe_completion(base_url, api_key, model, opener=opener)
+    return _context_probe_completion(
+        base_url, api_key, model, requested_context=requested_context, opener=opener)
 
 
 def verify(base_url, api_key, model, expected=None, opener=None, clock=None,
@@ -421,7 +430,8 @@ def verify(base_url, api_key, model, expected=None, opener=None, clock=None,
 
     context = probe_context_limit(
         base_url, api_key, model, requested_context, opener=opener)
-    checks.append({"name": "context", "ok": context["ok"], "detail": context["detail"]})
+    checks.append({"name": "context", "ok": context["ok"],
+                   "status": context["status"], "detail": context["detail"]})
 
     measured = {
         "ttft_ms": completion["ttft_ms"],
@@ -469,8 +479,11 @@ def verify(base_url, api_key, model, expected=None, opener=None, clock=None,
 def render(result):
     lines = [console.heading("Endpoint verification")]
     for check in result["checks"]:
-        marker = "✓" if check["ok"] else "✗"
-        lines.append("{} {}: {}".format(marker, check["name"], check["detail"]))
+        if check.get("status") == "could-not-verify":
+            lines.append("⚠ WARNING: {}: {}".format(check["name"], check["detail"]))
+        else:
+            marker = "✓" if check["ok"] else "✗"
+            lines.append("{} {}: {}".format(marker, check["name"], check["detail"]))
     measured = result.get("measured") or {}
     if measured:
         rate = measured.get("tokens_per_second")
