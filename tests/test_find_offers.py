@@ -171,8 +171,38 @@ def test_main_writes_offers_cache_with_displayed_records_and_fetched_at(monkeypa
     assert isinstance(cached["fetched_at"], int)
     assert [o["id"] for o in cached["offers"]] == [111, 222]
     assert cached["offers"][0]["dph_total"] == 0.34
+    assert cached["used_relaxation"] is None
 
     assert "offers-llama31-8b-fp8.json" in capsys.readouterr().out
+
+
+def test_main_writes_relaxation_and_effective_plan_to_cache(monkeypatch, capsys):
+    monkeypatch.setattr(find_offers.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(find_offers.api, "VastClient",
+                        lambda *a, **k: StubClient([[], [], offers()]))
+
+    relaxed_plan = plan(
+        quantization="bf16",
+        memory={"weights_gb": 16.0, "kv_cache_gb": 8.0,
+                "overhead_gb": 3.0, "total_required_gb": 27.0},
+    )
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), relaxed_plan,
+                            restrict=False)
+
+    assert find_offers.main(["--plan", "llama31-8b-fp8"]) == 0
+
+    cached = json.loads(
+        paths.offers_path("llama31-8b-fp8").read_text(encoding="utf-8"))
+    relaxation = cached["used_relaxation"]
+    assert relaxation["name"] == "quantize_fp8"
+    assert relaxation["description"]
+    effective = relaxation["plan"]
+    assert effective["quantization"] == "fp8"
+    assert effective["requirements"]["max_context"] == 32768
+    assert effective["gpu"]["min_vram_gb"] == 22
+    assert effective["memory"]["total_required_gb"] == 19.0
+
+    assert "Offers written to:" in capsys.readouterr().out
 
 
 def priced_offer(**overrides):

@@ -300,10 +300,13 @@ def main(argv=None):
 
     label = plan.get("label") or options.plan
     offers_file = paths.offers_path(label)
+    # A fallback changes the plan that sized the offers. Keep that effective plan beside
+    # the records so deploy.py can refuse to launch a stricter server on the cheaper fit.
     paths.write_json_atomic(offers_file, {
         "label": label,
         "fetched_at": int(time.time()),
         "offers": result["offers"],
+        "used_relaxation": result["used_relaxation"],
     }, restrict=False)
 
     if options.json:

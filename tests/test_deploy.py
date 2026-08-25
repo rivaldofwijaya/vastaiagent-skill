@@ -10,6 +10,9 @@ from fixtures import load
 from vastlib import api, paths, registry
 
 
+_MISSING = object()
+
+
 @pytest.fixture(autouse=True)
 def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setenv("VASTAI_LLM_HOME", str(tmp_path / "state"))
@@ -41,12 +44,15 @@ def offer():
     return load("offers_search.json")["offers"][0]
 
 
-def write_offers_cache(label="llama31-8b-fp8", offers=None, fetched_at=None):
+def write_offers_cache(label="llama31-8b-fp8", offers=None, fetched_at=None,
+                       used_relaxation=_MISSING):
     payload = {
         "label": label,
         "fetched_at": int(time.time()) if fetched_at is None else fetched_at,
         "offers": offers if offers is not None else load("offers_search.json")["offers"],
     }
+    if used_relaxation is not _MISSING:
+        payload["used_relaxation"] = used_relaxation
     paths.write_json_atomic(paths.offers_path(label), payload, restrict=False)
     return payload
 
@@ -690,6 +696,69 @@ def test_dry_run_main_creates_nothing(monkeypatch, tmp_path, capsys):
     assert client.created == []
     assert registry.load()["deployments"] == []
     assert "/api/v0/asks/111/" in capsys.readouterr().out
+
+
+def test_deploy_refuses_a_relaxed_cache_against_the_strict_plan(
+        monkeypatch, capsys):
+    requested = plan()
+    requested["quantization"] = "bf16"
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), requested,
+                            restrict=False)
+    write_offers_cache(used_relaxation={
+        "name": "halve_context",
+        "description": "Halve max context to 8192 tokens, shrinking the KV cache",
+        "plan": {
+            "quantization": "fp8",
+            "requirements": {"max_context": 8192},
+            "gpu": {"min_vram_gb": 16},
+        },
+    })
+    client = StubClient()
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+    monkeypatch.setattr(deploy, "_post_creation", lambda *a, **k: 0)
+
+    exit_code = deploy.main([
+        "--plan", "llama31-8b-fp8", "--offer", "111", "--yes"
+    ])
+
+    assert exit_code == 1
+    assert client.created == []
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "these offers were priced for max_context 8192 / fp8" in output
+    assert "the plan asks for 32768 / bf16" in output
+    assert "size_model.py" in output
+    assert "find_offers.py" in output
+    assert "About to create" not in output
+
+
+def test_deploy_proceeds_with_a_new_strict_offers_cache(monkeypatch):
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    write_offers_cache(used_relaxation=None)
+    client = StubClient()
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+    monkeypatch.setattr(deploy, "_post_creation", lambda *a, **k: 0)
+
+    assert deploy.main([
+        "--plan", "llama31-8b-fp8", "--offer", "111", "--yes"
+    ]) == 0
+    assert len(client.created) == 1
+
+
+def test_deploy_accepts_an_old_offers_cache_without_relaxation_key(monkeypatch):
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    write_offers_cache()
+    client = StubClient()
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+    monkeypatch.setattr(deploy, "_post_creation", lambda *a, **k: 0)
+
+    assert deploy.main([
+        "--plan", "llama31-8b-fp8", "--offer", "111", "--yes"
+    ]) == 0
+    assert len(client.created) == 1
 
 
 def test_dry_run_fails_helpfully_without_cached_offers(capsys):

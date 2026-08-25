@@ -581,7 +581,69 @@ def _load_plan(reference):
 OFFER_STALE_THRESHOLD_S = 30 * 60
 
 
-def _load_cached_offer(label, offer_id):
+def _cached_plan_mismatch(data, plan):
+    """Return a refusal for a known relaxed cache that does not match `plan`.
+
+    A cache from before relaxation metadata existed has no `used_relaxation` key and is
+    intentionally left alone: its pricing basis is unknown, not silently treated as zero
+    or as a newly relaxed plan. New relaxed caches carry the effective plan, which is the
+    only safe basis for deciding whether the launch command describes the priced rental.
+    """
+    if "used_relaxation" not in data or data["used_relaxation"] is None:
+        return None
+
+    relaxation = data["used_relaxation"]
+    effective = relaxation.get("plan") if isinstance(relaxation, dict) else None
+    if not isinstance(effective, dict):
+        name = relaxation.get("name", "unknown") if isinstance(relaxation, dict) else "unknown"
+        return (
+            "the offers cache records relaxation {!r} but does not contain a complete "
+            "effective plan. Re-run size_model.py with the relaxed parameters to create "
+            "a plan that matches, then find_offers.py against it."
+        ).format(name)
+
+    effective_requirements = effective.get("requirements")
+    effective_gpu = effective.get("gpu")
+    if (not isinstance(effective_requirements, dict)
+            or "max_context" not in effective_requirements
+            or not isinstance(effective_gpu, dict)
+            or "min_vram_gb" not in effective_gpu
+            or "quantization" not in effective):
+        name = relaxation.get("name", "unknown") if isinstance(relaxation, dict) else "unknown"
+        return (
+            "the offers cache records relaxation {!r} without the quantization, "
+            "max_context, and VRAM values needed to verify it. Re-run size_model.py with "
+            "the relaxed parameters to create a plan that matches, then find_offers.py "
+            "against it."
+        ).format(name)
+
+    requested_requirements = plan.get("requirements") or {}
+    requested_gpu = plan.get("gpu") or {}
+    effective_values = (
+        effective_requirements.get("max_context"),
+        effective.get("quantization"),
+        effective_gpu.get("min_vram_gb"),
+    )
+    requested_values = (
+        requested_requirements.get("max_context", 8192),
+        plan.get("quantization", "bf16"),
+        requested_gpu.get("min_vram_gb"),
+    )
+    if effective_values == requested_values:
+        return None
+
+    return (
+        "these offers were priced for max_context {} / {} (minimum VRAM {} GiB); the "
+        "plan asks for {} / {} (minimum VRAM {} GiB). Re-run size_model.py with the "
+        "relaxed parameters to create a plan that matches, then find_offers.py against "
+        "it."
+    ).format(
+        effective_values[0], effective_values[1], effective_values[2],
+        requested_values[0], requested_values[1], requested_values[2],
+    )
+
+
+def _load_cached_offer(label, offer_id, plan=None):
     """Resolve `--offer` against the offers file find_offers.py wrote for this label.
 
     vast.ai's search endpoint returns a rotating sample, not a stable ranked list: an
@@ -637,6 +699,11 @@ def _load_cached_offer(label, offer_id):
                 "to regenerate it."
             ).format(offer_id, label, label),
         }
+
+    if plan is not None:
+        mismatch = _cached_plan_mismatch(data, plan)
+        if mismatch is not None:
+            return {"ok": False, "error": mismatch}
 
     fetched_at = data.get("fetched_at")
     age_s = None
@@ -884,7 +951,7 @@ def main(argv=None):
     generated_key = generate_api_key()
 
     if options.dry_run:
-        lookup = _load_cached_offer(label, options.offer)
+        lookup = _load_cached_offer(label, options.offer, plan)
         if not lookup["ok"]:
             console.error(lookup["error"])
             return 1
@@ -906,7 +973,7 @@ def main(argv=None):
         return 1
     client = api.VastClient(key)
 
-    lookup = _load_cached_offer(label, options.offer)
+    lookup = _load_cached_offer(label, options.offer, plan)
     if not lookup["ok"]:
         console.error(lookup["error"])
         return 1
