@@ -4,13 +4,14 @@ import ast
 import re
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+BUNDLE_ROOT = REPO_ROOT / "src" / "vastaiagent-skill"
 SCANNED_DIRS = ("scripts", "skills")
 
 
 def _local_module_names():
     """Modules this bundle ships in scripts/ - importing a sibling is not a third-party import."""
-    scripts_dir = REPO_ROOT / "scripts"
+    scripts_dir = BUNDLE_ROOT / "scripts"
     names = set()
     if scripts_dir.is_dir():
         for entry in sorted(scripts_dir.iterdir()):
@@ -53,11 +54,11 @@ URL_OPERAND_HINTS = ("url", "endpoint", "uri")
 
 
 def repo_root():
-    return REPO_ROOT
+    return BUNDLE_ROOT
 
 
 def iter_python_files(root=None):
-    root = root or REPO_ROOT
+    root = root or BUNDLE_ROOT
     for name in SCANNED_DIRS:
         base = root / name
         if not base.is_dir():
@@ -67,7 +68,7 @@ def iter_python_files(root=None):
 
 
 def iter_text_files(root=None):
-    root = root or REPO_ROOT
+    root = root or BUNDLE_ROOT
     for name in SCANNED_DIRS:
         base = root / name
         if not base.is_dir():

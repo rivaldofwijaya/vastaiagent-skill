@@ -132,7 +132,8 @@ def test_file_lock_rejects_non_finite_timeout(tmp_path, timeout):
 def _start_python_child(source, state_dir, *args):
     env = os.environ.copy()
     env["VASTAI_LLM_HOME"] = str(state_dir)
-    scripts_dir = str(Path(__file__).resolve().parent.parent / "scripts")
+    scripts_dir = str(
+        Path(__file__).resolve().parent.parent.parent / "src" / "vastaiagent-skill" / "scripts")
     env["PYTHONPATH"] = scripts_dir + os.pathsep + env.get("PYTHONPATH", "")
     process = subprocess.Popen(
         [sys.executable, "-u", "-c", source] + list(args), stdin=subprocess.PIPE,

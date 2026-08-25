@@ -3,8 +3,9 @@ from pathlib import Path
 
 import pytest
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-SKILLS_DIR = REPO_ROOT / "skills"
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+BUNDLE_ROOT = REPO_ROOT / "src" / "vastaiagent-skill"
+SKILLS_DIR = BUNDLE_ROOT / "skills"
 EXPECTED_SKILLS = ["llm-sizing", "vastai-deploy", "vastai-manage"]
 
 FORBIDDEN_PHRASES = [
@@ -213,7 +214,7 @@ def test_sizing_skill_documents_the_gpu_count_control():
 
 def test_no_skill_or_script_still_calls_the_field_candidates():
     for path in list(skill_text_files()) + sorted(
-            (REPO_ROOT / "scripts").rglob("*.py")):
+            (BUNDLE_ROOT / "scripts").rglob("*.py")):
         assert '"candidates"' not in read_text(path), path
         assert "gpu.candidates" not in read_text(path), path
 

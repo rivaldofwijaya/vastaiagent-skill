@@ -2,7 +2,10 @@ import json
 import re
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+# The portable bundle is what ships; README.md is the repository front page and
+# deliberately stays at the repo root, so it is read from there.
+BUNDLE_ROOT = REPO_ROOT / "src" / "vastaiagent-skill"
 EXPECTED_CLI_NAMES = [
     "preflight", "size_model", "find_offers", "verify_endpoint",
     "deploy", "status", "destroy",
@@ -15,14 +18,15 @@ AGENTS_FORBIDDEN_PHRASES = [
 
 
 def read(name):
-    return (REPO_ROOT / name).read_text(encoding="utf-8")
+    root = REPO_ROOT if name == "README.md" else BUNDLE_ROOT
+    return (root / name).read_text(encoding="utf-8")
 
 
 def test_agents_md_names_all_three_skills():
     text = read("AGENTS.md")
     assert len(EXPECTED_SKILL_NAMES) == 3
     for skill in EXPECTED_SKILL_NAMES:
-        assert (REPO_ROOT / "skills" / skill / "SKILL.md").is_file()
+        assert (BUNDLE_ROOT / "skills" / skill / "SKILL.md").is_file()
         assert "skills/{}/SKILL.md".format(skill) in text
 
 
@@ -54,7 +58,7 @@ def test_readme_names_every_shipped_cli():
     assert len(EXPECTED_CLI_NAMES) == 7
     text = read("README.md")
     for name in EXPECTED_CLI_NAMES:
-        assert (REPO_ROOT / "scripts" / (name + ".py")).is_file()
+        assert (BUNDLE_ROOT / "scripts" / (name + ".py")).is_file()
         assert "scripts/{}.py".format(name) in text
 
 
@@ -77,21 +81,21 @@ def test_claude_code_adapter_is_valid_json_and_not_load_bearing():
     assert manifest["name"]
     assert "description" in manifest
     # The adapter must not be the only place skills are declared.
-    assert (REPO_ROOT / "skills" / "llm-sizing" / "SKILL.md").is_file()
+    assert (BUNDLE_ROOT / "skills" / "llm-sizing" / "SKILL.md").is_file()
 
 
 def test_claude_code_adapter_skills_path_resolves_to_real_skill_directory():
     manifest = json.loads(read("adapters/claude-code/.claude-plugin/plugin.json"))
-    plugin_root = REPO_ROOT / "adapters" / "claude-code"
+    plugin_root = BUNDLE_ROOT / "adapters" / "claude-code"
     resolved_skills = (plugin_root / manifest["skills"]).resolve()
-    assert resolved_skills == (REPO_ROOT / "skills").resolve()
+    assert resolved_skills == (BUNDLE_ROOT / "skills").resolve()
     assert resolved_skills.is_dir()
 
 
 def test_no_harness_identifier_leaked_into_the_portable_tree():
     """The adapter may name its harness; skills/ and scripts/ may not."""
     for directory in ("skills", "scripts"):
-        for path in (REPO_ROOT / directory).rglob("*"):
+        for path in (BUNDLE_ROOT / directory).rglob("*"):
             if path.is_file() and path.suffix in (".py", ".md", ".json"):
                 assert "CLAUDE_PLUGIN_ROOT" not in path.read_text(encoding="utf-8")
 
@@ -107,7 +111,7 @@ def test_all_destroy_instance_commands_are_actionable():
 
     script_text = "\n".join(
         path.read_text(encoding="utf-8")
-        for path in sorted((REPO_ROOT / "scripts").rglob("*.py"))
+        for path in sorted((BUNDLE_ROOT / "scripts").rglob("*.py"))
     )
     shipped_commands = _destroy_instance_commands(script_text + "\n" + read("README.md"))
     # +1 over the prior count: destroy.py's own no-instance-given error message now names
@@ -117,7 +121,7 @@ def test_all_destroy_instance_commands_are_actionable():
 
     skill_text = "\n".join(
         path.read_text(encoding="utf-8")
-        for path in sorted((REPO_ROOT / "skills").rglob("*.md"))
+        for path in sorted((BUNDLE_ROOT / "skills").rglob("*.md"))
     )
     skill_commands = _destroy_instance_commands(skill_text)
     assert len(skill_commands) == 4
