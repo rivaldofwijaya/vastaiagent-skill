@@ -32,10 +32,12 @@ def live(state="running", instance_id=12345678):
 class StubClient:
     def __init__(self, error=None, states=None):
         self.destroyed = []
+        self.get_calls = 0
         self.error = error
         self.states = list(states if states is not None else [live(), None])
 
     def get_instance(self, instance_id):
+        self.get_calls += 1
         state = self.states.pop(0) if self.states else None
         if isinstance(state, BaseException):
             raise state
@@ -77,6 +79,30 @@ def test_confirmed_destroy_calls_the_api_and_updates_the_registry():
     assert client.destroyed == [12345678]
     assert registry.get(12345678)["status"] == "destroyed"
     assert registry.get(12345678)["destroyed_at"] == NOW
+
+
+def test_inferred_gone_still_attempts_remote_teardown():
+    registry.add(row(status="gone"))
+    client = StubClient(states=[live(), None])
+
+    result = destroy.destroy(client, 12345678, NOW, confirmed=True)
+
+    assert result["ok"] is True
+    assert result["destroyed"] is True
+    assert client.destroyed == [12345678]
+    assert registry.get(12345678)["destroyed_at"] == NOW
+
+
+def test_confirmed_destroyed_row_short_circuits_remote_teardown():
+    registry.add(row(status="destroyed", destroyed_at=NOW, final_cost_usd=0.68))
+    client = StubClient(states=[live()])
+
+    result = destroy.destroy(client, 12345678, NOW, confirmed=True)
+
+    assert result["ok"] is True
+    assert result["destroyed"] is False
+    assert client.get_calls == 0
+    assert client.destroyed == []
 
 
 def test_registry_row_is_kept_as_a_cost_record():

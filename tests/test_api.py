@@ -62,6 +62,16 @@ def test_external_port_returns_none_when_unmapped():
     assert api.external_port({}, 8000) is None
 
 
+@pytest.mark.parametrize("payload", [{}, {"instances": {}}])
+def test_list_instances_rejects_unusable_listing_shapes(payload):
+    with pytest.raises(api.ApiError):
+        api.VastClient("KEY", opener=FakeOpener([payload])).list_instances()
+
+
+def test_list_instances_accepts_an_explicit_empty_list():
+    assert api.VastClient("KEY", opener=FakeOpener([{"instances": []}])).list_instances() == []
+
+
 def test_search_offers_unwraps_offers_key():
     opener = FakeOpener([load("offers_search.json")])
     offers = api.VastClient("KEY", opener=opener).search_offers({"gpu_ram": {"gte": 24000}})

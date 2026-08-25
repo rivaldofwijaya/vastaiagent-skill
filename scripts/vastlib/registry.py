@@ -16,7 +16,11 @@ REQUIRED_FIELDS = ("instance_id", "label", "model", "stack")
 REGISTRY_FIELDS = (
     "instance_id", "label", "model", "stack", "gpu_name", "num_gpus", "dph_total",
     "public_ipaddr", "external_port", "container_port", "api_key", "created_at",
-    "status", "last_verified_at", "last_seen_at", "destroyed_at", "final_cost_usd",
+    "status", "last_verified_at", "last_seen_at",
+    # A transiently incomplete listing must not mark a billable row gone; reconcile
+    # records consecutive misses here and requires corroboration before doing so.
+    "missing_count", "destroyed_at",
+    "final_cost_usd",
     "plan_ref",
     # Bandwidth and storage were 37% of one reported run's true cost and appeared in no
     # figure this tool printed. A row written before these fields existed loads unchanged
@@ -345,10 +349,23 @@ def reconcile(live_instances, now):
                     "detail": "tracked as {} but vast.ai no longer lists it (destroyed or "
                               "evicted outside this tool)".format(row.get("status")),
                 })
-                row["status"] = "gone"
+                previous_missing = _coerce_epoch(row.get("missing_count"))
+                if previous_missing is None or previous_missing < 0:
+                    missing_count = 1
+                else:
+                    missing_count = previous_missing + 1
+                row["missing_count"] = missing_count
+                if missing_count >= 2:
+                    row["status"] = "gone"
                 row["last_seen_at"] = int(now)
                 changed = True
             continue
+
+        if row.get("missing_count") is not None:
+            # A present listing breaks the consecutive-absence streak; retaining the
+            # old count would let an unrelated future miss become terminal immediately.
+            row["missing_count"] = None
+            changed = True
 
         live_status = live.get("actual_status") or live.get("cur_state") or "unknown"
         if live_status != row.get("status"):

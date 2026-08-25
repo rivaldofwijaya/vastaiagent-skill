@@ -268,7 +268,18 @@ class VastClient:
 
     def list_instances(self):
         payload = self._request("GET", "/api/v0/instances", params={"owner": "me"})
-        return payload.get("instances", [])
+        if not isinstance(payload, dict) or "instances" not in payload:
+            raise ApiError(
+                "instances listing response had no `instances` field: {}".format(
+                    redact(json.dumps(payload), self.api_key)[:400])
+            )
+        instances = payload["instances"]
+        if not isinstance(instances, list):
+            raise ApiError(
+                "instances listing response had a non-list `instances` field: {}".format(
+                    redact(json.dumps(payload), self.api_key)[:400])
+            )
+        return instances
 
     def get_instance(self, instance_id):
         for instance in self.list_instances():

@@ -89,7 +89,10 @@ def test_reconcile_detects_instance_gone_remotely():
     assert len(drift) == 1
     assert drift[0]["kind"] == "gone_remotely"
     assert drift[0]["instance_id"] == 12345678
-    assert registry.get(12345678)["status"] == "gone"
+    stored = registry.get(12345678)
+    assert stored["status"] == "running"
+    assert stored["missing_count"] == 1
+    assert registry.is_billable(stored)
 
 
 @pytest.mark.parametrize("terminal_status", ["destroyed", "gone", "evicted"])
@@ -108,13 +111,16 @@ def test_reconcile_does_not_downgrade_destroyed_status_to_gone():
     assert stored["final_cost_usd"] == 0.12
 
 
-def test_reconcile_still_reports_drift_for_a_running_row_that_vanishes():
+def test_reconcile_requires_two_consecutive_absences_before_terminal_status():
     registry.add(row(status="running"))
-    result = registry.reconcile([], now=1754500000)
-    drift = result["drift"]
-    assert len(drift) == 1
-    assert drift[0]["kind"] == "gone_remotely"
-    assert registry.get(12345678)["status"] == "gone"
+    first = registry.reconcile([], now=1754500000)
+    second = registry.reconcile([], now=1754500060)
+    assert first["drift"][0]["kind"] == "gone_remotely"
+    assert second["drift"][0]["kind"] == "gone_remotely"
+    stored = registry.get(12345678)
+    assert stored["status"] == "gone"
+    assert stored["missing_count"] == 2
+    assert not registry.is_billable(stored)
 
 
 def test_reconcile_detects_status_change():

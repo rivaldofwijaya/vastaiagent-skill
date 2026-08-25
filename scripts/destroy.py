@@ -302,7 +302,12 @@ def destroy(client, instance_id: int, now: int, confirmed: bool) -> dict:
                 "detail": "not confirmed; nothing was destroyed"}
 
     secrets_to_hide = _row_secrets(row, client)
-    if not registry.is_billable(row):
+    status = str(row.get("status") or "").strip().lower()
+    destroyed_at = row.get("destroyed_at")
+    # is_billable deliberately treats inferred gone/evicted rows as non-billable for
+    # cost reporting, but that inference is not remote teardown confirmation. Only a
+    # confirmed destroyed state or timestamp may bypass the remote destroy path.
+    if status == "destroyed" or (destroyed_at is not None and destroyed_at != ""):
         detail = "instance {} is already marked {} in the registry; nothing to destroy.".format(
             instance_id, row.get("status") or "terminated")
         return {"ok": True, "destroyed": False,
