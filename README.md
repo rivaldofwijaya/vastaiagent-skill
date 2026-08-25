@@ -45,7 +45,7 @@ That is runtime configuration, not an install step. A gated Hugging Face model a
 Check that everything is in place:
 
 ```
-python3 scripts/preflight.py
+python3 src/vastaiagent-skill/scripts/preflight.py
 ```
 
 Use whatever the Python 3.9+ command is called on your platform if it is not `python3`.
@@ -134,13 +134,13 @@ presented as the whole bill.
 
 | CLI | Purpose |
 |---|---|
-| `scripts/preflight.py` | Check interpreter, credentials, state setup, live authentication, balance, and SSH key. |
-| `scripts/size_model.py` | Read a model configuration and write a sizing and deploy plan. |
-| `scripts/find_offers.py` | Search and rank live rentable vast.ai offers for a plan. |
-| `scripts/verify_endpoint.py` | Verify endpoint health, completion behavior, and measurements. |
-| `scripts/deploy.py` | Create, register, wait for, and verify a billable deployment. |
-| `scripts/status.py` | Reconcile deployments, costs, live status, warnings, and connection details. |
-| `scripts/destroy.py` | Preview and explicitly confirm teardown of billable deployments. |
+| `src/vastaiagent-skill/scripts/preflight.py` | Check interpreter, credentials, state setup, live authentication, balance, and SSH key. |
+| `src/vastaiagent-skill/scripts/size_model.py` | Read a model configuration and write a sizing and deploy plan. |
+| `src/vastaiagent-skill/scripts/find_offers.py` | Search and rank live rentable vast.ai offers for a plan. |
+| `src/vastaiagent-skill/scripts/verify_endpoint.py` | Verify endpoint health, completion behavior, and measurements. |
+| `src/vastaiagent-skill/scripts/deploy.py` | Create, register, wait for, and verify a billable deployment. |
+| `src/vastaiagent-skill/scripts/status.py` | Reconcile deployments, costs, live status, warnings, and connection details. |
+| `src/vastaiagent-skill/scripts/destroy.py` | Preview and explicitly confirm teardown of billable deployments. |
 
 ## Skills
 
@@ -226,7 +226,7 @@ python3 -m pytest
 ```
 
 The suite passes with no `VASTAI_API_KEY` set and no network access, and no test ever creates a
-billable instance. `tests/test_contract_lint.py` enforces the portability contract
+billable instance. `dev/tests/test_contract_lint.py` enforces the portability contract
 mechanically and fails the build on any violation: harness identifiers, `open()` without an
 explicit encoding, `shell=True`, string-concatenated paths, hardcoded temporary-directory
 paths, developer absolute paths, or a non-stdlib import under `scripts/`.
