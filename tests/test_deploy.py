@@ -3,6 +3,7 @@ import json
 import os
 import threading
 import time
+from contextlib import contextmanager
 
 import pytest
 
@@ -325,8 +326,15 @@ def test_concurrent_same_label_deploys_only_one_passes_duplicate_guard(monkeypat
     clients = [StubClient(), StubClient()]
     all_clients = list(clients)
     clients_lock = threading.Lock()
+    guard_lock = threading.Lock()
     outcomes = []
     errors = []
+    early_checks_complete = threading.Barrier(2)
+    authoritative_checked = threading.Event()
+    release_authoritative = threading.Event()
+    both_authoritative_attempted = threading.Event()
+    authoritative_attempts = [0]
+    call_state = threading.local()
 
     def make_client(*args, **kwargs):
         with clients_lock:
@@ -334,17 +342,37 @@ def test_concurrent_same_label_deploys_only_one_passes_duplicate_guard(monkeypat
 
     original_guard = deploy._active_row_for_label
 
-    def slow_guard(label):
+    def coordinated_guard(label):
         result = original_guard(label)
-        # The old unsynchronized guard lets both callers pass before either
-        # registration; the serialized implementation makes the second caller
-        # wait and observe the first row.
-        time.sleep(0.05)
+        guard_call = getattr(call_state, "guard_call", 0) + 1
+        call_state.guard_call = guard_call
+        if guard_call == 2:
+            authoritative_checked.set()
+            assert release_authoritative.wait(timeout=2)
         return result
+
+    original_lock = registry.lock
+
+    @contextmanager
+    def observed_lock(*args, **kwargs):
+        label_lock_call = getattr(call_state, "label_lock_call", 0) + 1
+        call_state.label_lock_call = label_lock_call
+        if kwargs.get("label") is not None and label_lock_call == 2:
+            with guard_lock:
+                authoritative_attempts[0] += 1
+                if authoritative_attempts[0] == 2:
+                    both_authoritative_attempted.set()
+        with original_lock(*args, **kwargs):
+            yield
+        # Synchronize outside the label lock: each deploy completes its fast check
+        # before either can reach the authoritative reservation.
+        if kwargs.get("label") is not None and label_lock_call == 1:
+            early_checks_complete.wait(timeout=2)
 
     monkeypatch.setattr(deploy.api, "load_api_key", lambda: "vast-key")
     monkeypatch.setattr(deploy.api, "VastClient", make_client)
-    monkeypatch.setattr(deploy, "_active_row_for_label", slow_guard)
+    monkeypatch.setattr(deploy, "_active_row_for_label", coordinated_guard)
+    monkeypatch.setattr(registry, "lock", observed_lock)
     monkeypatch.setattr(deploy, "_post_creation", lambda *args, **kwargs: 0)
 
     def run_deploy():
@@ -358,6 +386,9 @@ def test_concurrent_same_label_deploys_only_one_passes_duplicate_guard(monkeypat
     threads = [threading.Thread(target=run_deploy, daemon=True) for _ in range(2)]
     for thread in threads:
         thread.start()
+    assert authoritative_checked.wait(timeout=2)
+    assert both_authoritative_attempted.wait(timeout=2)
+    release_authoritative.set()
     for thread in threads:
         thread.join(timeout=5)
     assert all(not thread.is_alive() for thread in threads)

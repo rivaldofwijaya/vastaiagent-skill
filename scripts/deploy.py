@@ -966,7 +966,6 @@ def main(argv=None):
     key = api.load_api_key()
     secrets_to_hide = (key, generated_key, hf_token)
     try:
-        # Reserve this label for the authoritative check below through registration.
         # This first check preserves the fast refusal path before offer lookup; the
         # second check closes the race opened by the network and approval steps.
         with registry.lock(label=label):

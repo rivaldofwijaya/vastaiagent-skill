@@ -7,24 +7,10 @@ reconcile rather than silently overwritten.
 """
 
 import math
-import os
 import time
 from contextlib import contextmanager
 
-errno = __import__("errno")
-threading = __import__("threading")
-
-try:
-    fcntl = __import__("fcntl")
-except ImportError:  # pragma: no cover - exercised on Windows CI
-    fcntl = None
-
-try:
-    msvcrt = __import__("msvcrt")
-except ImportError:  # pragma: no cover - exercised on POSIX CI
-    msvcrt = None
-
-from vastlib import api, money, paths
+from vastlib import api, filelock, money, paths
 
 REQUIRED_FIELDS = ("instance_id", "label", "model", "stack")
 
@@ -45,188 +31,34 @@ REGISTRY_FIELDS = (
 )
 
 HOURS_PER_MONTH = 24 * 30
-REGISTRY_LOCK_TIMEOUT_S = 5.0
-REGISTRY_LOCK_POLL_S = 0.05
+REGISTRY_LOCK_TIMEOUT_S = filelock.DEFAULT_TIMEOUT_S
 
 TERMINATED_STATES = ("destroyed", "gone", "evicted")
 
 
-class RegistryLockTimeoutError(TimeoutError):
-    """The registry lock was held longer than its bounded acquisition timeout."""
-
-
-_process_lock_guard = threading.Lock()
-_process_locks = {}
-_thread_lock_state = threading.local()
+RegistryLockTimeoutError = filelock.FileLockTimeoutError
 
 
 def _lock_backend():
-    if fcntl is not None:
-        return "fcntl"
-    if msvcrt is not None:
-        return "msvcrt"
-    return None
-
-
-def _process_lock(path):
-    key = os.path.abspath(os.fspath(path))
-    with _process_lock_guard:
-        return _process_locks.setdefault(key, threading.RLock())
-
-
-def _lock_contention(exc):
-    return isinstance(exc, BlockingIOError) or getattr(exc, "errno", None) in (
-        errno.EACCES, errno.EAGAIN,
-    )
-
-
-def _prepare_windows_lock(handle):
-    handle.seek(0, os.SEEK_END)
-    if handle.tell() == 0:
-        handle.write(b"\0")
-        handle.flush()
-    handle.seek(0)
-
-
-def _try_file_lock(handle, backend):
-    try:
-        if backend == "fcntl":
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        else:
-            _prepare_windows_lock(handle)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-    except (AttributeError, OSError) as exc:
-        return False if _lock_contention(exc) else None
-    return True
-
-
-def _unlock_file(handle, backend):
-    try:
-        if backend == "fcntl":
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        else:
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-    except (AttributeError, OSError):
-        pass
-
-
-def _acquire_file_lock(handle, backend, deadline):
-    while True:
-        outcome = _try_file_lock(handle, backend)
-        if outcome is True:
-            return True
-        if outcome is None:
-            return None
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return False
-        time.sleep(min(REGISTRY_LOCK_POLL_S, remaining))
+    """Compatibility seam used by callers and platform-sensitive tests."""
+    return filelock.backend_name()
 
 
 @contextmanager
 def lock(timeout=REGISTRY_LOCK_TIMEOUT_S, label=None):
-    """Hold the registry lock, or safely run unlocked when no backend is usable.
-
-    The OS lock is advisory and the file itself is intentionally persistent: flock and
-    msvcrt release ownership when the file handle closes, so a file left by a crashed
-    process is not a stale lock that can strand teardown forever. A process-local RLock
-    makes nested registry calls safe without opening a second OS lock on the same path.
-    A label-scoped lock is used by deploy.py to reserve one duplicate-label decision
-    while its network create runs; unrelated registry operations still use the global
-    lock file.
-    """
-    backend = _lock_backend()
-    if backend is None:
-        yield
-        return
-
-    if timeout is None:
-        timeout = REGISTRY_LOCK_TIMEOUT_S
-    try:
-        timeout = max(0.0, float(timeout))
-    except (TypeError, ValueError, OverflowError):
-        raise ValueError("registry lock timeout must be a finite number")
-    if not math.isfinite(timeout):
-        raise ValueError("registry lock timeout must be a finite number")
-
+    """Hold the global registry lock, or a deploy label's reservation lock."""
     try:
         path = (paths.registry_label_lock_path(label) if label is not None else
                 paths.registry_lock_path())
-    except OSError:
+    except OSError as exc:
         # A read-only or otherwise unusable state directory must not make destroy
-        # unreachable; callers continue with the same best-effort semantics as a
-        # platform without an advisory locking primitive.
+        # unreachable. Route the warning through filelock so all degrade paths share
+        # its once-per-process visibility contract.
+        filelock._warn_unlocked("registry state directory", str(exc))
         yield
         return
-
-    process_lock = _process_lock(path)
-    key = os.path.abspath(os.fspath(path))
-    held = getattr(_thread_lock_state, "held", None)
-    if held is None:
-        held = {}
-        _thread_lock_state.held = held
-
-    if key in held:
-        process_lock.acquire()
-        held[key]["depth"] += 1
-        try:
-            yield
-        finally:
-            held[key]["depth"] -= 1
-            process_lock.release()
-        return
-
-    deadline = time.monotonic() + timeout
-    acquired = process_lock.acquire(blocking=False) if timeout == 0 else process_lock.acquire(
-        timeout=max(0.0, deadline - time.monotonic()))
-    if not acquired:
-        raise RegistryLockTimeoutError(
-            "timed out acquiring registry lock {} after {:.3f}s".format(path, timeout)
-        )
-
-    try:
-        try:
-            mode = "a+b" if backend == "msvcrt" else "a+"
-            handle = path.open(mode, encoding=None)
-        except (AttributeError, OSError):
-            process_lock.release()
-            yield
-            return
-
-        outcome = _acquire_file_lock(handle, backend, deadline)
-        if outcome is None:
-            handle.close()
-            process_lock.release()
-            yield
-            return
-        if not outcome:
-            handle.close()
-            process_lock.release()
-            raise RegistryLockTimeoutError(
-                "timed out acquiring registry lock {} after {:.3f}s".format(path, timeout)
-            )
-
-        held[key] = {"depth": 1, "handle": handle, "backend": backend}
-        try:
-            yield
-        finally:
-            state = held.pop(key)
-            _unlock_file(state["handle"], state["backend"])
-            try:
-                state["handle"].close()
-            except OSError:
-                pass
-            process_lock.release()
-    except BaseException:
-        # The normal body-finally above handles an acquired file lock. This branch
-        # covers failures before state was recorded, including unexpected open errors.
-        if key not in held:
-            try:
-                process_lock.release()
-            except RuntimeError:
-                pass
-        raise
+    with filelock.lock(path, timeout=timeout, description="registry lock"):
+        yield
 
 
 def load():

@@ -1,9 +1,13 @@
+import os
+import queue
+import subprocess
+import sys
 import threading
-import time
+from pathlib import Path
 
 import pytest
 
-from vastlib import registry
+from vastlib import filelock, registry
 
 
 @pytest.fixture(autouse=True)
@@ -73,20 +77,23 @@ def test_remove_deletes_the_row():
 def test_concurrent_adds_do_not_lose_rows(monkeypatch):
     """Every writer must merge with the state that the previous writer committed."""
     original_save = registry.save
+    save_entered = threading.Event()
+    release_save = threading.Event()
 
-    def slow_save(data):
-        # Without the registry lock, this gives all writers time to read the same
-        # snapshot before any of their writes land.
-        time.sleep(0.02)
+    def gated_save(data):
+        save_entered.set()
+        assert release_save.wait(timeout=2)
         return original_save(data)
 
-    monkeypatch.setattr(registry, "save", slow_save)
+    monkeypatch.setattr(registry, "save", gated_save)
     threads = [
         threading.Thread(target=registry.add, args=(row(instance_id=1000 + index),), daemon=True)
         for index in range(12)
     ]
     for thread in threads:
         thread.start()
+    assert save_entered.wait(timeout=2)
+    release_save.set()
     for thread in threads:
         thread.join(timeout=5)
     assert all(not thread.is_alive() for thread in threads)
@@ -114,35 +121,247 @@ def test_registry_lock_nesting_does_not_deadlock():
     assert outcome == ["ok"]
 
 
-def test_registry_lock_timeout_is_bounded_and_documented():
-    lock_backend = getattr(registry, "_lock_backend", lambda: None)
-    if lock_backend() is None:
+def _start_python_child(source, state_dir, *args):
+    env = os.environ.copy()
+    env["VASTAI_LLM_HOME"] = str(state_dir)
+    scripts_dir = str(Path(__file__).resolve().parent.parent / "scripts")
+    env["PYTHONPATH"] = scripts_dir + os.pathsep + env.get("PYTHONPATH", "")
+    process = subprocess.Popen(
+        [sys.executable, "-u", "-c", source] + list(args), stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    )
+    return process
+
+
+def _read_child_lines(process, index, messages):
+    for line in process.stdout:
+        messages.put((index, line.strip()))
+
+
+def _finish_children(processes):
+    for process in processes:
+        if process.poll() is None:
+            process.kill()
+    for process in processes:
+        try:
+            process.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.communicate(timeout=2)
+
+
+def _assert_registry_lock_timeout_across_processes(state_dir):
+    source = """
+import sys
+from vastlib import registry
+with registry.lock(timeout=1):
+    print("READY", flush=True)
+    sys.stdin.readline()
+"""
+    process = _start_python_child(source, state_dir)
+    messages = queue.Queue()
+    reader = threading.Thread(
+        target=_read_child_lines, args=(process, 0, messages), daemon=True)
+    reader.start()
+    try:
+        assert messages.get(timeout=2) == (0, "READY")
+        with pytest.raises(
+                registry.RegistryLockTimeoutError,
+                match="timed out acquiring registry lock"):
+            with registry.lock(timeout=0.05):
+                pass
+        process.stdin.write("release\n")
+        process.stdin.flush()
+        process.wait(timeout=2)
+        reader.join(timeout=2)
+        assert not reader.is_alive()
+        assert process.returncode == 0, process.stderr.read()
+    finally:
+        _finish_children([process])
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or registry._lock_backend() != "fcntl",
+    reason="real POSIX fcntl subprocess path",
+)
+def test_posix_registry_lock_timeout_is_bounded_across_processes(tmp_path):
+    _assert_registry_lock_timeout_across_processes(tmp_path / "state")
+
+
+@pytest.mark.skipif(
+    os.name != "nt" or registry._lock_backend() != "msvcrt",
+    reason="real Windows msvcrt subprocess path",
+)
+def test_windows_registry_lock_timeout_is_bounded_across_processes(tmp_path):
+    _assert_registry_lock_timeout_across_processes(tmp_path / "state")
+
+
+def test_concurrent_subprocess_adds_do_not_lose_rows(tmp_path):
+    """The OS lock, not merely the process-local RLock, serializes registry.add."""
+    if registry._lock_backend() is None:
         pytest.skip("no advisory locking backend on this platform")
 
-    ready = threading.Event()
-    release = threading.Event()
+    source = """
+import sys
+from vastlib import registry
+instance_id = int(sys.argv[1])
+original_save = registry.save
+def gated_save(data):
+    print("SAVING", flush=True)
+    sys.stdin.readline()
+    result = original_save(data)
+    print("SAVED", flush=True)
+    sys.stdin.readline()
+    return result
+registry.save = gated_save
+print("READY", flush=True)
+sys.stdin.readline()
+registry.add({
+    "instance_id": instance_id, "label": "child-{}".format(instance_id),
+    "model": "example/model", "stack": "vllm",
+})
+"""
+    processes = []
+    messages = queue.Queue()
+    readers = []
+    try:
+        for index in range(4):
+            process = _start_python_child(
+                source, tmp_path / "state", str(2000 + index))
+            processes.append(process)
+            reader = threading.Thread(
+                target=_read_child_lines, args=(process, index, messages), daemon=True)
+            reader.start()
+            readers.append(reader)
 
-    def holder():
-        with registry.lock(timeout=1):
-            ready.set()
-            release.wait(timeout=2)
+        ready = {messages.get(timeout=3) for _ in processes}
+        assert ready == {(index, "READY") for index in range(len(processes))}
+        for process in processes:
+            process.stdin.write("start\n")
+            process.stdin.flush()
 
-    thread = threading.Thread(target=holder, daemon=True)
-    thread.start()
-    assert ready.wait(timeout=2)
-    started = time.monotonic()
-    with pytest.raises(registry.RegistryLockTimeoutError, match="timed out acquiring registry lock"):
-        with registry.lock(timeout=0.05):
+        pending = set(range(len(processes)))
+        while pending:
+            index, message = messages.get(timeout=3)
+            assert message == "SAVING"
+            assert index in pending
+            # While this child is stopped inside save, another child reaching save
+            # would prove that the interprocess lock did not serialize registry.add.
+            with pytest.raises(queue.Empty):
+                messages.get(timeout=0.2)
+            processes[index].stdin.write("save\n")
+            processes[index].stdin.flush()
+            assert messages.get(timeout=3) == (index, "SAVED")
+            processes[index].stdin.write("return\n")
+            processes[index].stdin.flush()
+            pending.remove(index)
+
+        for process in processes:
+            process.wait(timeout=2)
+            assert process.returncode == 0, process.stderr.read()
+        for reader in readers:
+            reader.join(timeout=2)
+            assert not reader.is_alive()
+    finally:
+        _finish_children(processes)
+
+    assert {item["instance_id"] for item in registry.load()["deployments"]} == {
+        2000, 2001, 2002, 2003,
+    }
+
+
+def test_fake_msvcrt_locks_and_unlocks_the_same_one_byte_region(tmp_path, monkeypatch):
+    calls = []
+
+    class FakeMsvcrt:
+        LK_NBLCK = 10
+        LK_UNLCK = 11
+
+        @staticmethod
+        def locking(fd, operation, count):
+            calls.append((fd, operation, count, os.lseek(fd, 0, os.SEEK_CUR)))
+
+    monkeypatch.setattr(filelock, "msvcrt", FakeMsvcrt)
+    path = tmp_path / "windows.lock"
+    with filelock.lock(path, timeout=0, backend="msvcrt"):
+        assert path.read_bytes() == b"\0"
+
+    assert [(call[1], call[2], call[3]) for call in calls] == [
+        (FakeMsvcrt.LK_NBLCK, 1, 0),
+        (FakeMsvcrt.LK_UNLCK, 1, 0),
+    ]
+    assert calls[0][0] == calls[1][0]
+
+
+def test_lock_syscall_failure_warns_only_once_per_process(tmp_path, monkeypatch):
+    warnings = []
+    monkeypatch.setattr(filelock, "_warned_unlocked", False)
+    monkeypatch.setattr(filelock.console, "warn", warnings.append)
+    monkeypatch.setattr(filelock, "_acquire_file_lock", lambda *args: None)
+
+    for name in ("one.lock", "two.lock"):
+        with filelock.lock(tmp_path / name, backend="fcntl"):
             pass
-    assert time.monotonic() - started < 1
-    release.set()
-    thread.join(timeout=2)
-    assert not thread.is_alive()
+
+    assert len(warnings) == 1
+    assert "continuing unlocked" in warnings[0]
+
+
+def test_lock_file_open_failure_warns_and_releases_exactly_once(monkeypatch):
+    warnings = []
+
+    class BrokenPath:
+        def __fspath__(self):
+            return "broken.lock"
+
+        def __str__(self):
+            return "broken.lock"
+
+        def open(self, *args, **kwargs):
+            raise OSError("read-only filesystem")
+
+    class CountingLock:
+        releases = 0
+
+        def acquire(self, **kwargs):
+            return True
+
+        def release(self):
+            self.releases += 1
+
+    process_lock = CountingLock()
+    monkeypatch.setattr(filelock, "_warned_unlocked", False)
+    monkeypatch.setattr(filelock.console, "warn", warnings.append)
+    monkeypatch.setattr(filelock, "_process_lock", lambda path: process_lock)
+
+    with pytest.raises(RuntimeError, match="body failure"):
+        with filelock.lock(BrokenPath(), backend="fcntl"):
+            raise RuntimeError("body failure")
+
+    assert process_lock.releases == 1
+    assert len(warnings) == 1
+    assert "could not open lock file" in warnings[0]
+
+
+def test_unusable_registry_state_directory_warns_once(monkeypatch):
+    warnings = []
+    monkeypatch.setattr(filelock, "_warned_unlocked", False)
+    monkeypatch.setattr(filelock.console, "warn", warnings.append)
+
+    def unusable_state_dir():
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(registry.paths, "registry_lock_path", unusable_state_dir)
+    with registry.lock():
+        pass
+
+    assert len(warnings) == 1
+    assert "registry state directory" in warnings[0]
 
 
 def test_registry_lock_degrades_when_no_backend_is_available(monkeypatch):
-    monkeypatch.setattr(registry, "fcntl", None, raising=False)
-    monkeypatch.setattr(registry, "msvcrt", None, raising=False)
+    monkeypatch.setattr(filelock, "fcntl", None)
+    monkeypatch.setattr(filelock, "msvcrt", None)
     with registry.lock(timeout=0):
         registry.add(row())
     assert registry.get(12345678) is not None
