@@ -1,3 +1,6 @@
+import threading
+import time
+
 import pytest
 
 from vastlib import registry
@@ -65,6 +68,84 @@ def test_remove_deletes_the_row():
     registry.add(row())
     assert registry.remove(12345678) is True
     assert registry.get(12345678) is None
+
+
+def test_concurrent_adds_do_not_lose_rows(monkeypatch):
+    """Every writer must merge with the state that the previous writer committed."""
+    original_save = registry.save
+
+    def slow_save(data):
+        # Without the registry lock, this gives all writers time to read the same
+        # snapshot before any of their writes land.
+        time.sleep(0.02)
+        return original_save(data)
+
+    monkeypatch.setattr(registry, "save", slow_save)
+    threads = [
+        threading.Thread(target=registry.add, args=(row(instance_id=1000 + index),), daemon=True)
+        for index in range(12)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+    assert all(not thread.is_alive() for thread in threads)
+    assert {item["instance_id"] for item in registry.load()["deployments"]} == {
+        1000 + index for index in range(12)
+    }
+
+
+def test_registry_lock_nesting_does_not_deadlock():
+    outcome = []
+
+    def nested_writer():
+        try:
+            with registry.lock(timeout=0.5):
+                with registry.lock(timeout=0.5):
+                    registry.add(row())
+            outcome.append("ok")
+        except BaseException as exc:
+            outcome.append(exc)
+
+    thread = threading.Thread(target=nested_writer, daemon=True)
+    thread.start()
+    thread.join(timeout=2)
+    assert not thread.is_alive()
+    assert outcome == ["ok"]
+
+
+def test_registry_lock_timeout_is_bounded_and_documented():
+    lock_backend = getattr(registry, "_lock_backend", lambda: None)
+    if lock_backend() is None:
+        pytest.skip("no advisory locking backend on this platform")
+
+    ready = threading.Event()
+    release = threading.Event()
+
+    def holder():
+        with registry.lock(timeout=1):
+            ready.set()
+            release.wait(timeout=2)
+
+    thread = threading.Thread(target=holder, daemon=True)
+    thread.start()
+    assert ready.wait(timeout=2)
+    started = time.monotonic()
+    with pytest.raises(registry.RegistryLockTimeoutError, match="timed out acquiring registry lock"):
+        with registry.lock(timeout=0.05):
+            pass
+    assert time.monotonic() - started < 1
+    release.set()
+    thread.join(timeout=2)
+    assert not thread.is_alive()
+
+
+def test_registry_lock_degrades_when_no_backend_is_available(monkeypatch):
+    monkeypatch.setattr(registry, "fcntl", None, raising=False)
+    monkeypatch.setattr(registry, "msvcrt", None, raising=False)
+    with registry.lock(timeout=0):
+        registry.add(row())
+    assert registry.get(12345678) is not None
 
 
 def test_registry_file_is_hardened_on_posix(tmp_path):

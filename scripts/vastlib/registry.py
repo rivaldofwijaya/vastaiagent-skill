@@ -7,7 +7,22 @@ reconcile rather than silently overwritten.
 """
 
 import math
+import os
 import time
+from contextlib import contextmanager
+
+errno = __import__("errno")
+threading = __import__("threading")
+
+try:
+    fcntl = __import__("fcntl")
+except ImportError:  # pragma: no cover - exercised on Windows CI
+    fcntl = None
+
+try:
+    msvcrt = __import__("msvcrt")
+except ImportError:  # pragma: no cover - exercised on POSIX CI
+    msvcrt = None
 
 from vastlib import api, money, paths
 
@@ -30,8 +45,188 @@ REGISTRY_FIELDS = (
 )
 
 HOURS_PER_MONTH = 24 * 30
+REGISTRY_LOCK_TIMEOUT_S = 5.0
+REGISTRY_LOCK_POLL_S = 0.05
 
 TERMINATED_STATES = ("destroyed", "gone", "evicted")
+
+
+class RegistryLockTimeoutError(TimeoutError):
+    """The registry lock was held longer than its bounded acquisition timeout."""
+
+
+_process_lock_guard = threading.Lock()
+_process_locks = {}
+_thread_lock_state = threading.local()
+
+
+def _lock_backend():
+    if fcntl is not None:
+        return "fcntl"
+    if msvcrt is not None:
+        return "msvcrt"
+    return None
+
+
+def _process_lock(path):
+    key = os.path.abspath(os.fspath(path))
+    with _process_lock_guard:
+        return _process_locks.setdefault(key, threading.RLock())
+
+
+def _lock_contention(exc):
+    return isinstance(exc, BlockingIOError) or getattr(exc, "errno", None) in (
+        errno.EACCES, errno.EAGAIN,
+    )
+
+
+def _prepare_windows_lock(handle):
+    handle.seek(0, os.SEEK_END)
+    if handle.tell() == 0:
+        handle.write(b"\0")
+        handle.flush()
+    handle.seek(0)
+
+
+def _try_file_lock(handle, backend):
+    try:
+        if backend == "fcntl":
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            _prepare_windows_lock(handle)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    except (AttributeError, OSError) as exc:
+        return False if _lock_contention(exc) else None
+    return True
+
+
+def _unlock_file(handle, backend):
+    try:
+        if backend == "fcntl":
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        else:
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    except (AttributeError, OSError):
+        pass
+
+
+def _acquire_file_lock(handle, backend, deadline):
+    while True:
+        outcome = _try_file_lock(handle, backend)
+        if outcome is True:
+            return True
+        if outcome is None:
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(REGISTRY_LOCK_POLL_S, remaining))
+
+
+@contextmanager
+def lock(timeout=REGISTRY_LOCK_TIMEOUT_S, label=None):
+    """Hold the registry lock, or safely run unlocked when no backend is usable.
+
+    The OS lock is advisory and the file itself is intentionally persistent: flock and
+    msvcrt release ownership when the file handle closes, so a file left by a crashed
+    process is not a stale lock that can strand teardown forever. A process-local RLock
+    makes nested registry calls safe without opening a second OS lock on the same path.
+    A label-scoped lock is used by deploy.py to reserve one duplicate-label decision
+    while its network create runs; unrelated registry operations still use the global
+    lock file.
+    """
+    backend = _lock_backend()
+    if backend is None:
+        yield
+        return
+
+    if timeout is None:
+        timeout = REGISTRY_LOCK_TIMEOUT_S
+    try:
+        timeout = max(0.0, float(timeout))
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("registry lock timeout must be a finite number")
+    if not math.isfinite(timeout):
+        raise ValueError("registry lock timeout must be a finite number")
+
+    try:
+        path = (paths.registry_label_lock_path(label) if label is not None else
+                paths.registry_lock_path())
+    except OSError:
+        # A read-only or otherwise unusable state directory must not make destroy
+        # unreachable; callers continue with the same best-effort semantics as a
+        # platform without an advisory locking primitive.
+        yield
+        return
+
+    process_lock = _process_lock(path)
+    key = os.path.abspath(os.fspath(path))
+    held = getattr(_thread_lock_state, "held", None)
+    if held is None:
+        held = {}
+        _thread_lock_state.held = held
+
+    if key in held:
+        process_lock.acquire()
+        held[key]["depth"] += 1
+        try:
+            yield
+        finally:
+            held[key]["depth"] -= 1
+            process_lock.release()
+        return
+
+    deadline = time.monotonic() + timeout
+    acquired = process_lock.acquire(blocking=False) if timeout == 0 else process_lock.acquire(
+        timeout=max(0.0, deadline - time.monotonic()))
+    if not acquired:
+        raise RegistryLockTimeoutError(
+            "timed out acquiring registry lock {} after {:.3f}s".format(path, timeout)
+        )
+
+    try:
+        try:
+            mode = "a+b" if backend == "msvcrt" else "a+"
+            handle = path.open(mode, encoding=None)
+        except (AttributeError, OSError):
+            process_lock.release()
+            yield
+            return
+
+        outcome = _acquire_file_lock(handle, backend, deadline)
+        if outcome is None:
+            handle.close()
+            process_lock.release()
+            yield
+            return
+        if not outcome:
+            handle.close()
+            process_lock.release()
+            raise RegistryLockTimeoutError(
+                "timed out acquiring registry lock {} after {:.3f}s".format(path, timeout)
+            )
+
+        held[key] = {"depth": 1, "handle": handle, "backend": backend}
+        try:
+            yield
+        finally:
+            state = held.pop(key)
+            _unlock_file(state["handle"], state["backend"])
+            try:
+                state["handle"].close()
+            except OSError:
+                pass
+            process_lock.release()
+    except BaseException:
+        # The normal body-finally above handles an acquired file lock. This branch
+        # covers failures before state was recorded, including unexpected open errors.
+        if key not in held:
+            try:
+                process_lock.release()
+            except RuntimeError:
+                pass
+        raise
 
 
 def load():
@@ -45,12 +240,6 @@ def save(data):
     return paths.write_json_atomic(paths.registry_path(), data)
 
 
-# add() and update() read the whole registry, mutate it in memory, and write it
-# back. The write itself is atomic (paths.write_json_atomic), but the read-modify-
-# write cycle is not: two concurrent processes could each read, then each write,
-# and one row would be lost. This is accepted because the registry is a
-# single-user local file; if that assumption ever changes, this needs file
-# locking.
 def add(row):
     missing = [field for field in REQUIRED_FIELDS if not row.get(field)]
     if missing:
@@ -64,11 +253,13 @@ def add(row):
     if not stored.get("status"):
         stored["status"] = "creating"
 
-    data = load()
-    rows = [item for item in data["deployments"] if int(item["instance_id"]) != int(row["instance_id"])]
-    rows.append(stored)
-    data["deployments"] = rows
-    save(data)
+    with lock():
+        data = load()
+        rows = [item for item in data["deployments"]
+                if int(item["instance_id"]) != int(row["instance_id"])]
+        rows.append(stored)
+        data["deployments"] = rows
+        save(data)
     return stored
 
 
@@ -79,31 +270,31 @@ def get(instance_id):
     return None
 
 
-# Same read-modify-write caveat as add() above: not safe against concurrent
-# writers, accepted for a single-user local registry.
 def update(instance_id, **fields):
-    data = load()
-    found = None
-    for item in data["deployments"]:
-        if int(item.get("instance_id", -1)) == int(instance_id):
-            item.update(fields)
-            found = item
-    if found is not None:
-        save(data)
+    with lock():
+        data = load()
+        found = None
+        for item in data["deployments"]:
+            if int(item.get("instance_id", -1)) == int(instance_id):
+                item.update(fields)
+                found = item
+        if found is not None:
+            save(data)
     return found
 
 
 def remove(instance_id):
-    data = load()
-    before = len(data["deployments"])
-    data["deployments"] = [
-        item for item in data["deployments"]
-        if int(item.get("instance_id", -1)) != int(instance_id)
-    ]
-    if len(data["deployments"]) == before:
-        return False
-    save(data)
-    return True
+    with lock():
+        data = load()
+        before = len(data["deployments"])
+        data["deployments"] = [
+            item for item in data["deployments"]
+            if int(item.get("instance_id", -1)) != int(instance_id)
+        ]
+        if len(data["deployments"]) == before:
+            return False
+        save(data)
+        return True
 
 
 def _coerce_float(value):
@@ -318,7 +509,7 @@ def _unidentifiable_live_drift(live):
     }
 
 
-def reconcile(live_instances, now):
+def _reconcile_unlocked(live_instances, now):
     """Join the registry against live API state, reporting every discrepancy."""
     data = load()
     drift = []
@@ -409,3 +600,8 @@ def reconcile(live_instances, now):
     if changed:
         save(data)
     return {"rows": data["deployments"], "drift": drift}
+
+
+def reconcile(live_instances, now):
+    with lock():
+        return _reconcile_unlocked(live_instances, now)

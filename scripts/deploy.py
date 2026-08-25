@@ -965,7 +965,17 @@ def main(argv=None):
 
     key = api.load_api_key()
     secrets_to_hide = (key, generated_key, hf_token)
-    existing = _active_row_for_label(label)
+    try:
+        # Reserve this label for the authoritative check below through registration.
+        # This first check preserves the fast refusal path before offer lookup; the
+        # second check closes the race opened by the network and approval steps.
+        with registry.lock(label=label):
+            existing = _active_row_for_label(label)
+    except registry.RegistryLockTimeoutError as exc:
+        console.error(_redact(
+            "could not acquire the deployment label lock: {}".format(exc),
+            *secrets_to_hide))
+        return 1
     if existing is not None and not options.force:
         _emit_duplicate_label_refusal(existing, label, secrets_to_hide)
         return 1
@@ -1015,16 +1025,26 @@ def main(argv=None):
         console.emit("\nNothing was created. Re-run with --yes to approve this cost.")
         return 2
 
-    if existing is not None:
-        console.emit(_redact(
-            "FORCE: a second billing instance is being created under existing label {!r}."
-            .format(label), *secrets_to_hide))
-
-    if not ensure_ssh_key_registered(client, secrets_to_hide):
-        return 1
-
     try:
-        instance_id = create(client, plan, offer, generated_key, hf_token, label)
+        with registry.lock(label=label):
+            existing = _active_row_for_label(label)
+            if existing is not None and not options.force:
+                _emit_duplicate_label_refusal(existing, label, secrets_to_hide)
+                return 1
+            if existing is not None:
+                console.emit(_redact(
+                    "FORCE: a second billing instance is being created under existing label {!r}."
+                    .format(label), *secrets_to_hide))
+
+            if not ensure_ssh_key_registered(client, secrets_to_hide):
+                return 1
+
+            instance_id = create(client, plan, offer, generated_key, hf_token, label)
+    except registry.RegistryLockTimeoutError as exc:
+        console.error(_redact(
+            "could not acquire the deployment label lock: {}".format(exc),
+            *secrets_to_hide))
+        return 1
     except api.ApiError as exc:
         console.error("vast.ai create request failed: {}".format(
             _redact(str(exc), *secrets_to_hide)))

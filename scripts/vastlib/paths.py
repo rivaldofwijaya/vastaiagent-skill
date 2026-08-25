@@ -5,6 +5,7 @@ system-wide or unpacked into a read-only layer.
 """
 
 import getpass
+import hashlib
 import json
 import os
 import subprocess
@@ -16,6 +17,7 @@ from vastlib import console
 STATE_DIR_ENV = "VASTAI_LLM_HOME"
 DEFAULT_STATE_DIR_NAME = ".vastai-llm"
 REGISTRY_FILENAME = "deployments.json"
+REGISTRY_LOCK_FILENAME = REGISTRY_FILENAME + ".lock"
 
 
 def state_dir():
@@ -37,6 +39,15 @@ def state_dir():
 
 def registry_path():
     return state_dir() / REGISTRY_FILENAME
+
+
+def registry_lock_path():
+    return state_dir() / REGISTRY_LOCK_FILENAME
+
+
+def registry_label_lock_path(label):
+    digest = hashlib.sha256(str(label).encode("utf-8")).hexdigest()
+    return state_dir() / "{}-label-{}.lock".format(REGISTRY_FILENAME, digest)
 
 
 def plan_path(label):

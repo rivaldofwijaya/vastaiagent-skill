@@ -1,6 +1,7 @@
 import http.client
 import json
 import os
+import threading
 import time
 
 import pytest
@@ -312,6 +313,57 @@ def test_existing_label_refuses_before_creating(monkeypatch, capsys):
     assert "$0.340/hr" in output
     assert "destroy.py --instance 87654321 --yes" in output
     assert "different --label" in output
+
+
+def test_concurrent_same_label_deploys_only_one_passes_duplicate_guard(monkeypatch):
+    """The check and registration must be one serialized decision."""
+    if hasattr(registry, "_lock_backend") and registry._lock_backend() is None:
+        pytest.skip("no advisory locking backend on this platform")
+
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    write_offers_cache()
+    clients = [StubClient(), StubClient()]
+    all_clients = list(clients)
+    clients_lock = threading.Lock()
+    outcomes = []
+    errors = []
+
+    def make_client(*args, **kwargs):
+        with clients_lock:
+            return clients.pop()
+
+    original_guard = deploy._active_row_for_label
+
+    def slow_guard(label):
+        result = original_guard(label)
+        # The old unsynchronized guard lets both callers pass before either
+        # registration; the serialized implementation makes the second caller
+        # wait and observe the first row.
+        time.sleep(0.05)
+        return result
+
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "vast-key")
+    monkeypatch.setattr(deploy.api, "VastClient", make_client)
+    monkeypatch.setattr(deploy, "_active_row_for_label", slow_guard)
+    monkeypatch.setattr(deploy, "_post_creation", lambda *args, **kwargs: 0)
+
+    def run_deploy():
+        try:
+            outcomes.append(deploy.main([
+                "--plan", "llama31-8b-fp8", "--offer", "111", "--yes"
+            ]))
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run_deploy, daemon=True) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+    assert all(not thread.is_alive() for thread in threads)
+    assert errors == []
+    assert sorted(outcomes) == [0, 1]
+    assert sum(len(client.created) for client in all_clients) == 1
 
 
 def test_force_with_existing_label_creates_second_instance(monkeypatch, capsys):
