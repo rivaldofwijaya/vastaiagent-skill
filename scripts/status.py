@@ -701,7 +701,7 @@ def main(argv=None):
             logs = client.instance_logs(options.instance)
             console.emit(_redact(logs, key, row.get("api_key")))
             return 1 if leftover_attempts else 0
-    except api.ApiError as exc:
+    except (api.ApiError, registry.RegistryLockTimeoutError) as exc:
         if options.command in ("list", "cost"):
             snapshot = _registry_snapshot()
             banner = _live_unavailable_banner(exc)

@@ -100,6 +100,9 @@ relaxation, say which one and what the user gave up. If nothing matched after al
 relaxations, say so and include the script's non-zero result; do not present an unavailable
 price.
 
+Before seeking approval for a relaxed result, re-run `size_model.py` with the relaxed
+parameters because `deploy.py` will reject offers priced against a different plan.
+
 > `deploy-plan.json` records `gpu.reference_gpus`: the GPU keys sizing considered. It is
 > **not sent to the offer search** — only `gpu.min_vram_gb` and `gpu.tensor_parallel` become
 > API requirements, so returned offers routinely include cards absent from that list. Offers

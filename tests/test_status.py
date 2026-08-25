@@ -322,6 +322,26 @@ def test_api_failure_still_renders_registry_snapshot_and_exits_nonzero(
     assert "unknown" in text
 
 
+@pytest.mark.parametrize("command", ["list", "cost"])
+def test_registry_lock_timeout_still_renders_snapshot_for_live_commands(
+        command, monkeypatch, capsys):
+    registry.add(row())
+    monkeypatch.setattr(status.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(status.api, "VastClient", lambda *a, **k: StubClient([live()]))
+
+    def lock_timeout(*args, **kwargs):
+        raise registry.RegistryLockTimeoutError("registry lock busy")
+
+    monkeypatch.setattr(status.registry, "reconcile", lock_timeout)
+
+    assert status.main([command]) != 0
+    output = capsys.readouterr()
+    text = output.out + output.err
+    assert "LIVE STATE UNAVAILABLE" in text
+    assert "llama31-8b-fp8" in text
+    assert "12345678" in text
+
+
 def test_redaction_leaves_short_strings_alone():
     message = "network error while handling sk-realistic-secret"
 

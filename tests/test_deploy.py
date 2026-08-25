@@ -707,6 +707,18 @@ def test_report_always_states_the_plain_http_caveat():
     assert "$0.34" in text
 
 
+def test_report_renders_unknown_compute_rate_without_crashing():
+    row = {"instance_id": 1, "public_ipaddr": "1.2.3.4", "external_port": 41234,
+           "api_key": "k", "model": "m", "dph_total": None, "gpu_name": "RTX 4090",
+           "num_gpus": 1, "stack": "vllm", "label": "l", "created_at": 0}
+    verification = {"ok": True, "checks": [], "measured": {}, "estimate_delta": None}
+
+    text = deploy.render_report(row, verification, plan())
+
+    assert "unknown/hr" in text
+    assert "$0.000" not in text
+
+
 def test_report_warns_when_requested_context_could_not_be_verified():
     row = {"instance_id": 1, "public_ipaddr": "1.2.3.4", "external_port": 41234,
            "api_key": "k", "model": "m", "dph_total": 0.34, "gpu_name": "RTX 4090",
@@ -1632,6 +1644,27 @@ def test_main_refuses_a_cached_offer_without_a_usable_compute_rate(
     assert "About to create" not in output
     assert "dph_total" in output
     assert "usable" in output.lower()
+
+
+def test_approval_gate_renders_unknown_projection_without_crashing(
+        monkeypatch, capsys):
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    write_offers_cache()
+    client = StubClient()
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+    monkeypatch.setattr(deploy, "plan_projection", lambda *a, **k: {
+        "hourly": None, "daily": None, "monthly": None,
+        "transfer_usd_once": None, "first_day_usd": None,
+    })
+
+    exit_code = deploy.main(["--plan", "llama31-8b-fp8", "--offer", "111"])
+
+    assert exit_code == 2
+    assert client.created == []
+    output = capsys.readouterr().out
+    assert "unknown/hr" in output
+    assert "$0.000" not in output
 
 
 def test_gate_names_the_one_off_transfer_as_estimated_and_paid_even_on_failure(

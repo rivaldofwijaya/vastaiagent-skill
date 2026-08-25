@@ -518,6 +518,7 @@ def _abort_wait(client, instance_id, reason, secrets_to_hide, logs=None):
 def render_report(row, verification, plan, secrets_to_hide=(), instance=None):
     base_url = "http://{}:{}/v1".format(row["public_ipaddr"], row["external_port"])
     measured = (verification or {}).get("measured") or {}
+    projection = plan_projection(plan, row)
     lines = [console.heading("Deployment ready: {}".format(row["label"]))]
     # Verification remains successful when an endpoint works but does not advertise
     # its context window. Keep that caveat beside "ready" so success cannot hide it.
@@ -530,9 +531,10 @@ def render_report(row, verification, plan, secrets_to_hide=(), instance=None):
     lines.append("  model id   : {}".format(row["model"]))
     lines.append("  instance   : {} ({} x{}, {})".format(
         row["instance_id"], row["gpu_name"], row["num_gpus"], row["stack"]))
-    lines.append("  cost       : ${:.3f}/hr  =  ${:.2f}/day  =  ${:.2f}/month".format(
-        float(row["dph_total"]), float(row["dph_total"]) * HOURS_PER_DAY,
-        float(row["dph_total"]) * HOURS_PER_DAY * DAYS_PER_MONTH))
+    lines.append("  cost       : {}/hr  =  {}/day  =  {}/month".format(
+        console.money_measured(projection["hourly"], 3),
+        console.money_measured(projection["daily"]),
+        console.money_measured(projection["monthly"])))
     if measured:
         rate = measured.get("tokens_per_second")
         rate_text = "{} tok/s".format(rate) if rate is not None else \
@@ -568,8 +570,8 @@ def render_report(row, verification, plan, secrets_to_hide=(), instance=None):
             "instance. Read them from the instance's page in the vast.ai console before "
             "tunnelling; the mapped API port above is not the SSH port.")
     lines.append(
-        "\nThis instance bills at ${:.3f}/hr until you destroy it:".format(
-            float(row["dph_total"])))
+        "\nThis instance bills at {}/hr until you destroy it:".format(
+            console.money_measured(projection["hourly"], 3)))
     lines.append("  destroy.py --instance {} --yes".format(row["instance_id"]))
     return _redact("\n".join(lines), *secrets_to_hide)
 
@@ -1007,8 +1009,10 @@ def main(argv=None):
         "  gpu   : {} x{}".format(offer.get("gpu_name"), offer.get("num_gpus")),
         *secrets_to_hide))
     console.emit(_redact(
-        "  cost  : ${:.3f}/hr = ${:.2f}/day = ${:.2f}/month".format(
-            projection["hourly"], projection["daily"], projection["monthly"]),
+        "  cost  : {}/hr = {}/day = {}/month".format(
+            console.money_measured(projection["hourly"], 3),
+            console.money_measured(projection["daily"]),
+            console.money_measured(projection["monthly"])),
         *secrets_to_hide))
     transfer_value = projection["transfer_usd_once"]
     estimated_word = "estimated " if transfer_value is not None else ""

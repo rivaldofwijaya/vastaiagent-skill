@@ -121,6 +121,14 @@ def test_registry_lock_nesting_does_not_deadlock():
     assert outcome == ["ok"]
 
 
+@pytest.mark.parametrize("timeout", [float("nan"), float("inf"), float("-inf")])
+def test_file_lock_rejects_non_finite_timeout(tmp_path, timeout):
+    with pytest.raises(ValueError, match="file lock timeout must be a finite number"):
+        with filelock.lock(tmp_path / "invalid-timeout.lock", timeout=timeout,
+                           backend="fcntl"):
+            pass
+
+
 def _start_python_child(source, state_dir, *args):
     env = os.environ.copy()
     env["VASTAI_LLM_HOME"] = str(state_dir)

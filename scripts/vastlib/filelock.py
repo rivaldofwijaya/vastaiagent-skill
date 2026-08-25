@@ -132,11 +132,12 @@ def lock(path, timeout=DEFAULT_TIMEOUT_S, backend=None, description="file lock")
     if timeout is None:
         timeout = DEFAULT_TIMEOUT_S
     try:
-        timeout = max(0.0, float(timeout))
+        timeout = float(timeout)
     except (TypeError, ValueError, OverflowError):
         raise ValueError("file lock timeout must be a finite number")
     if not math.isfinite(timeout):
         raise ValueError("file lock timeout must be a finite number")
+    timeout = max(0.0, timeout)
 
     process_lock = _process_lock(path)
     key = os.path.abspath(os.fspath(path))
@@ -147,11 +148,9 @@ def lock(path, timeout=DEFAULT_TIMEOUT_S, backend=None, description="file lock")
 
     if key in held:
         process_lock.acquire()
-        held[key]["depth"] += 1
         try:
             yield
         finally:
-            held[key]["depth"] -= 1
             process_lock.release()
         return
 
@@ -195,7 +194,7 @@ def lock(path, timeout=DEFAULT_TIMEOUT_S, backend=None, description="file lock")
                 "timed out acquiring {} {} after {:.3f}s".format(description, path, timeout)
             )
 
-        held[key] = {"depth": 1, "handle": handle, "backend": backend}
+        held[key] = {"handle": handle, "backend": backend}
         try:
             yield
         finally:
