@@ -519,6 +519,12 @@ def render_report(row, verification, plan, secrets_to_hide=(), instance=None):
     base_url = "http://{}:{}/v1".format(row["public_ipaddr"], row["external_port"])
     measured = (verification or {}).get("measured") or {}
     lines = [console.heading("Deployment ready: {}".format(row["label"]))]
+    # Verification remains successful when an endpoint works but does not advertise
+    # its context window. Keep that caveat beside "ready" so success cannot hide it.
+    for check in (verification or {}).get("checks") or []:
+        if check.get("status") == "could-not-verify":
+            lines.append(console.warning(
+                "{}: {}".format(check["name"], check.get("detail", ""))))
     lines.append("  base URL   : {}".format(base_url))
     lines.append("  API key    : stored in the protected deployment registry")
     lines.append("  model id   : {}".format(row["model"]))

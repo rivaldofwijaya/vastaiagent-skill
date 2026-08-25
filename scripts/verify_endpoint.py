@@ -431,7 +431,7 @@ def verify(base_url, api_key, model, expected=None, opener=None, clock=None,
     context = probe_context_limit(
         base_url, api_key, model, requested_context, opener=opener)
     checks.append({"name": "context", "ok": context["ok"],
-                   "status": context["status"], "detail": context["detail"]})
+                   "status": context.get("status"), "detail": context["detail"]})
 
     measured = {
         "ttft_ms": completion["ttft_ms"],
@@ -480,7 +480,7 @@ def render(result):
     lines = [console.heading("Endpoint verification")]
     for check in result["checks"]:
         if check.get("status") == "could-not-verify":
-            lines.append("⚠ WARNING: {}: {}".format(check["name"], check["detail"]))
+            lines.append(console.warning("{}: {}".format(check["name"], check["detail"])))
         else:
             marker = "✓" if check["ok"] else "✗"
             lines.append("{} {}: {}".format(marker, check["name"], check["detail"]))

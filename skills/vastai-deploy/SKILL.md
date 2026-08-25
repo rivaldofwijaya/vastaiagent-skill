@@ -61,8 +61,10 @@ Before an operation that could spend money, run:
 
 The CLI also accepts `--json` for machine-readable checks and `--offline` to skip live
 authentication and balance checks intentionally. If any check fails, relay its remediation
-exactly as printed — it is already written for the user's platform. Do not continue in a
-degraded mode and do not work around a TLS failure.
+exactly as printed — it is already written for the user's platform. Also relay any
+`could-not-verify` check exactly as printed; for endpoint context verification, explain that
+the requested context was not exercised. Do not continue in a degraded mode and do not work
+around a TLS failure.
 
 Preflight also checks SSH access: it reads the first public key it finds in `~/.ssh`
 (`id_ed25519.pub`, then `id_rsa.pub`, then `id_ecdsa.pub`) and registers it with the

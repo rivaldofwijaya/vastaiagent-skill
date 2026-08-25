@@ -9,7 +9,7 @@ import pytest
 
 import deploy
 from fixtures import load
-from vastlib import api, paths, registry
+from vastlib import api, console, paths, registry
 
 
 _MISSING = object()
@@ -705,6 +705,25 @@ def test_report_always_states_the_plain_http_caveat():
     assert "plain HTTP" in text
     assert "ssh -N -L 8000:localhost:8000" in text
     assert "$0.34" in text
+
+
+def test_report_warns_when_requested_context_could_not_be_verified():
+    row = {"instance_id": 1, "public_ipaddr": "1.2.3.4", "external_port": 41234,
+           "api_key": "k", "model": "m", "dph_total": 0.34, "gpu_name": "RTX 4090",
+           "num_gpus": 1, "stack": "vllm", "label": "l", "created_at": 0}
+    detail = "requested 32768-token context was never exercised"
+    verification = {
+        "ok": True,
+        "checks": [{"name": "context", "ok": True, "status": "could-not-verify",
+                    "detail": detail}],
+        "measured": {},
+        "estimate_delta": None,
+    }
+
+    text = deploy.render_report(row, verification, plan())
+
+    assert "Deployment ready" in text
+    assert console.warning("context: {}".format(detail)) in text
 
 
 def test_report_tunnel_uses_the_proxy_host_not_the_instance_ip():

@@ -70,8 +70,12 @@ def ok(text, stream=None):
     emit("✓ {}".format(text), stream)
 
 
+def warning(text):
+    return "⚠ WARNING: {}".format(text)
+
+
 def warn(text, stream=None):
-    emit("⚠ WARNING: {}".format(text), stream if stream is not None else sys.stderr)
+    emit(warning(text), stream if stream is not None else sys.stderr)
 
 
 def error(text, stream=None):

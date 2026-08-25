@@ -277,6 +277,18 @@ def test_probe_context_limit_falls_back_to_small_probe_without_advertised_window
     assert not context_line.startswith("✓")
 
 
+def test_verified_context_renders_as_a_checkmark():
+    rendered = verify_endpoint.render({
+        "ok": True,
+        "checks": [{"name": "context", "ok": True,
+                    "status": "verified", "detail": "32768 tokens advertised"}],
+        "measured": {},
+        "estimate_delta": None,
+    })
+    context_line = next(line for line in rendered.splitlines() if "context:" in line)
+    assert context_line.startswith("✓")
+
+
 def test_unverified_context_does_not_fail_endpoint_verification(monkeypatch):
     monkeypatch.setattr(
         verify_endpoint, "check_models",
@@ -300,6 +312,28 @@ def test_unverified_context_does_not_fail_endpoint_verification(monkeypatch):
 
     assert result["ok"] is True
     assert result["checks"][-1]["status"] == "could-not-verify"
+
+
+def test_verify_tolerates_a_context_probe_without_status(monkeypatch):
+    monkeypatch.setattr(
+        verify_endpoint, "check_models",
+        lambda *args, **kwargs: {"ok": True, "models": [MODEL_ID], "detail": "ready"})
+    monkeypatch.setattr(
+        verify_endpoint, "smoke_completion",
+        lambda *args, **kwargs: {
+            "ok": True, "detail": "ready", "ttft_ms": 1.0,
+            "tokens_per_second": 2.0, "completion_tokens": 3,
+            "tokens_exact": True, "text": "ready",
+        })
+    monkeypatch.setattr(
+        verify_endpoint, "probe_context_limit",
+        lambda *args, **kwargs: {"ok": True, "detail": "context probe completed"})
+
+    result = verify_endpoint.verify(
+        "http://stub", API_KEY, MODEL_ID, requested_context=8192)
+
+    assert result["ok"] is True
+    assert result["checks"][-1].get("status") is None
 
 
 def test_probe_context_limit_never_sends_max_tokens_equal_to_the_requested_context():
