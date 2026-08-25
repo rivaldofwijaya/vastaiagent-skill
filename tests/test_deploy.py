@@ -1,13 +1,18 @@
 import http.client
 import json
 import os
+import threading
 import time
+from contextlib import contextmanager
 
 import pytest
 
 import deploy
 from fixtures import load
-from vastlib import api, paths, registry
+from vastlib import api, console, paths, registry
+
+
+_MISSING = object()
 
 
 @pytest.fixture(autouse=True)
@@ -41,12 +46,15 @@ def offer():
     return load("offers_search.json")["offers"][0]
 
 
-def write_offers_cache(label="llama31-8b-fp8", offers=None, fetched_at=None):
+def write_offers_cache(label="llama31-8b-fp8", offers=None, fetched_at=None,
+                       used_relaxation=_MISSING):
     payload = {
         "label": label,
         "fetched_at": int(time.time()) if fetched_at is None else fetched_at,
         "offers": offers if offers is not None else load("offers_search.json")["offers"],
     }
+    if used_relaxation is not _MISSING:
+        payload["used_relaxation"] = used_relaxation
     paths.write_json_atomic(paths.offers_path(label), payload, restrict=False)
     return payload
 
@@ -306,6 +314,87 @@ def test_existing_label_refuses_before_creating(monkeypatch, capsys):
     assert "$0.340/hr" in output
     assert "destroy.py --instance 87654321 --yes" in output
     assert "different --label" in output
+
+
+def test_concurrent_same_label_deploys_only_one_passes_duplicate_guard(monkeypatch):
+    """The check and registration must be one serialized decision."""
+    if hasattr(registry, "_lock_backend") and registry._lock_backend() is None:
+        pytest.skip("no advisory locking backend on this platform")
+
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    write_offers_cache()
+    clients = [StubClient(), StubClient()]
+    all_clients = list(clients)
+    clients_lock = threading.Lock()
+    guard_lock = threading.Lock()
+    outcomes = []
+    errors = []
+    early_checks_complete = threading.Barrier(2)
+    authoritative_checked = threading.Event()
+    release_authoritative = threading.Event()
+    both_authoritative_attempted = threading.Event()
+    authoritative_attempts = [0]
+    call_state = threading.local()
+
+    def make_client(*args, **kwargs):
+        with clients_lock:
+            return clients.pop()
+
+    original_guard = deploy._active_row_for_label
+
+    def coordinated_guard(label):
+        result = original_guard(label)
+        guard_call = getattr(call_state, "guard_call", 0) + 1
+        call_state.guard_call = guard_call
+        if guard_call == 2:
+            authoritative_checked.set()
+            assert release_authoritative.wait(timeout=2)
+        return result
+
+    original_lock = registry.lock
+
+    @contextmanager
+    def observed_lock(*args, **kwargs):
+        label_lock_call = getattr(call_state, "label_lock_call", 0) + 1
+        call_state.label_lock_call = label_lock_call
+        if kwargs.get("label") is not None and label_lock_call == 2:
+            with guard_lock:
+                authoritative_attempts[0] += 1
+                if authoritative_attempts[0] == 2:
+                    both_authoritative_attempted.set()
+        with original_lock(*args, **kwargs):
+            yield
+        # Synchronize outside the label lock: each deploy completes its fast check
+        # before either can reach the authoritative reservation.
+        if kwargs.get("label") is not None and label_lock_call == 1:
+            early_checks_complete.wait(timeout=2)
+
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "vast-key")
+    monkeypatch.setattr(deploy.api, "VastClient", make_client)
+    monkeypatch.setattr(deploy, "_active_row_for_label", coordinated_guard)
+    monkeypatch.setattr(registry, "lock", observed_lock)
+    monkeypatch.setattr(deploy, "_post_creation", lambda *args, **kwargs: 0)
+
+    def run_deploy():
+        try:
+            outcomes.append(deploy.main([
+                "--plan", "llama31-8b-fp8", "--offer", "111", "--yes"
+            ]))
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run_deploy, daemon=True) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    assert authoritative_checked.wait(timeout=2)
+    assert both_authoritative_attempted.wait(timeout=2)
+    release_authoritative.set()
+    for thread in threads:
+        thread.join(timeout=5)
+    assert all(not thread.is_alive() for thread in threads)
+    assert errors == []
+    assert sorted(outcomes) == [0, 1]
+    assert sum(len(client.created) for client in all_clients) == 1
 
 
 def test_force_with_existing_label_creates_second_instance(monkeypatch, capsys):
@@ -618,6 +707,37 @@ def test_report_always_states_the_plain_http_caveat():
     assert "$0.34" in text
 
 
+def test_report_renders_unknown_compute_rate_without_crashing():
+    row = {"instance_id": 1, "public_ipaddr": "1.2.3.4", "external_port": 41234,
+           "api_key": "k", "model": "m", "dph_total": None, "gpu_name": "RTX 4090",
+           "num_gpus": 1, "stack": "vllm", "label": "l", "created_at": 0}
+    verification = {"ok": True, "checks": [], "measured": {}, "estimate_delta": None}
+
+    text = deploy.render_report(row, verification, plan())
+
+    assert "unknown/hr" in text
+    assert "$0.000" not in text
+
+
+def test_report_warns_when_requested_context_could_not_be_verified():
+    row = {"instance_id": 1, "public_ipaddr": "1.2.3.4", "external_port": 41234,
+           "api_key": "k", "model": "m", "dph_total": 0.34, "gpu_name": "RTX 4090",
+           "num_gpus": 1, "stack": "vllm", "label": "l", "created_at": 0}
+    detail = "requested 32768-token context was never exercised"
+    verification = {
+        "ok": True,
+        "checks": [{"name": "context", "ok": True, "status": "could-not-verify",
+                    "detail": detail}],
+        "measured": {},
+        "estimate_delta": None,
+    }
+
+    text = deploy.render_report(row, verification, plan())
+
+    assert "Deployment ready" in text
+    assert console.warning("context: {}".format(detail)) in text
+
+
 def test_report_tunnel_uses_the_proxy_host_not_the_instance_ip():
     """vast.ai reaches instances through a proxy host; root@<public_ipaddr> on the
     mapped port is not a working command."""
@@ -690,6 +810,99 @@ def test_dry_run_main_creates_nothing(monkeypatch, tmp_path, capsys):
     assert client.created == []
     assert registry.load()["deployments"] == []
     assert "/api/v0/asks/111/" in capsys.readouterr().out
+
+
+def test_deploy_refuses_a_relaxed_cache_against_the_strict_plan(
+        monkeypatch, capsys):
+    requested = plan()
+    requested["quantization"] = "bf16"
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), requested,
+                            restrict=False)
+    write_offers_cache(used_relaxation={
+        "name": "halve_context",
+        "description": "Halve max context to 8192 tokens, shrinking the KV cache",
+        "plan": {
+            "quantization": "fp8",
+            "requirements": {"max_context": 8192},
+            "gpu": {"min_vram_gb": 16},
+        },
+    })
+    client = StubClient()
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+    monkeypatch.setattr(deploy, "_post_creation", lambda *a, **k: 0)
+
+    exit_code = deploy.main([
+        "--plan", "llama31-8b-fp8", "--offer", "111", "--yes"
+    ])
+
+    assert exit_code == 1
+    assert client.created == []
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "these offers were priced for max_context 8192 / fp8" in output
+    assert "the plan asks for 32768 / bf16" in output
+    assert "size_model.py" in output
+    assert "find_offers.py" in output
+    assert "About to create" not in output
+
+
+def test_deploy_refuses_an_interruptible_relaxation_against_a_non_interruptible_plan(
+        monkeypatch, capsys):
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    write_offers_cache(used_relaxation={
+        "name": "interruptible",
+        "description": "Allow interruptible (bid) instances - cheaper, can be evicted",
+        "plan": {
+            "quantization": "fp8",
+            "requirements": {"max_context": 32768, "interruptible": True},
+            "gpu": {"min_vram_gb": 24},
+        },
+    })
+    client = StubClient()
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+
+    exit_code = deploy.main([
+        "--plan", "llama31-8b-fp8", "--offer", "111", "--yes"
+    ])
+
+    assert exit_code == 1
+    assert client.created == []
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "interruptible True" in output
+    assert "interruptible False" in output
+    assert "size_model.py" in output
+    assert "find_offers.py" in output
+
+
+def test_deploy_proceeds_with_a_new_strict_offers_cache(monkeypatch):
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    write_offers_cache(used_relaxation=None)
+    client = StubClient()
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+    monkeypatch.setattr(deploy, "_post_creation", lambda *a, **k: 0)
+
+    assert deploy.main([
+        "--plan", "llama31-8b-fp8", "--offer", "111", "--yes"
+    ]) == 0
+    assert len(client.created) == 1
+
+
+def test_deploy_accepts_an_old_offers_cache_without_relaxation_key(monkeypatch):
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    write_offers_cache()
+    client = StubClient()
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+    monkeypatch.setattr(deploy, "_post_creation", lambda *a, **k: 0)
+
+    assert deploy.main([
+        "--plan", "llama31-8b-fp8", "--offer", "111", "--yes"
+    ]) == 0
+    assert len(client.created) == 1
 
 
 def test_dry_run_fails_helpfully_without_cached_offers(capsys):
@@ -1386,6 +1599,72 @@ def test_plan_projection_yields_none_for_new_keys_when_offer_has_no_rate_fields(
     projection = deploy.plan_projection(plan(), offer())
     assert projection["transfer_usd_once"] is None
     assert projection["first_day_usd"] is None
+
+
+@pytest.mark.parametrize("rate", [None, "", "abc", float("nan"), float("inf"),
+                                   float("-inf"), -0.01, True, False])
+def test_plan_projection_keeps_an_unknown_compute_rate_unknown(rate):
+    unpriced = offer()
+    unpriced["dph_total"] = rate
+
+    projection = deploy.plan_projection(plan(), unpriced)
+
+    assert projection["hourly"] is None
+    assert projection["daily"] is None
+    assert projection["monthly"] is None
+
+
+def test_plan_projection_preserves_a_genuine_zero_compute_rate():
+    free = offer()
+    free["dph_total"] = 0.0
+
+    projection = deploy.plan_projection(plan(), free)
+
+    assert projection["hourly"] == 0.0
+    assert projection["daily"] == 0.0
+    assert projection["monthly"] == 0.0
+
+
+def test_main_refuses_a_cached_offer_without_a_usable_compute_rate(
+        monkeypatch, capsys):
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    unpriced = offer()
+    del unpriced["dph_total"]
+    write_offers_cache(offers=[unpriced])
+    client = StubClient()
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+
+    exit_code = deploy.main(["--plan", "llama31-8b-fp8", "--offer", "111"])
+
+    assert exit_code == 1
+    assert client.created == []
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "About to create" not in output
+    assert "dph_total" in output
+    assert "usable" in output.lower()
+
+
+def test_approval_gate_renders_unknown_projection_without_crashing(
+        monkeypatch, capsys):
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    write_offers_cache()
+    client = StubClient()
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+    monkeypatch.setattr(deploy, "plan_projection", lambda *a, **k: {
+        "hourly": None, "daily": None, "monthly": None,
+        "transfer_usd_once": None, "first_day_usd": None,
+    })
+
+    exit_code = deploy.main(["--plan", "llama31-8b-fp8", "--offer", "111"])
+
+    assert exit_code == 2
+    assert client.created == []
+    output = capsys.readouterr().out
+    assert "unknown/hr" in output
+    assert "$0.000" not in output
 
 
 def test_gate_names_the_one_off_transfer_as_estimated_and_paid_even_on_failure(

@@ -171,8 +171,38 @@ def test_main_writes_offers_cache_with_displayed_records_and_fetched_at(monkeypa
     assert isinstance(cached["fetched_at"], int)
     assert [o["id"] for o in cached["offers"]] == [111, 222]
     assert cached["offers"][0]["dph_total"] == 0.34
+    assert cached["used_relaxation"] is None
 
     assert "offers-llama31-8b-fp8.json" in capsys.readouterr().out
+
+
+def test_main_writes_relaxation_and_effective_plan_to_cache(monkeypatch, capsys):
+    monkeypatch.setattr(find_offers.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(find_offers.api, "VastClient",
+                        lambda *a, **k: StubClient([[], [], offers()]))
+
+    relaxed_plan = plan(
+        quantization="bf16",
+        memory={"weights_gb": 16.0, "kv_cache_gb": 8.0,
+                "overhead_gb": 3.0, "total_required_gb": 27.0},
+    )
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), relaxed_plan,
+                            restrict=False)
+
+    assert find_offers.main(["--plan", "llama31-8b-fp8"]) == 0
+
+    cached = json.loads(
+        paths.offers_path("llama31-8b-fp8").read_text(encoding="utf-8"))
+    relaxation = cached["used_relaxation"]
+    assert relaxation["name"] == "quantize_fp8"
+    assert relaxation["description"]
+    effective = relaxation["plan"]
+    assert effective["quantization"] == "fp8"
+    assert effective["requirements"]["max_context"] == 32768
+    assert effective["gpu"]["min_vram_gb"] == 22
+    assert effective["memory"]["total_required_gb"] == 19.0
+
+    assert "Offers written to:" in capsys.readouterr().out
 
 
 def priced_offer(**overrides):
@@ -186,6 +216,67 @@ def priced_offer(**overrides):
     }
     base.update(overrides)
     return base
+
+
+@pytest.mark.parametrize("rate", [None, "", "abc", float("nan"), float("inf"),
+                                   float("-inf"), -0.01, True, False])
+def test_rank_drops_offers_with_unknown_compute_rates(rate):
+    ranked = find_offers.rank([priced_offer(dph_total=rate)], plan())
+    assert ranked == []
+
+
+def test_rank_drops_an_offer_with_a_missing_compute_rate():
+    missing = priced_offer()
+    del missing["dph_total"]
+    assert find_offers.rank([missing], plan()) == []
+
+
+def test_unknown_compute_rates_are_counted_and_do_not_sort_ahead_of_a_real_rate():
+    missing = priced_offer(id=1)
+    del missing["dph_total"]
+    client = StubClient([[missing, priced_offer(id=2, dph_total=0.40)]])
+
+    result = find_offers.search_with_relaxations(
+        client, plan(), allow_relaxations=False)
+
+    assert [row["id"] for row in result["offers"]] == [2]
+    assert result["dropped_unpriced"] == 1
+
+
+def test_a_genuine_zero_compute_rate_is_ranked_as_free():
+    ranked = find_offers.rank([priced_offer(id=1, dph_total=0.0)], plan())
+    assert [row["id"] for row in ranked] == [1]
+    assert ranked[0]["dph_total"] == 0.0
+    assert ranked[0]["daily_usd"] == 0.0
+    assert ranked[0]["monthly_usd"] == 0.0
+
+
+def test_render_names_offers_with_unknown_compute_rates():
+    missing = priced_offer(id=1)
+    del missing["dph_total"]
+    result = find_offers.search_with_relaxations(
+        StubClient([[missing, priced_offer(id=2, dph_total=0.40)]]),
+        plan(), allow_relaxations=False)
+
+    text = find_offers.render(result, plan())
+
+    assert "1 offer(s) dropped: compute price unknown" in text
+    assert "dph_total" in text
+
+
+def test_json_output_carries_the_unknown_compute_rate_drop_count(monkeypatch, capsys):
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    missing = priced_offer(id=1)
+    del missing["dph_total"]
+    monkeypatch.setattr(find_offers.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(find_offers.api, "VastClient",
+                        lambda *a, **k: StubClient(
+                            [[missing, priced_offer(id=2, dph_total=0.40)]]))
+
+    assert find_offers.main(["--plan", "llama31-8b-fp8", "--json",
+                             "--no-relaxations"]) == 0
+
+    assert '"dropped_unpriced": 1' in capsys.readouterr().out
 
 
 def test_rank_carries_the_three_rate_fields_through():

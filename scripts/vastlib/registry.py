@@ -8,15 +8,20 @@ reconcile rather than silently overwritten.
 
 import math
 import time
+from contextlib import contextmanager
 
-from vastlib import api, money, paths
+from vastlib import api, filelock, money, paths
 
 REQUIRED_FIELDS = ("instance_id", "label", "model", "stack")
 
 REGISTRY_FIELDS = (
     "instance_id", "label", "model", "stack", "gpu_name", "num_gpus", "dph_total",
     "public_ipaddr", "external_port", "container_port", "api_key", "created_at",
-    "status", "last_verified_at", "last_seen_at", "destroyed_at", "final_cost_usd",
+    "status", "last_verified_at", "last_seen_at",
+    # A transiently incomplete listing must not mark a billable row gone; reconcile
+    # records consecutive misses here and requires corroboration before doing so.
+    "missing_count", "destroyed_at",
+    "final_cost_usd",
     "plan_ref",
     # Bandwidth and storage were 37% of one reported run's true cost and appeared in no
     # figure this tool printed. A row written before these fields existed loads unchanged
@@ -26,8 +31,34 @@ REGISTRY_FIELDS = (
 )
 
 HOURS_PER_MONTH = 24 * 30
+REGISTRY_LOCK_TIMEOUT_S = filelock.DEFAULT_TIMEOUT_S
 
 TERMINATED_STATES = ("destroyed", "gone", "evicted")
+
+
+RegistryLockTimeoutError = filelock.FileLockTimeoutError
+
+
+def _lock_backend():
+    """Compatibility seam used by callers and platform-sensitive tests."""
+    return filelock.backend_name()
+
+
+@contextmanager
+def lock(timeout=REGISTRY_LOCK_TIMEOUT_S, label=None):
+    """Hold the global registry lock, or a deploy label's reservation lock."""
+    try:
+        path = (paths.registry_label_lock_path(label) if label is not None else
+                paths.registry_lock_path())
+    except OSError as exc:
+        # A read-only or otherwise unusable state directory must not make destroy
+        # unreachable. Route the warning through filelock so all degrade paths share
+        # its once-per-process visibility contract.
+        filelock._warn_unlocked("registry state directory", str(exc))
+        yield
+        return
+    with filelock.lock(path, timeout=timeout, description="registry lock"):
+        yield
 
 
 def load():
@@ -41,12 +72,6 @@ def save(data):
     return paths.write_json_atomic(paths.registry_path(), data)
 
 
-# add() and update() read the whole registry, mutate it in memory, and write it
-# back. The write itself is atomic (paths.write_json_atomic), but the read-modify-
-# write cycle is not: two concurrent processes could each read, then each write,
-# and one row would be lost. This is accepted because the registry is a
-# single-user local file; if that assumption ever changes, this needs file
-# locking.
 def add(row):
     missing = [field for field in REQUIRED_FIELDS if not row.get(field)]
     if missing:
@@ -60,11 +85,13 @@ def add(row):
     if not stored.get("status"):
         stored["status"] = "creating"
 
-    data = load()
-    rows = [item for item in data["deployments"] if int(item["instance_id"]) != int(row["instance_id"])]
-    rows.append(stored)
-    data["deployments"] = rows
-    save(data)
+    with lock():
+        data = load()
+        rows = [item for item in data["deployments"]
+                if int(item["instance_id"]) != int(row["instance_id"])]
+        rows.append(stored)
+        data["deployments"] = rows
+        save(data)
     return stored
 
 
@@ -75,31 +102,31 @@ def get(instance_id):
     return None
 
 
-# Same read-modify-write caveat as add() above: not safe against concurrent
-# writers, accepted for a single-user local registry.
 def update(instance_id, **fields):
-    data = load()
-    found = None
-    for item in data["deployments"]:
-        if int(item.get("instance_id", -1)) == int(instance_id):
-            item.update(fields)
-            found = item
-    if found is not None:
-        save(data)
+    with lock():
+        data = load()
+        found = None
+        for item in data["deployments"]:
+            if int(item.get("instance_id", -1)) == int(instance_id):
+                item.update(fields)
+                found = item
+        if found is not None:
+            save(data)
     return found
 
 
 def remove(instance_id):
-    data = load()
-    before = len(data["deployments"])
-    data["deployments"] = [
-        item for item in data["deployments"]
-        if int(item.get("instance_id", -1)) != int(instance_id)
-    ]
-    if len(data["deployments"]) == before:
-        return False
-    save(data)
-    return True
+    with lock():
+        data = load()
+        before = len(data["deployments"])
+        data["deployments"] = [
+            item for item in data["deployments"]
+            if int(item.get("instance_id", -1)) != int(instance_id)
+        ]
+        if len(data["deployments"]) == before:
+            return False
+        save(data)
+        return True
 
 
 def _coerce_float(value):
@@ -110,6 +137,12 @@ def _coerce_float(value):
     except (TypeError, ValueError, OverflowError):
         return None
     return number if math.isfinite(number) else None
+
+
+def _coerce_nonnegative_float(value):
+    """Coerce a finite rate while preserving negative values as unknown."""
+    number = _coerce_float(value)
+    return number if number is not None and number >= 0 else None
 
 
 def _coerce_epoch(value):
@@ -308,7 +341,7 @@ def _unidentifiable_live_drift(live):
     }
 
 
-def reconcile(live_instances, now):
+def _reconcile_unlocked(live_instances, now):
     """Join the registry against live API state, reporting every discrepancy."""
     data = load()
     drift = []
@@ -339,10 +372,23 @@ def reconcile(live_instances, now):
                     "detail": "tracked as {} but vast.ai no longer lists it (destroyed or "
                               "evicted outside this tool)".format(row.get("status")),
                 })
-                row["status"] = "gone"
+                previous_missing = _coerce_epoch(row.get("missing_count"))
+                if previous_missing is None or previous_missing < 0:
+                    missing_count = 1
+                else:
+                    missing_count = previous_missing + 1
+                row["missing_count"] = missing_count
+                if missing_count >= 2:
+                    row["status"] = "gone"
                 row["last_seen_at"] = int(now)
                 changed = True
             continue
+
+        if row.get("missing_count") is not None:
+            # A present listing breaks the consecutive-absence streak; retaining the
+            # old count would let an unrelated future miss become terminal immediately.
+            row["missing_count"] = None
+            changed = True
 
         live_status = live.get("actual_status") or live.get("cur_state") or "unknown"
         if live_status != row.get("status"):
@@ -386,3 +432,8 @@ def reconcile(live_instances, now):
     if changed:
         save(data)
     return {"rows": data["deployments"], "drift": drift}
+
+
+def reconcile(live_instances, now):
+    with lock():
+        return _reconcile_unlocked(live_instances, now)

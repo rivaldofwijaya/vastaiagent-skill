@@ -63,7 +63,10 @@ def test_list_detects_an_instance_destroyed_outside_the_bundle():
     registry.add(row())
     result = status.list_deployments(StubClient([]), NOW)
     assert result["drift"][0]["kind"] == "gone_remotely"
-    assert registry.get(12345678)["status"] == "gone"
+    assert registry.get(12345678)["status"] == "running"
+    assert status.cost_rollup(result["rows"], NOW)["hourly"] == pytest.approx(0.34)
+    assert "llama31-8b-fp8" in status.render_list(
+        result, status.cost_rollup(result["rows"], NOW), [], NOW)
 
 
 def test_cost_rollup_sums_hourly_and_accrued():
@@ -317,6 +320,26 @@ def test_api_failure_still_renders_registry_snapshot_and_exits_nonzero(
     assert "llama31-8b-fp8" in text
     assert "12345678" in text
     assert "unknown" in text
+
+
+@pytest.mark.parametrize("command", ["list", "cost"])
+def test_registry_lock_timeout_still_renders_snapshot_for_live_commands(
+        command, monkeypatch, capsys):
+    registry.add(row())
+    monkeypatch.setattr(status.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(status.api, "VastClient", lambda *a, **k: StubClient([live()]))
+
+    def lock_timeout(*args, **kwargs):
+        raise registry.RegistryLockTimeoutError("registry lock busy")
+
+    monkeypatch.setattr(status.registry, "reconcile", lock_timeout)
+
+    assert status.main([command]) != 0
+    output = capsys.readouterr()
+    text = output.out + output.err
+    assert "LIVE STATE UNAVAILABLE" in text
+    assert "llama31-8b-fp8" in text
+    assert "12345678" in text
 
 
 def test_redaction_leaves_short_strings_alone():

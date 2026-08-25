@@ -36,6 +36,12 @@ def test_emit_never_raises_on_legacy_stream():
     assert stream.getvalue().strip().startswith("[ok]")
 
 
+def test_warn_prints_the_shared_warning_text():
+    stream = Utf8Stream()
+    console.warn("context unavailable", stream=stream)
+    assert stream.getvalue().strip() == console.warning("context unavailable")
+
+
 def test_table_aligns_columns():
     text = console.table(["gpu", "dph"], [["RTX 4090", "0.34"], ["L40S", "0.85"]])
     lines = text.splitlines()

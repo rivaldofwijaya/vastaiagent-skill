@@ -291,6 +291,15 @@ def _confirm_teardown(client, instance_id, row, secrets_to_hide):
         row, instance_id, last_instance, last_error, secrets_to_hide)}
 
 
+def _is_confirmed_teardown(row):
+    # is_billable deliberately treats inferred gone/evicted rows as non-billable for
+    # cost reporting, but that inference is not remote teardown confirmation. Only a
+    # confirmed destroyed state or destruction timestamp may bypass remote teardown.
+    status = str(row.get("status") or "").strip().lower()
+    destroyed_at = row.get("destroyed_at")
+    return status == "destroyed" or (destroyed_at is not None and destroyed_at != "")
+
+
 def destroy(client, instance_id: int, now: int, confirmed: bool) -> dict:
     row = registry.get(instance_id)
     if row is None:
@@ -302,7 +311,7 @@ def destroy(client, instance_id: int, now: int, confirmed: bool) -> dict:
                 "detail": "not confirmed; nothing was destroyed"}
 
     secrets_to_hide = _row_secrets(row, client)
-    if not registry.is_billable(row):
+    if _is_confirmed_teardown(row):
         detail = "instance {} is already marked {} in the registry; nothing to destroy.".format(
             instance_id, row.get("status") or "terminated")
         return {"ok": True, "destroyed": False,
@@ -402,7 +411,7 @@ def main(argv=None) -> int:
 
     if options.all:
         targets = [row["instance_id"] for row in registry.load()["deployments"]
-                   if registry.is_billable(row)]
+                   if not _is_confirmed_teardown(row)]
     else:
         targets = [selected_instance]
 

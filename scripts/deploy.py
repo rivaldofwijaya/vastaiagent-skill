@@ -83,11 +83,12 @@ def plan_projection(plan, offer):
     already computed them onto the offers cache that _lookup_offer reads from - never
     recomputed here. Each is None, not 0.0, when the offer carries no rate for it.
     """
-    hourly = float(offer.get("dph_total") or 0.0)
+    hourly = registry._coerce_nonnegative_float(offer.get("dph_total"))
     return {
-        "hourly": round(hourly, 4),
-        "daily": round(hourly * HOURS_PER_DAY, 2),
-        "monthly": round(hourly * HOURS_PER_DAY * DAYS_PER_MONTH, 2),
+        "hourly": None if hourly is None else round(hourly, 4),
+        "daily": None if hourly is None else round(hourly * HOURS_PER_DAY, 2),
+        "monthly": None if hourly is None else round(
+            hourly * HOURS_PER_DAY * DAYS_PER_MONTH, 2),
         "transfer_usd_once": offer.get("transfer_usd_once"),
         "first_day_usd": offer.get("first_day_usd"),
     }
@@ -517,15 +518,23 @@ def _abort_wait(client, instance_id, reason, secrets_to_hide, logs=None):
 def render_report(row, verification, plan, secrets_to_hide=(), instance=None):
     base_url = "http://{}:{}/v1".format(row["public_ipaddr"], row["external_port"])
     measured = (verification or {}).get("measured") or {}
+    projection = plan_projection(plan, row)
     lines = [console.heading("Deployment ready: {}".format(row["label"]))]
+    # Verification remains successful when an endpoint works but does not advertise
+    # its context window. Keep that caveat beside "ready" so success cannot hide it.
+    for check in (verification or {}).get("checks") or []:
+        if check.get("status") == "could-not-verify":
+            lines.append(console.warning(
+                "{}: {}".format(check["name"], check.get("detail", ""))))
     lines.append("  base URL   : {}".format(base_url))
     lines.append("  API key    : stored in the protected deployment registry")
     lines.append("  model id   : {}".format(row["model"]))
     lines.append("  instance   : {} ({} x{}, {})".format(
         row["instance_id"], row["gpu_name"], row["num_gpus"], row["stack"]))
-    lines.append("  cost       : ${:.3f}/hr  =  ${:.2f}/day  =  ${:.2f}/month".format(
-        float(row["dph_total"]), float(row["dph_total"]) * HOURS_PER_DAY,
-        float(row["dph_total"]) * HOURS_PER_DAY * DAYS_PER_MONTH))
+    lines.append("  cost       : {}/hr  =  {}/day  =  {}/month".format(
+        console.money_measured(projection["hourly"], 3),
+        console.money_measured(projection["daily"]),
+        console.money_measured(projection["monthly"])))
     if measured:
         rate = measured.get("tokens_per_second")
         rate_text = "{} tok/s".format(rate) if rate is not None else \
@@ -561,8 +570,8 @@ def render_report(row, verification, plan, secrets_to_hide=(), instance=None):
             "instance. Read them from the instance's page in the vast.ai console before "
             "tunnelling; the mapped API port above is not the SSH port.")
     lines.append(
-        "\nThis instance bills at ${:.3f}/hr until you destroy it:".format(
-            float(row["dph_total"])))
+        "\nThis instance bills at {}/hr until you destroy it:".format(
+            console.money_measured(projection["hourly"], 3)))
     lines.append("  destroy.py --instance {} --yes".format(row["instance_id"]))
     return _redact("\n".join(lines), *secrets_to_hide)
 
@@ -580,7 +589,71 @@ def _load_plan(reference):
 OFFER_STALE_THRESHOLD_S = 30 * 60
 
 
-def _load_cached_offer(label, offer_id):
+def _cached_plan_mismatch(data, plan):
+    """Return a refusal for a known relaxed cache that does not match `plan`.
+
+    A cache from before relaxation metadata existed has no `used_relaxation` key and is
+    intentionally left alone: its pricing basis is unknown, not silently treated as zero
+    or as a newly relaxed plan. New relaxed caches carry the effective plan, which is the
+    only safe basis for deciding whether the launch command describes the priced rental.
+    """
+    if "used_relaxation" not in data or data["used_relaxation"] is None:
+        return None
+
+    relaxation = data["used_relaxation"]
+    effective = relaxation.get("plan") if isinstance(relaxation, dict) else None
+    if not isinstance(effective, dict):
+        name = relaxation.get("name", "unknown") if isinstance(relaxation, dict) else "unknown"
+        return (
+            "the offers cache records relaxation {!r} but does not contain a complete "
+            "effective plan. Re-run size_model.py with the relaxed parameters to create "
+            "a plan that matches, then find_offers.py against it."
+        ).format(name)
+
+    effective_requirements = effective.get("requirements")
+    effective_gpu = effective.get("gpu")
+    if (not isinstance(effective_requirements, dict)
+            or "max_context" not in effective_requirements
+            or not isinstance(effective_gpu, dict)
+            or "min_vram_gb" not in effective_gpu
+            or "quantization" not in effective):
+        name = relaxation.get("name", "unknown") if isinstance(relaxation, dict) else "unknown"
+        return (
+            "the offers cache records relaxation {!r} without the quantization, "
+            "max_context, and VRAM values needed to verify it. Re-run size_model.py with "
+            "the relaxed parameters to create a plan that matches, then find_offers.py "
+            "against it."
+        ).format(name)
+
+    requested_requirements = plan.get("requirements") or {}
+    requested_gpu = plan.get("gpu") or {}
+    effective_values = (
+        effective_requirements.get("max_context"),
+        effective.get("quantization"),
+        effective_gpu.get("min_vram_gb"),
+        bool(effective_requirements.get("interruptible", False)),
+    )
+    requested_values = (
+        requested_requirements.get("max_context", 8192),
+        plan.get("quantization", "bf16"),
+        requested_gpu.get("min_vram_gb"),
+        bool(requested_requirements.get("interruptible", False)),
+    )
+    if effective_values == requested_values:
+        return None
+
+    return (
+        "these offers were priced for max_context {} / {} / interruptible {} (minimum "
+        "VRAM {} GiB); the plan asks for {} / {} / interruptible {} (minimum VRAM {} "
+        "GiB). Re-run size_model.py with the relaxed parameters to create a plan that "
+        "matches, then find_offers.py against it."
+    ).format(
+        effective_values[0], effective_values[1], effective_values[3], effective_values[2],
+        requested_values[0], requested_values[1], requested_values[3], requested_values[2],
+    )
+
+
+def _load_cached_offer(label, offer_id, plan):
     """Resolve `--offer` against the offers file find_offers.py wrote for this label.
 
     vast.ai's search endpoint returns a rotating sample, not a stable ranked list: an
@@ -624,6 +697,22 @@ def _load_cached_offer(label, offer_id):
                 "find_offers.py --plan {} to refresh the available offers."
             ).format(offer_id, label, offers_file, label),
         }
+
+    # A cache record without a usable compute rate cannot support an approval quote;
+    # rejecting it here keeps the missing value out of plan_projection and the gate.
+    if registry._coerce_nonnegative_float(offer.get("dph_total")) is None:
+        return {
+            "ok": False,
+            "error": (
+                "offer {} in the cache for label {!r} has no usable compute rate: "
+                "dph_total is missing or invalid. Re-run find_offers.py --plan {} "
+                "to regenerate it."
+            ).format(offer_id, label, label),
+        }
+
+    mismatch = _cached_plan_mismatch(data, plan)
+    if mismatch is not None:
+        return {"ok": False, "error": mismatch}
 
     fetched_at = data.get("fetched_at")
     age_s = None
@@ -871,7 +960,7 @@ def main(argv=None):
     generated_key = generate_api_key()
 
     if options.dry_run:
-        lookup = _load_cached_offer(label, options.offer)
+        lookup = _load_cached_offer(label, options.offer, plan)
         if not lookup["ok"]:
             console.error(lookup["error"])
             return 1
@@ -884,7 +973,16 @@ def main(argv=None):
 
     key = api.load_api_key()
     secrets_to_hide = (key, generated_key, hf_token)
-    existing = _active_row_for_label(label)
+    try:
+        # This first check preserves the fast refusal path before offer lookup; the
+        # second check closes the race opened by the network and approval steps.
+        with registry.lock(label=label):
+            existing = _active_row_for_label(label)
+    except registry.RegistryLockTimeoutError as exc:
+        console.error(_redact(
+            "could not acquire the deployment label lock: {}".format(exc),
+            *secrets_to_hide))
+        return 1
     if existing is not None and not options.force:
         _emit_duplicate_label_refusal(existing, label, secrets_to_hide)
         return 1
@@ -893,7 +991,7 @@ def main(argv=None):
         return 1
     client = api.VastClient(key)
 
-    lookup = _load_cached_offer(label, options.offer)
+    lookup = _load_cached_offer(label, options.offer, plan)
     if not lookup["ok"]:
         console.error(lookup["error"])
         return 1
@@ -911,8 +1009,10 @@ def main(argv=None):
         "  gpu   : {} x{}".format(offer.get("gpu_name"), offer.get("num_gpus")),
         *secrets_to_hide))
     console.emit(_redact(
-        "  cost  : ${:.3f}/hr = ${:.2f}/day = ${:.2f}/month".format(
-            projection["hourly"], projection["daily"], projection["monthly"]),
+        "  cost  : {}/hr = {}/day = {}/month".format(
+            console.money_measured(projection["hourly"], 3),
+            console.money_measured(projection["daily"]),
+            console.money_measured(projection["monthly"])),
         *secrets_to_hide))
     transfer_value = projection["transfer_usd_once"]
     estimated_word = "estimated " if transfer_value is not None else ""
@@ -934,16 +1034,26 @@ def main(argv=None):
         console.emit("\nNothing was created. Re-run with --yes to approve this cost.")
         return 2
 
-    if existing is not None:
-        console.emit(_redact(
-            "FORCE: a second billing instance is being created under existing label {!r}."
-            .format(label), *secrets_to_hide))
-
-    if not ensure_ssh_key_registered(client, secrets_to_hide):
-        return 1
-
     try:
-        instance_id = create(client, plan, offer, generated_key, hf_token, label)
+        with registry.lock(label=label):
+            existing = _active_row_for_label(label)
+            if existing is not None and not options.force:
+                _emit_duplicate_label_refusal(existing, label, secrets_to_hide)
+                return 1
+            if existing is not None:
+                console.emit(_redact(
+                    "FORCE: a second billing instance is being created under existing label {!r}."
+                    .format(label), *secrets_to_hide))
+
+            if not ensure_ssh_key_registered(client, secrets_to_hide):
+                return 1
+
+            instance_id = create(client, plan, offer, generated_key, hf_token, label)
+    except registry.RegistryLockTimeoutError as exc:
+        console.error(_redact(
+            "could not acquire the deployment label lock: {}".format(exc),
+            *secrets_to_hide))
+        return 1
     except api.ApiError as exc:
         console.error("vast.ai create request failed: {}".format(
             _redact(str(exc), *secrets_to_hide)))

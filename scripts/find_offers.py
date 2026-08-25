@@ -12,7 +12,7 @@ import sys
 import time
 from pathlib import Path
 
-from vastlib import api, console, money, paths, sizing
+from vastlib import api, console, money, paths, registry, sizing
 from vastlib.redaction import redact
 
 HOURS_PER_DAY = 24
@@ -33,6 +33,10 @@ def _rate(offer, field):
     except (TypeError, ValueError, OverflowError):
         return None
     return number if math.isfinite(number) else None
+
+
+def _compute_rate(offer):
+    return registry._coerce_nonnegative_float(offer.get("dph_total"))
 
 
 def _product(*values):
@@ -58,8 +62,11 @@ def rank(offers, plan):
     disk_gb = plan.get("disk_gb")
     ranked = []
     for offer in offers:
-        dph = float(offer.get("dph_total") or 0.0)
+        dph = _compute_rate(offer)
+        if dph is None:
+            continue
         annotated = dict(offer)
+        annotated["dph_total"] = dph
         # Compute-only, and deliberately so: daily_usd and monthly_usd are RATES, and a
         # one-off download charge is not a rate. The all-in figures are separate fields.
         annotated["daily_usd"] = round(dph * HOURS_PER_DAY, 2)
@@ -105,7 +112,7 @@ def rank(offers, plan):
         ranked.append(annotated)
     # Price first, exactly as before; the legacy flag only breaks a tie, so a cheaper
     # legacy card still ranks above a pricier current one.
-    ranked.sort(key=lambda item: (float(item.get("dph_total") or 0.0),
+    ranked.sort(key=lambda item: (item["dph_total"],
                                   bool(item.get("legacy_arch"))))
     return ranked
 
@@ -127,18 +134,34 @@ def _drop_incapable_offers(offers, plan):
     return capable, dropped
 
 
+def _drop_unpriced_offers(offers):
+    """Post-filter offers whose compute price cannot be quoted safely."""
+    priced = []
+    dropped = 0
+    for offer in offers:
+        if _compute_rate(offer) is None:
+            dropped += 1
+        else:
+            priced.append(offer)
+    return priced, dropped
+
+
 def search_with_relaxations(client, plan, limit=20, allow_relaxations=True):
     tried = []
     dropped_incapable = 0
+    dropped_unpriced = 0
     query = api.build_offer_query(plan)
     offers = client.search_offers(query, limit=limit)
     offers, dropped = _drop_incapable_offers(offers, plan)
     dropped_incapable += dropped
+    offers, dropped = _drop_unpriced_offers(offers)
+    dropped_unpriced += dropped
     tried.append({"name": "strict", "count": len(offers)})
     if offers or not allow_relaxations:
         return {
             "offers": rank(offers, plan), "used_relaxation": None, "tried": tried,
             "dropped_incapable": dropped_incapable,
+            "dropped_unpriced": dropped_unpriced,
         }
 
     for option in api.relaxations(plan):
@@ -146,6 +169,8 @@ def search_with_relaxations(client, plan, limit=20, allow_relaxations=True):
         offers = client.search_offers(relaxed_query, limit=limit)
         offers, dropped = _drop_incapable_offers(offers, option["plan"])
         dropped_incapable += dropped
+        offers, dropped = _drop_unpriced_offers(offers)
+        dropped_unpriced += dropped
         tried.append({"name": option["name"], "count": len(offers)})
         if offers:
             return {
@@ -153,10 +178,12 @@ def search_with_relaxations(client, plan, limit=20, allow_relaxations=True):
                 "used_relaxation": option,
                 "tried": tried,
                 "dropped_incapable": dropped_incapable,
+                "dropped_unpriced": dropped_unpriced,
             }
     return {
         "offers": [], "used_relaxation": None, "tried": tried,
         "dropped_incapable": dropped_incapable,
+        "dropped_unpriced": dropped_unpriced,
     }
 
 
@@ -175,6 +202,11 @@ def render(result, plan):
             "{} offer(s) dropped: GPU not capable of {} (older architecture).".format(
                 result["dropped_incapable"], plan.get("quantization", "?")))
 
+    if result.get("dropped_unpriced"):
+        lines.append(
+            "{} offer(s) dropped: compute price unknown (missing or invalid dph_total).".format(
+                result["dropped_unpriced"]))
+
     if not result["offers"]:
         lines.append(
             "No rentable offers matched. The binding constraints were: gpu_ram >= {} GiB "
@@ -190,12 +222,13 @@ def render(result, plan):
     lines.append("Ranked cheapest first ($/hr, live prices from vast.ai).")
     rows = []
     for offer in result["offers"][:10]:
+        dph = _compute_rate(offer)
         one_off = offer.get("transfer_usd_once")
         rows.append([
             offer["id"],
             "{} x{}".format(offer.get("gpu_name"), offer.get("num_gpus")),
             "{:.0f} GiB".format(float(offer.get("gpu_ram", 0)) / 1024),
-            "${:.3f}".format(float(offer.get("dph_total", 0))),
+            console.money_measured(dph, decimals=3),
             "${:.2f}".format(offer["daily_usd"]),
             "${:.2f}".format(offer["monthly_usd"]),
             # Separate column, ~-prefixed: this is the only estimated money on the row.
@@ -267,10 +300,13 @@ def main(argv=None):
 
     label = plan.get("label") or options.plan
     offers_file = paths.offers_path(label)
+    # A fallback changes the plan that sized the offers. Keep that effective plan beside
+    # the records so deploy.py can refuse to launch a stricter server on the cheaper fit.
     paths.write_json_atomic(offers_file, {
         "label": label,
         "fetched_at": int(time.time()),
         "offers": result["offers"],
+        "used_relaxation": result["used_relaxation"],
     }, restrict=False)
 
     if options.json:
