@@ -81,8 +81,9 @@ def test_confirmed_destroy_calls_the_api_and_updates_the_registry():
     assert registry.get(12345678)["destroyed_at"] == NOW
 
 
-def test_inferred_gone_still_attempts_remote_teardown():
-    registry.add(row(status="gone"))
+@pytest.mark.parametrize("inferred_status", ["gone", "evicted"])
+def test_inferred_terminal_status_still_attempts_remote_teardown(inferred_status):
+    registry.add(row(status=inferred_status))
     client = StubClient(states=[live(), None])
 
     result = destroy.destroy(client, 12345678, NOW, confirmed=True)
@@ -157,6 +158,23 @@ def test_all_flag_requires_yes_and_lists_every_target(monkeypatch, capsys):
     assert destroy.main(["--all"]) == 2
     output = capsys.readouterr().out
     assert "12345678" in output and "999" in output
+    assert client.destroyed == []
+
+
+def test_all_includes_inferred_terminal_rows_but_skips_confirmed_rows(
+        monkeypatch, capsys):
+    registry.add(row(status="gone"))
+    registry.add(row(instance_id=999, status="evicted"))
+    registry.add(row(instance_id=777, status="destroyed", destroyed_at=NOW))
+    client = StubClient()
+    monkeypatch.setattr(destroy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(destroy.api, "VastClient", lambda *a, **k: client)
+
+    assert destroy.main(["--all"]) == 2
+
+    output = capsys.readouterr().out
+    assert "12345678" in output and "999" in output
+    assert "777" not in output
     assert client.destroyed == []
 
 

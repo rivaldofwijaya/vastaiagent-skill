@@ -123,6 +123,27 @@ def test_reconcile_requires_two_consecutive_absences_before_terminal_status():
     assert not registry.is_billable(stored)
 
 
+def test_reconcile_resets_missing_streak_when_instance_reappears():
+    registry.add(row(status="running"))
+    registry.reconcile([], now=1754500000)
+
+    present = [{
+        "id": 12345678,
+        "actual_status": "running",
+        "dph_total": 0.34,
+        "ports": {"8000/tcp": [{"HostPort": "41234"}]},
+    }]
+    registry.reconcile(present, now=1754500060)
+    assert registry.get(12345678)["missing_count"] is None
+
+    result = registry.reconcile([], now=1754500120)
+    stored = registry.get(12345678)
+    assert result["drift"][0]["kind"] == "gone_remotely"
+    assert stored["missing_count"] == 1
+    assert stored["status"] == "running"
+    assert registry.is_billable(stored)
+
+
 def test_reconcile_detects_status_change():
     registry.add(row())
     live = [{"id": 12345678, "actual_status": "exited", "dph_total": 0.34,
