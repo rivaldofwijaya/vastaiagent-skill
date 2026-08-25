@@ -733,6 +733,36 @@ def test_deploy_refuses_a_relaxed_cache_against_the_strict_plan(
     assert "About to create" not in output
 
 
+def test_deploy_refuses_an_interruptible_relaxation_against_a_non_interruptible_plan(
+        monkeypatch, capsys):
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    write_offers_cache(used_relaxation={
+        "name": "interruptible",
+        "description": "Allow interruptible (bid) instances - cheaper, can be evicted",
+        "plan": {
+            "quantization": "fp8",
+            "requirements": {"max_context": 32768, "interruptible": True},
+            "gpu": {"min_vram_gb": 24},
+        },
+    })
+    client = StubClient()
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+
+    exit_code = deploy.main([
+        "--plan", "llama31-8b-fp8", "--offer", "111", "--yes"
+    ])
+
+    assert exit_code == 1
+    assert client.created == []
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "interruptible True" in output
+    assert "interruptible False" in output
+    assert "size_model.py" in output
+    assert "find_offers.py" in output
+
+
 def test_deploy_proceeds_with_a_new_strict_offers_cache(monkeypatch):
     paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
     write_offers_cache(used_relaxation=None)

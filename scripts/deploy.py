@@ -623,27 +623,29 @@ def _cached_plan_mismatch(data, plan):
         effective_requirements.get("max_context"),
         effective.get("quantization"),
         effective_gpu.get("min_vram_gb"),
+        bool(effective_requirements.get("interruptible", False)),
     )
     requested_values = (
         requested_requirements.get("max_context", 8192),
         plan.get("quantization", "bf16"),
         requested_gpu.get("min_vram_gb"),
+        bool(requested_requirements.get("interruptible", False)),
     )
     if effective_values == requested_values:
         return None
 
     return (
-        "these offers were priced for max_context {} / {} (minimum VRAM {} GiB); the "
-        "plan asks for {} / {} (minimum VRAM {} GiB). Re-run size_model.py with the "
-        "relaxed parameters to create a plan that matches, then find_offers.py against "
-        "it."
+        "these offers were priced for max_context {} / {} / interruptible {} (minimum "
+        "VRAM {} GiB); the plan asks for {} / {} / interruptible {} (minimum VRAM {} "
+        "GiB). Re-run size_model.py with the relaxed parameters to create a plan that "
+        "matches, then find_offers.py against it."
     ).format(
-        effective_values[0], effective_values[1], effective_values[2],
-        requested_values[0], requested_values[1], requested_values[2],
+        effective_values[0], effective_values[1], effective_values[3], effective_values[2],
+        requested_values[0], requested_values[1], requested_values[3], requested_values[2],
     )
 
 
-def _load_cached_offer(label, offer_id, plan=None):
+def _load_cached_offer(label, offer_id, plan):
     """Resolve `--offer` against the offers file find_offers.py wrote for this label.
 
     vast.ai's search endpoint returns a rotating sample, not a stable ranked list: an
@@ -700,10 +702,9 @@ def _load_cached_offer(label, offer_id, plan=None):
             ).format(offer_id, label, label),
         }
 
-    if plan is not None:
-        mismatch = _cached_plan_mismatch(data, plan)
-        if mismatch is not None:
-            return {"ok": False, "error": mismatch}
+    mismatch = _cached_plan_mismatch(data, plan)
+    if mismatch is not None:
+        return {"ok": False, "error": mismatch}
 
     fetched_at = data.get("fetched_at")
     age_s = None
