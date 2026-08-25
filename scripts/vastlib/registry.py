@@ -112,6 +112,12 @@ def _coerce_float(value):
     return number if math.isfinite(number) else None
 
 
+def _coerce_nonnegative_float(value):
+    """Coerce a finite rate while preserving negative values as unknown."""
+    number = _coerce_float(value)
+    return number if number is not None and number >= 0 else None
+
+
 def _coerce_epoch(value):
     if isinstance(value, bool):
         return None

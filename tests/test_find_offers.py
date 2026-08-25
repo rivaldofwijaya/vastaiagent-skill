@@ -188,6 +188,67 @@ def priced_offer(**overrides):
     return base
 
 
+@pytest.mark.parametrize("rate", [None, "", "abc", float("nan"), float("inf"),
+                                   float("-inf"), -0.01, True, False])
+def test_rank_drops_offers_with_unknown_compute_rates(rate):
+    ranked = find_offers.rank([priced_offer(dph_total=rate)], plan())
+    assert ranked == []
+
+
+def test_rank_drops_an_offer_with_a_missing_compute_rate():
+    missing = priced_offer()
+    del missing["dph_total"]
+    assert find_offers.rank([missing], plan()) == []
+
+
+def test_unknown_compute_rates_are_counted_and_do_not_sort_ahead_of_a_real_rate():
+    missing = priced_offer(id=1)
+    del missing["dph_total"]
+    client = StubClient([[missing, priced_offer(id=2, dph_total=0.40)]])
+
+    result = find_offers.search_with_relaxations(
+        client, plan(), allow_relaxations=False)
+
+    assert [row["id"] for row in result["offers"]] == [2]
+    assert result["dropped_unpriced"] == 1
+
+
+def test_a_genuine_zero_compute_rate_is_ranked_as_free():
+    ranked = find_offers.rank([priced_offer(id=1, dph_total=0.0)], plan())
+    assert [row["id"] for row in ranked] == [1]
+    assert ranked[0]["dph_total"] == 0.0
+    assert ranked[0]["daily_usd"] == 0.0
+    assert ranked[0]["monthly_usd"] == 0.0
+
+
+def test_render_names_offers_with_unknown_compute_rates():
+    missing = priced_offer(id=1)
+    del missing["dph_total"]
+    result = find_offers.search_with_relaxations(
+        StubClient([[missing, priced_offer(id=2, dph_total=0.40)]]),
+        plan(), allow_relaxations=False)
+
+    text = find_offers.render(result, plan())
+
+    assert "1 offer(s) dropped: compute price unknown" in text
+    assert "dph_total" in text
+
+
+def test_json_output_carries_the_unknown_compute_rate_drop_count(monkeypatch, capsys):
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    missing = priced_offer(id=1)
+    del missing["dph_total"]
+    monkeypatch.setattr(find_offers.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(find_offers.api, "VastClient",
+                        lambda *a, **k: StubClient(
+                            [[missing, priced_offer(id=2, dph_total=0.40)]]))
+
+    assert find_offers.main(["--plan", "llama31-8b-fp8", "--json",
+                             "--no-relaxations"]) == 0
+
+    assert '"dropped_unpriced": 1' in capsys.readouterr().out
+
+
 def test_rank_carries_the_three_rate_fields_through():
     ranked = find_offers.rank([priced_offer()], plan())
     row = ranked[0]

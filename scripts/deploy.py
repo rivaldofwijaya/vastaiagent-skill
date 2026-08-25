@@ -83,11 +83,12 @@ def plan_projection(plan, offer):
     already computed them onto the offers cache that _lookup_offer reads from - never
     recomputed here. Each is None, not 0.0, when the offer carries no rate for it.
     """
-    hourly = float(offer.get("dph_total") or 0.0)
+    hourly = registry._coerce_nonnegative_float(offer.get("dph_total"))
     return {
-        "hourly": round(hourly, 4),
-        "daily": round(hourly * HOURS_PER_DAY, 2),
-        "monthly": round(hourly * HOURS_PER_DAY * DAYS_PER_MONTH, 2),
+        "hourly": None if hourly is None else round(hourly, 4),
+        "daily": None if hourly is None else round(hourly * HOURS_PER_DAY, 2),
+        "monthly": None if hourly is None else round(
+            hourly * HOURS_PER_DAY * DAYS_PER_MONTH, 2),
         "transfer_usd_once": offer.get("transfer_usd_once"),
         "first_day_usd": offer.get("first_day_usd"),
     }
@@ -623,6 +624,18 @@ def _load_cached_offer(label, offer_id):
                 "offer {} is not among the offers found for label {!r} in {}. Re-run "
                 "find_offers.py --plan {} to refresh the available offers."
             ).format(offer_id, label, offers_file, label),
+        }
+
+    # A cache record without a usable compute rate cannot support an approval quote;
+    # rejecting it here keeps the missing value out of plan_projection and the gate.
+    if registry._coerce_nonnegative_float(offer.get("dph_total")) is None:
+        return {
+            "ok": False,
+            "error": (
+                "offer {} in the cache for label {!r} has no usable compute rate: "
+                "dph_total is missing or invalid. Re-run find_offers.py --plan {} "
+                "to regenerate it."
+            ).format(offer_id, label, label),
         }
 
     fetched_at = data.get("fetched_at")

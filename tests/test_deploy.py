@@ -1388,6 +1388,51 @@ def test_plan_projection_yields_none_for_new_keys_when_offer_has_no_rate_fields(
     assert projection["first_day_usd"] is None
 
 
+@pytest.mark.parametrize("rate", [None, "", "abc", float("nan"), float("inf"),
+                                   float("-inf"), -0.01, True, False])
+def test_plan_projection_keeps_an_unknown_compute_rate_unknown(rate):
+    unpriced = offer()
+    unpriced["dph_total"] = rate
+
+    projection = deploy.plan_projection(plan(), unpriced)
+
+    assert projection["hourly"] is None
+    assert projection["daily"] is None
+    assert projection["monthly"] is None
+
+
+def test_plan_projection_preserves_a_genuine_zero_compute_rate():
+    free = offer()
+    free["dph_total"] = 0.0
+
+    projection = deploy.plan_projection(plan(), free)
+
+    assert projection["hourly"] == 0.0
+    assert projection["daily"] == 0.0
+    assert projection["monthly"] == 0.0
+
+
+def test_main_refuses_a_cached_offer_without_a_usable_compute_rate(
+        monkeypatch, capsys):
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    unpriced = offer()
+    del unpriced["dph_total"]
+    write_offers_cache(offers=[unpriced])
+    client = StubClient()
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+
+    exit_code = deploy.main(["--plan", "llama31-8b-fp8", "--offer", "111"])
+
+    assert exit_code == 1
+    assert client.created == []
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    assert "About to create" not in output
+    assert "dph_total" in output
+    assert "usable" in output.lower()
+
+
 def test_gate_names_the_one_off_transfer_as_estimated_and_paid_even_on_failure(
         monkeypatch, capsys):
     priced = offer()
