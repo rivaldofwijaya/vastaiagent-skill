@@ -191,12 +191,12 @@ account's instance list, or its log contains a known-fatal line (`exiting due to
 error`, `error loading model`, `failed to load model`, `CUDA out of memory`,
 `torch.OutOfMemoryError`, `unrecognized argument`). On abort it prints the log tail *before*
 returning, while the container still exists, then names the reason and the destroy command.
-Report what was actually observed while it waits: the container state, the elapsed time
-against the timeout, and the last meaningful log line. Absence of a recognised error is not evidence of progress — the checks rule out the failures on that list and the states the API
-reports, not a stalled download or a wedged process that never writes a matching line. Say
-what is known and what is not, and remember that it is renting by the hour while you wait, so
-a wait with no observable movement is worth raising with the user rather than sitting through
-in silence.
+Report what was actually observed while it waits: the container state and the elapsed
+time against the timeout. Absence of a recognised error is not evidence of progress — the
+checks rule out the failures on that list and the states the API reports, not a stalled
+download or a wedged process that never writes a matching line. Say what is known and what
+is not, and remember that it is renting by the hour while you wait, so a wait with no
+observable movement is worth raising with the user rather than sitting through in silence.
 
 The heartbeat line reports only what was checked: elapsed time, the timeout, the container
 state, and the endpoint's own error. It does not claim weights are downloading unless the log
