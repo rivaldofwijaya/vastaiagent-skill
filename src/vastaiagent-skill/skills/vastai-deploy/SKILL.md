@@ -59,6 +59,13 @@ Before an operation that could spend money, run:
 > measured session it was 37% of the bill. Run Step 3 first when you do not have these
 > numbers yet; `--projected-usd 0` is honest only when you genuinely have no projection.
 
+Pass `--model <repo-id>` so preflight also checks Hugging Face: that the repository is
+readable with the current `HF_TOKEN`, or that the token is valid when no model is named. A
+gated repository with no token fails **inside the container**, after the whole checkpoint
+transfer has been billed and while the GPU is renting by the hour — this is the cheapest
+check in the bundle guarding the most expensive failure. Without a token and without
+`--model` it reports `could-not-verify` rather than a pass.
+
 The CLI also accepts `--json` for machine-readable checks and `--offline` to skip live
 authentication and balance checks intentionally. If any check fails, relay its remediation
 exactly as printed — it is already written for the user's platform. Also relay any
@@ -127,6 +134,21 @@ Only after the user approves:
 <PY> <BUNDLE>/scripts/deploy.py --plan <label> --offer <offer-id> --yes
 ```
 
+`--offer` also takes a comma-separated ranked list (`--offer 471,418,475`). Offers on a
+popular GPU tier are routinely rented by someone else between the search and the create, and
+a list lets deploy fall through to the next candidate instead of failing the whole command.
+Every candidate is priced in the approval banner before anything is created, because a
+fallback the user was never shown a price for is a fallback they did not approve, and **at
+most one instance is ever created**. The fall-through happens only when the refused attempt
+is *proven* to have created nothing: deploy compares the account's instance list across the
+attempt, and an outcome it cannot confirm stops the run rather than risking a second billing
+instance. Relay that distinction if it happens — "refused, nothing created, trying the next"
+and "could not confirm, stopped" mean very different things for the user's bill.
+
+If the plan's weights are gated on Hugging Face and `HF_TOKEN` is not set, deploy refuses
+before creating anything. `size_model.py` records gatedness in the plan when it sizes, so
+this refusal is offline and costs nothing.
+
 After plan, API-key, offer, and duplicate-label validation succeed, running without `--yes`
 prints the cost and exits with status 2 without creating anything. Validation failures such as
 a missing API key or duplicate label return 1 before reaching that approval branch. That is the
@@ -140,10 +162,22 @@ Before the create request, `deploy.py` writes a deployment breadcrumb in the sta
 It creates the instance, then commits its registry row, and removes the breadcrumb only after
 that registry write succeeds. A failed or uncertain create response retains the breadcrumb.
 At startup, leftover breadcrumbs produce a warning because an instance may exist and still be
-billing. Do not retry blindly: check the retained attempt with `status.py` or in the vast.ai
-console, and destroy any instance you find before retrying. The output also names the cleanup
-recipe `destroy.py --instance <id> --yes` when an instance id is known (`destroy.py <id> --yes`
-works the same way).
+billing. Reconcile the uncertain attempt before you retry it or destroy anything. Run
+`status.py`, or read the account's instance list in the vast.ai console, and establish whether
+the attempt created an instance at all.
+
+- **Nothing was created.** Retry the create.
+- **An instance exists.** An instance you find may be healthy - the create can succeed and
+  only the registry write fail - so check its state and its endpoint before deciding. A
+  running instance that serves the model is the deployment you were about to pay for a second
+  time; recover it rather than replacing it. Whatever you decide, it is billing either way, so say so,
+  with its id and its rate.
+- **Its state cannot be established.** Say that plainly and do not create a second instance
+  while the first attempt's outcome is unknown.
+
+Destroying it needs the same explicit approval as creating it: show what it is and what it
+costs, then run the cleanup recipe the output names, `destroy.py --instance <id> --yes`
+(`destroy.py <id> --yes` works the same way).
 
 After the registry row is committed, the script polls `actual_status` until it is `running`.
 It then reconciles the mapped host port, waits for `/v1/models`, and uses the verification

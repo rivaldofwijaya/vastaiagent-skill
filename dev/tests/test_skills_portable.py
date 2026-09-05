@@ -322,3 +322,11 @@ def test_the_walk_stops_at_the_filesystem_root_when_nothing_matches(tmp_path):
     start = tmp_path / "skills" / "llm-sizing"
     start.mkdir(parents=True)
     assert _resolve_root(start) == []
+
+
+def test_deploy_skill_reconciles_an_uncertain_create():
+    text = read_text(SKILLS_DIR / "vastai-deploy" / "SKILL.md")
+    assert "Reconcile the uncertain attempt before you retry it or destroy anything." in text
+    assert "An instance you find may be healthy" in text
+    assert "it is billing either way, so say so" in text
+    assert "Destroying it needs the same explicit approval as creating it" in text
