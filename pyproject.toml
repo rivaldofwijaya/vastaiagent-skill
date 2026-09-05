@@ -1,6 +1,6 @@
 [project]
 name = "vastaiagent-skill"
-version = "1.0.2"
+version = "1.1.0"
 description = "Portable agent-skill bundle for sizing and deploying LLMs on vast.ai"
 requires-python = ">=3.9"
 dependencies = []
