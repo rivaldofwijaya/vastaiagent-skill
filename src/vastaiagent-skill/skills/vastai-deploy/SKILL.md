@@ -170,8 +170,10 @@ the attempt created an instance at all.
 - **An instance exists.** An instance you find may be healthy - the create can succeed and
   only the registry write fail - so check its state and its endpoint before deciding. A
   running instance that serves the model is the deployment you were about to pay for a second
-  time; recover it rather than replacing it. Whatever you decide, it is billing either way, so say so,
-  with its id and its rate.
+  time; recover it rather than replacing it. There is no command that adds a found instance to
+  the registry, so a recovered instance stays unmanaged by this tool from here on:
+  it is billing either way, so say so, with its id and its rate, then
+  manage it by hand from then on with the `--instance <id>` forms of `status.py` and `destroy.py`.
 - **Its state cannot be established.** Say that plainly and do not create a second instance
   while the first attempt's outcome is unknown.
 

@@ -330,3 +330,7 @@ def test_deploy_skill_reconciles_an_uncertain_create():
     assert "An instance you find may be healthy" in text
     assert "it is billing either way, so say so" in text
     assert "Destroying it needs the same explicit approval as creating it" in text
+    assert (
+        "manage it by hand from then on with the `--instance <id>` forms of "
+        "`status.py` and `destroy.py`."
+    ) in text
