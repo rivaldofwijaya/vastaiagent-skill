@@ -342,3 +342,12 @@ def test_deploy_skill_reports_the_wait_from_observed_state():
     assert "Report what was actually observed" in text
     assert "Absence of a recognised error is not evidence of progress" in text
     assert "it is renting by the hour while you wait" in text
+
+
+def test_deploy_skill_gates_cleanup_after_a_failed_verification():
+    text = read_text(SKILLS_DIR / "vastai-deploy" / "SKILL.md")
+    lowered = text.lower()
+    assert "never destroy anything without explicit confirmation" in lowered
+    assert "It keeps running and keeps billing until it is destroyed" in text
+    assert "Show the user what it is, what it has cost so far, and the command" in text
+    assert "A failed verification is a reason to look at the logs" in text

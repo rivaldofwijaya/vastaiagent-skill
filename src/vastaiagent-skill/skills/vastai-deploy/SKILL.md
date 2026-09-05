@@ -202,12 +202,19 @@ The heartbeat line reports only what was checked: elapsed time, the timeout, the
 state, and the endpoint's own error. It does not claim weights are downloading unless the log
 says so.
 
-An abort never destroys anything. The instance keeps billing until the user runs the
-`destroy.py --instance <id> --yes` command the script printed. Match the log output against
+An abort never destroys anything. The instance keeps billing until the user chooses to
+destroy it with the `destroy.py --instance <id> --yes` command the script printed - show
+the cost and get the same explicit confirmation. Match the log output against
 `references/troubleshooting.md` and propose a specific fix. Do not guess.
 
-If verification fails, the instance is not destroyed: it keeps running and keeps billing. Run
-the `destroy.py --instance <id> --yes` command shown in the output to stop the billing.
+If verification fails, the instance is not destroyed.
+It keeps running and keeps billing until it is destroyed, and that is the user's
+decision: **never destroy anything without explicit confirmation.**
+Show the user what it is, what it has cost so far, and the command the output printed -
+`destroy.py --instance <id> --yes` - then wait for a clear yes.
+A failed verification is a reason to look at the logs, not a standing authorisation to
+tear down: the fix is often a launch argument away, and a destroyed instance takes the
+evidence with it.
 
 The verify context probe confirms that a real completion request with the requested
 `max_tokens` is accepted. `accepted_tokens` is taken from the server's `usage` when the
