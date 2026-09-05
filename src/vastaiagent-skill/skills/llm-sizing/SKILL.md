@@ -192,13 +192,24 @@ The plan file the script wrote is the input to the `vastai-deploy` skill. Name i
 
 ## Grounding rules — these are not negotiable
 
-1. **Never state a price, GPU model, or availability figure that did not come from a live API response
-   in this session.** GPU prices move weekly. If you did not run the offer search,
-   you do not know the price.
+1. **Never state a price or an availability figure that did not come from a live API response
+   in this session.** GPU prices move weekly and rentable stock turns over hourly. If you did
+   not run the offer search, you do not know either one, and you do not know that any
+   particular card is rentable right now.
+   A hardware candidate comes from the catalog; a price and an availability figure come from the live search.
+   Naming a card the catalog says can hold this model is the sizing step doing its job —
+   name the source in the same breath ("catalog candidate, not yet priced or confirmed
+   available") and never let it read as an offer. The search is given `gpu.min_vram_gb` and
+   `tensor_parallel`, not the candidate list, so the offers that come back routinely include
+   cards the sizing never named.
 2. **Never state a parameter count recalled from memory.** The script reads it from the
    repository's `model.safetensors.index.json` when that index is present, and falls back to a
    geometry-derived estimate otherwise. The report names which source was used in
-   `param_count_source`. Layer count and head counts come from the repository's `config.json`.
+   `param_count_source`. For a pre-quantized checkpoint the storage width comes from
+   `quantization_config`, not from `torch_dtype` — an fp8 checkpoint still reports
+   `torch_dtype: bfloat16`, and dividing its index by 2 halves the parameter count and
+   under-sizes the GPU. A quantization format the script cannot read falls back to the
+   geometry estimate and says so, rather than reporting the miscount as measured. Layer count and head counts come from the repository's `config.json`.
    If a required repository value is missing, report the script's failure instead of guessing.
 3. **Show the formula inputs** so the arithmetic can be audited. The script's report already
    does this; keep it in your answer.

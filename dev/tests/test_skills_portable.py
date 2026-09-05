@@ -351,3 +351,18 @@ def test_deploy_skill_gates_cleanup_after_a_failed_verification():
     assert "It keeps running and keeps billing until it is destroyed" in text
     assert "Show the user what it is, what it has cost so far, and the command" in text
     assert "A failed verification is a reason to look at the logs" in text
+
+
+def test_sizing_skill_separates_catalog_candidates_from_live_prices():
+    text = read_text(SKILLS_DIR / "llm-sizing" / "SKILL.md")
+    lowered = text.lower()
+    assert "never state a price" in lowered
+    assert "live api response" in lowered
+    assert (
+        "A hardware candidate comes from the catalog; a price and an availability "
+        "figure come from the live search."
+    ) in text
+    assert "name the source in the same breath" in text
+    assert (
+        "Never state a price or an availability figure that did not come from a live API response"
+    ) in text
