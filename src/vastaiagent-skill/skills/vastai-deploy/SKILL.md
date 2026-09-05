@@ -163,23 +163,32 @@ It creates the instance, then commits its registry row, and removes the breadcru
 that registry write succeeds. A failed or uncertain create response retains the breadcrumb.
 At startup, leftover breadcrumbs produce a warning because an instance may exist and still be
 billing. Reconcile the uncertain attempt before you retry it or destroy anything. Run
-`status.py`, or read the account's instance list in the vast.ai console, and establish whether
-the attempt created an instance at all.
+`status.py list` (a bare `status.py` has no default subcommand and exits 2), or read the
+account's instance list in the vast.ai console, and establish whether the attempt created an
+instance at all.
 
-- **Nothing was created.** Retry the create.
-- **An instance exists.** An instance you find may be healthy - the create can succeed and
-  only the registry write fail - so check its state and its endpoint before deciding. A
+- **Nothing was created.** Retry the create — a retry is a fresh billing instance, possibly
+  on a different offer at a different price, so show that cost and get a clear yes again
+  before `--yes`.
+- **An instance exists.** An instance you find may be healthy — the create can succeed and
+  only the registry write fail — so check its state and its endpoint before deciding. A
   running instance that serves the model is the deployment you were about to pay for a second
   time; recover it rather than replacing it. There is no command that adds a found instance to
-  the registry, so a recovered instance stays unmanaged by this tool from here on:
-  it is billing either way, so say so, with its id and its rate, then
-  manage it by hand from then on with the `--instance <id>` forms of `status.py` and `destroy.py`.
+  the registry, so a recovered instance has no registry row and never gets one:
+  it is billing either way, so say so, with its id and its rate — `status.py list` reports it
+  as `missing_locally` drift carrying its live $/hr, and `status.py cost` counts it as an
+  untracked cost row. The per-instance commands (`status.py status`, `status.py logs`,
+  `status.py connect`, and every form of `destroy.py`) all refuse an instance that has no
+  registry row, so from here on it is watched with `status.py list` and torn down in the
+  vast.ai console.
 - **Its state cannot be established.** Say that plainly and do not create a second instance
   while the first attempt's outcome is unknown.
 
+If the recovered instance is to be torn down, that is a separate decision from finding it, and
+not one to take at all while the third bullet leaves the first attempt's outcome unknown.
 Destroying it needs the same explicit approval as creating it: show what it is and what it
-costs, then run the cleanup recipe the output names, `destroy.py --instance <id> --yes`
-(`destroy.py <id> --yes` works the same way).
+costs, then wait for a clear yes. It has no registry row, so `destroy.py --instance <id> --yes`
+refuses it and says so; the teardown for an unregistered instance is the vast.ai console.
 
 After the registry row is committed, the script polls `actual_status` until it is `running`.
 It then reconciles the mapped host port, waits for `/v1/models`, and uses the verification
@@ -202,9 +211,9 @@ The heartbeat line reports only what was checked: elapsed time, the timeout, the
 state, and the endpoint's own error. It does not claim weights are downloading unless the log
 says so.
 
-An abort never destroys anything. The instance keeps billing until the user chooses to
-destroy it with the `destroy.py --instance <id> --yes` command the script printed - show
-the cost and get the same explicit confirmation. Match the log output against
+An abort never destroys anything. The instance keeps billing until the user chooses to destroy
+it with the `destroy.py --instance <id> --yes` command the script printed — show what it is,
+show the cost, and get the same explicit confirmation. Match the log output against
 `references/troubleshooting.md` and propose a specific fix. Do not guess.
 
 If verification fails, the instance is not destroyed.

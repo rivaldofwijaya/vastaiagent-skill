@@ -330,10 +330,32 @@ def test_deploy_skill_reconciles_an_uncertain_create():
     assert "An instance you find may be healthy" in text
     assert "it is billing either way, so say so" in text
     assert "Destroying it needs the same explicit approval as creating it" in text
+    # A recovered instance has no registry row, and every per-instance entry point in both
+    # scripts refuses one: status.py status_one/connect/logs and destroy.py all return
+    # "instance {} is not tracked in the registry". The skill may therefore name only the
+    # routes that actually work on an untracked instance -- status.py list (missing_locally
+    # drift, carrying the live rate) and status.py cost (untracked cost row) -- and must send
+    # the teardown to the vast.ai console, which is what destroy.py's own error text says.
+    assert "`status.py list` reports it" in text
     assert (
-        "manage it by hand from then on with the `--instance <id>` forms of "
-        "`status.py` and `destroy.py`."
+        "as `missing_locally` drift carrying its live $/hr, and `status.py cost` counts it"
     ) in text
+    assert "and every form of `destroy.py`) all refuse an instance that has no" in text
+    assert "it is watched with `status.py list` and torn down in the" in text
+    assert "manage it by hand" not in text
+    # The recipe is correct where a registry row exists (deploy.py commits it before
+    # wait_for_server), so it must NOT be named as the teardown for a recovered instance.
+    assert "run the cleanup recipe the output names" not in text
+    # A retried create is a fresh billing instance, so the create branch restates the
+    # authorisation just as the destroy paragraph below it does.
+    assert "Retry the create" in text
+    assert "a retry is a fresh billing instance, possibly" in text
+    assert "show that cost and get a clear yes again" in text
+    # status.py has required subparsers, so a bare `status.py` exits 2 rather than reporting.
+    assert "Run\n`status.py list`" in text
+    # The destroy paragraph is scoped to the recovered instance in the second bullet.
+    assert "If the recovered instance is to be torn down, that is a separate decision" in text
+    assert "`destroy.py --instance <id> --yes`\nrefuses it and says so" in text
 
 
 def test_deploy_skill_reports_the_wait_from_observed_state():
@@ -348,9 +370,23 @@ def test_deploy_skill_gates_cleanup_after_a_failed_verification():
     text = read_text(SKILLS_DIR / "vastai-deploy" / "SKILL.md")
     lowered = text.lower()
     assert "never destroy anything without explicit confirmation" in lowered
+    # Pinned to the failure path, not merely present somewhere in the file.
+    assert "decision: **never destroy anything without explicit confirmation.**" in text
     assert "It keeps running and keeps billing until it is destroyed" in text
     assert "Show the user what it is, what it has cost so far, and the command" in text
     assert "A failed verification is a reason to look at the logs" in text
+
+
+def test_deploy_skill_gates_cleanup_after_an_abort():
+    # Task 3 replaced "keeps billing until the user runs the `destroy.py ...` command the
+    # script printed" with a restatement of the approval. Without this, that regression
+    # passes the whole suite.
+    text = read_text(SKILLS_DIR / "vastai-deploy" / "SKILL.md")
+    assert "An abort never destroys anything." in text
+    assert "The instance keeps billing until the user chooses to destroy" in text
+    assert "show the cost, and get the same explicit confirmation" in text
+    assert "show what it is," in text
+    assert "keeps billing until the user runs the" not in text
 
 
 def test_sizing_skill_separates_catalog_candidates_from_live_prices():
