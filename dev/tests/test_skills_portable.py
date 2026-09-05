@@ -334,3 +334,11 @@ def test_deploy_skill_reconciles_an_uncertain_create():
         "manage it by hand from then on with the `--instance <id>` forms of "
         "`status.py` and `destroy.py`."
     ) in text
+
+
+def test_deploy_skill_reports_the_wait_from_observed_state():
+    text = read_text(SKILLS_DIR / "vastai-deploy" / "SKILL.md")
+    assert "a genuinely slow load, not a dead process" not in text
+    assert "Report what was actually observed" in text
+    assert "Absence of a recognised error is not evidence of progress" in text
+    assert "it is renting by the hour while you wait" in text
