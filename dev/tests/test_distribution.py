@@ -3,9 +3,9 @@ import re
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-# The portable bundle is what ships; README.md is the repository front page and
-# deliberately stays at the repo root, so it is read from there.
-BUNDLE_ROOT = REPO_ROOT / "src" / "vastaiagent-skill"
+# The portable bundle (skills/, scripts/, AGENTS.md) sits at the repository root,
+# alongside README.md and the Claude Code plugin manifest in .claude-plugin/.
+BUNDLE_ROOT = REPO_ROOT
 EXPECTED_CLI_NAMES = [
     "preflight", "size_model", "find_offers", "verify_endpoint",
     "deploy", "status", "destroy",
@@ -18,8 +18,7 @@ AGENTS_FORBIDDEN_PHRASES = [
 
 
 def read(name):
-    root = REPO_ROOT if name == "README.md" else BUNDLE_ROOT
-    return (root / name).read_text(encoding="utf-8")
+    return (BUNDLE_ROOT / name).read_text(encoding="utf-8")
 
 
 def test_agents_md_names_all_three_skills():
@@ -76,24 +75,31 @@ def test_readme_does_not_require_setting_an_env_var_to_install():
     assert "optional" in text.lower()
 
 
-def test_claude_code_adapter_is_valid_json_and_not_load_bearing():
-    manifest = json.loads(read("adapters/claude-code/.claude-plugin/plugin.json"))
+def test_claude_code_plugin_manifest_is_valid_json_and_not_load_bearing():
+    manifest = json.loads(read(".claude-plugin/plugin.json"))
     assert manifest["name"]
     assert "description" in manifest
-    # The adapter must not be the only place skills are declared.
+    # The manifest must not be the only place skills are declared.
     assert (BUNDLE_ROOT / "skills" / "llm-sizing" / "SKILL.md").is_file()
 
 
-def test_claude_code_adapter_skills_path_resolves_to_real_skill_directory():
-    manifest = json.loads(read("adapters/claude-code/.claude-plugin/plugin.json"))
-    plugin_root = BUNDLE_ROOT / "adapters" / "claude-code"
-    resolved_skills = (plugin_root / manifest["skills"]).resolve()
+def test_claude_code_plugin_skills_path_resolves_to_real_skill_directory():
+    manifest = json.loads(read(".claude-plugin/plugin.json"))
+    resolved_skills = (BUNDLE_ROOT / manifest["skills"]).resolve()
     assert resolved_skills == (BUNDLE_ROOT / "skills").resolve()
     assert resolved_skills.is_dir()
 
 
+def test_claude_code_marketplace_lists_the_plugin_at_the_root():
+    marketplace = json.loads(read(".claude-plugin/marketplace.json"))
+    plugin = json.loads(read(".claude-plugin/plugin.json"))
+    entries = [p for p in marketplace["plugins"] if p["name"] == plugin["name"]]
+    assert len(entries) == 1
+    assert entries[0]["source"] == "./"
+
+
 def test_no_harness_identifier_leaked_into_the_portable_tree():
-    """The adapter may name its harness; skills/ and scripts/ may not."""
+    """The plugin manifest may name its harness; skills/ and scripts/ may not."""
     for directory in ("skills", "scripts"):
         for path in (BUNDLE_ROOT / directory).rglob("*"):
             if path.is_file() and path.suffix in (".py", ".md", ".json"):

@@ -45,7 +45,7 @@ That is runtime configuration, not an install step. A gated Hugging Face model a
 Check that everything is in place:
 
 ```
-python3 src/vastaiagent-skill/scripts/preflight.py
+python3 scripts/preflight.py
 ```
 
 Use whatever the Python 3.9+ command is called on your platform if it is not `python3`.
@@ -54,15 +54,15 @@ Use whatever the Python 3.9+ command is called on your platform if it is not `py
 
 | Harness | What to do |
 |---|---|
-| Claude Code | Use `adapters/claude-code/` as an optional plugin directory, or point the harness straight at `skills/`. The adapter is a convenience; the bundle works without it. |
+| Claude Code | Install it as a plugin: `claude plugin marketplace add rivaldofwijaya/vastaiagent-skill`, then `claude plugin install vastaiagent-skill@vastaiagent-skill`. The manifest in `.claude-plugin/` is a convenience; you can also point the harness straight at `skills/`. |
 | Codex | Make the checkout path available to your `AGENTS.md` discovery configuration, or reference the bundle root `AGENTS.md` from your project's own `AGENTS.md`. |
 | opencode | Add the checkout to the instructions or skills paths in `opencode.json`, pointing at `skills/`. |
 | Hermes | Register the bundle root as a skills directory. It discovers `skills/*/SKILL.md`. |
 | openclaw | Register the bundle root as a skills directory. It discovers `skills/*/SKILL.md`. |
 | Any other harness | If it can read a markdown file and run a shell command, it can use this bundle. Point it at `skills/` (three `SKILL.md` files) or at `AGENTS.md`, a short index of the three. No harness-specific step is required. |
 
-If a harness needs something extra, that adapter belongs under `adapters/` and is additive. The
-bundle itself contains no harness-specific identifiers or tool names. Third-party client tools
+If a harness needs something extra, such as the Claude Code manifest in `.claude-plugin/`, it is
+additive and lives outside `skills/` and `scripts/`. The bundle itself contains no harness-specific identifiers or tool names. Third-party client tools
 named in the connect recipes are examples, not dependencies.
 
 `VASTAI_LLM_ROOT` is an optional override for unusual installs, such as a system-wide or
@@ -134,13 +134,13 @@ presented as the whole bill.
 
 | CLI | Purpose |
 |---|---|
-| `src/vastaiagent-skill/scripts/preflight.py` | Check interpreter, credentials, state setup, live authentication, balance, and SSH key. |
-| `src/vastaiagent-skill/scripts/size_model.py` | Read a model configuration and write a sizing and deploy plan. |
-| `src/vastaiagent-skill/scripts/find_offers.py` | Search and rank live rentable vast.ai offers for a plan. |
-| `src/vastaiagent-skill/scripts/verify_endpoint.py` | Verify endpoint health, completion behavior, and measurements. |
-| `src/vastaiagent-skill/scripts/deploy.py` | Create, register, wait for, and verify a billable deployment. |
-| `src/vastaiagent-skill/scripts/status.py` | Reconcile deployments, costs, live status, warnings, and connection details. |
-| `src/vastaiagent-skill/scripts/destroy.py` | Preview and explicitly confirm teardown of billable deployments. |
+| `scripts/preflight.py` | Check interpreter, credentials, state setup, live authentication, balance, and SSH key. |
+| `scripts/size_model.py` | Read a model configuration and write a sizing and deploy plan. |
+| `scripts/find_offers.py` | Search and rank live rentable vast.ai offers for a plan. |
+| `scripts/verify_endpoint.py` | Verify endpoint health, completion behavior, and measurements. |
+| `scripts/deploy.py` | Create, register, wait for, and verify a billable deployment. |
+| `scripts/status.py` | Reconcile deployments, costs, live status, warnings, and connection details. |
+| `scripts/destroy.py` | Preview and explicitly confirm teardown of billable deployments. |
 
 ## Skills
 

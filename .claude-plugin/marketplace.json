@@ -1,0 +1,12 @@
+{
+  "name": "vastaiagent-skill",
+  "owner": { "name": "rivaldofwijaya" },
+  "metadata": { "description": "Skills for sizing, deploying, and managing LLM endpoints on vast.ai GPUs." },
+  "plugins": [
+    {
+      "name": "vastaiagent-skill",
+      "source": "./",
+      "description": "Size, deploy, verify, and manage LLM serving on vast.ai GPUs."
+    }
+  ]
+}

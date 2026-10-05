@@ -5,7 +5,7 @@ import re
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-BUNDLE_ROOT = REPO_ROOT / "src" / "vastaiagent-skill"
+BUNDLE_ROOT = REPO_ROOT
 SCANNED_DIRS = ("scripts", "skills")
 
 

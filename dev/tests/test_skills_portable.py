@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-BUNDLE_ROOT = REPO_ROOT / "src" / "vastaiagent-skill"
+BUNDLE_ROOT = REPO_ROOT
 SKILLS_DIR = BUNDLE_ROOT / "skills"
 EXPECTED_SKILLS = ["llm-sizing", "vastai-deploy", "vastai-manage"]
 
