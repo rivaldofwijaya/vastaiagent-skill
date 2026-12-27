@@ -18,7 +18,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-from vastlib import sizing
+from vastlib import sizing, stacks
 from vastlib.redaction import redact
 
 DEFAULT_BASE_URL = "https://console.vast.ai"
@@ -34,6 +34,15 @@ DEFAULT_TIMEOUT = 60
 # 6s backoff sums to a little under 30s total wait.
 LOG_FETCH_MAX_ATTEMPTS = 6
 LOG_FETCH_BACKOFF_SECONDS = 1.0
+
+# vast.ai rate-limits bursts of API calls with HTTP 429. A 429 was never served,
+# so retrying it cannot duplicate work - that holds for the instance-create PUT
+# too. A 5xx is different: the request may have been accepted before the server
+# failed to answer, so only GET (idempotent, never billing) is retried on 5xx.
+# ~4 attempts with 1s growing to 3s backoff keeps an interactive CLI responsive.
+RETRY_MAX_ATTEMPTS = 4
+RETRY_BACKOFF_SECONDS = 1.0
+RETRY_AFTER_CAP_SECONDS = 30.0
 
 
 class ApiError(Exception):
@@ -96,7 +105,8 @@ def build_offer_query(plan):
     """Translate a deploy plan into a vast.ai search-offers query."""
     gpu = plan.get("gpu", {})
     requirements = plan.get("requirements", {})
-    min_vram_mb = int(gpu.get("min_vram_gb", 24)) * 1024
+    # Fractional GiB: a real 24 GiB card reports 24564 MiB and a real 80 GiB one 81559.
+    min_vram_mb = int(float(gpu.get("min_vram_gb", 24)) * 1024)
     offer_type = "bid" if requirements.get("interruptible") else "on-demand"
     return {
         "gpu_ram": {"gte": min_vram_mb},
@@ -132,11 +142,14 @@ def _recompute_memory_requirement(plan):
         return
     memory["total_required_gb"] = round(sum(
         memory[field] for field in ("weights_gb", "kv_cache_gb", "overhead_gb")
-    ), 2)
+    ) + (memory.get("recurrent_state_gb") or 0), 2)
     tensor_parallel = int(plan.get("gpu", {}).get("tensor_parallel", 1))
-    plan.setdefault("gpu", {})["min_vram_gb"] = int(math.ceil(
-        memory["total_required_gb"] / 0.90 / tensor_parallel
-    ))
+    # GB (10^9) to GiB, and not rounded up to a whole one: a floor of 24 would exclude
+    # every card sold as 24 GiB that reports slightly less.
+    required_gib = sizing.gib(memory["total_required_gb"] * sizing.BYTES_PER_GB)
+    usable = stacks.memory_fraction(plan.get("stack", "vllm")) * tensor_parallel
+    plan.setdefault("gpu", {})["min_vram_gb"] = math.ceil(
+        required_gib / usable * 1000) / 1000
 
 
 def relaxations(plan):
@@ -166,7 +179,11 @@ def relaxations(plan):
     old_quant = plan.get("quantization", "bf16")
     fp8_bytes_per_param = sizing.BYTES_PER_PARAM["fp8"]
     old_bytes_per_param = sizing.BYTES_PER_PARAM.get(old_quant)
-    if old_bytes_per_param is not None and old_bytes_per_param > fp8_bytes_per_param:
+    # llama.cpp has no fp8, and a pre-quantized checkpoint is served as published.
+    can_quantize = (plan.get("stack", "vllm") != "llamacpp"
+                    and not plan.get("checkpoint_quant_method"))
+    if (can_quantize and old_bytes_per_param is not None
+            and old_bytes_per_param > fp8_bytes_per_param):
         quantized = copy.deepcopy(plan)
         quantized["quantization"] = "fp8"
         quantized_memory = quantized.get("memory")
@@ -189,18 +206,45 @@ def relaxations(plan):
     interruptible.setdefault("requirements", {})["interruptible"] = True
     options.append({
         "name": "interruptible",
-        "description": "Allow interruptible (bid) instances - cheaper, can be evicted",
+        "description": "Allow interruptible (bid) instances - cheaper, can be stopped "
+                       "at any time by a higher bid",
         "plan": interruptible,
     })
 
     return options
 
 
+class _Retryable(Exception):
+    """Internal signal: this HTTP failure is safe to send again."""
+
+    def __init__(self, error, retry_after):
+        super().__init__(str(error))
+        self.error = error
+        self.retry_after = retry_after
+
+
+def _retry_after_seconds(exc):
+    """Read a Retry-After header, in seconds, when the server sent a usable one."""
+    headers = getattr(exc, "headers", None)
+    raw = headers.get("Retry-After") if headers else None
+    if raw is None:
+        return None
+    try:
+        seconds = float(str(raw).strip())
+    except ValueError:
+        return None
+    if seconds < 0:
+        return None
+    return min(seconds, RETRY_AFTER_CAP_SECONDS)
+
+
 class VastClient:
-    def __init__(self, api_key, base_url=DEFAULT_BASE_URL, opener=None, timeout=DEFAULT_TIMEOUT):
+    def __init__(self, api_key, base_url=DEFAULT_BASE_URL, opener=None, timeout=DEFAULT_TIMEOUT,
+                 sleeper=None):
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
+        self._sleeper = sleeper or time.sleep
         self._opener = opener or urllib.request.build_opener(
             urllib.request.ProxyHandler(),
             urllib.request.HTTPSHandler(context=ssl.create_default_context()),
@@ -219,6 +263,20 @@ class VastClient:
             data = json.dumps(body).encode("utf-8")
             headers["Content-Type"] = "application/json"
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                return self._attempt(request, method, path)
+            except _Retryable as exc:
+                if attempt >= RETRY_MAX_ATTEMPTS:
+                    raise exc.error
+                delay = exc.retry_after
+                if delay is None:
+                    delay = RETRY_BACKOFF_SECONDS * attempt
+                self._sleeper(delay)
+
+    def _attempt(self, request, method, path):
         try:
             with self._opener.open(request, timeout=self.timeout) as response:
                 raw = response.read().decode("utf-8")
@@ -229,7 +287,12 @@ class VastClient:
                 method, path, exc.code, safe_detail.strip())
             if exc.code in (401, 403):
                 raise AuthError(message, status=exc.code, body=safe_detail)
-            raise ApiError(message, status=exc.code, body=safe_detail)
+            error = ApiError(message, status=exc.code, body=safe_detail)
+            if exc.code == 429:
+                raise _Retryable(error, _retry_after_seconds(exc))
+            if exc.code >= 500 and method == "GET":
+                raise _Retryable(error, None)
+            raise error
         except urllib.error.URLError as exc:
             reason = exc.reason
             if isinstance(reason, ssl.SSLError):

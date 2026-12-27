@@ -6,9 +6,10 @@ stops the run. There is no degraded mode.
 
 import argparse
 import json
+import os
 import sys
 
-from vastlib import api, console, paths, sshkeys
+from vastlib import api, console, hf, paths, sshkeys
 from vastlib.redaction import redact
 
 MIN_PYTHON = (3, 9)
@@ -142,6 +143,61 @@ def check_ssh_access(client, home=None):
     )
 
 
+def check_hugging_face(model=None, token=None, opener=None):
+    """Confirm the weights this run needs can actually be fetched, before renting a GPU.
+
+    This is the cheapest check in the file and guards the most expensive failure mode:
+    a gated repository 401s inside the container, which happens AFTER the full inbound
+    transfer has been billed and while the instance is already renting by the hour.
+    Nothing else in this file looks at Hugging Face at all.
+
+    With --model it settles the question outright. Without one it can only validate the
+    token, so a missing token is reported as could-not-verify rather than as a pass: an
+    ungated model genuinely does not need one.
+    """
+    token = token if token is not None else os.environ.get("HF_TOKEN")
+    if model:
+        try:
+            hf.probe_serving_repo(model, token=token, opener=opener)
+        except hf.GatedModelError as exc:
+            return _result(
+                "hugging_face", False,
+                "{} cannot be read with the current credentials".format(model), str(exc))
+        except hf.RepoNotFoundError as exc:
+            return _result("hugging_face", False, str(exc),
+                           "Check the repository id against the model page.")
+        except hf.ModelInfoError as exc:
+            return _result(
+                "hugging_face", True, str(exc),
+                "Hugging Face could not be reached to check {}. The deployment will "
+                "download from it on a billing instance; re-run this check before "
+                "spending.".format(model),
+                status="could-not-verify")
+        detail = "{} is readable".format(model)
+        return _result("hugging_face", True,
+                       detail + (" with HF_TOKEN" if token else " without a token"))
+    if not token:
+        return _result(
+            "hugging_face", True, "no HF_TOKEN set and no --model given to check",
+            "An ungated model needs no token. A gated one 401s inside the container "
+            "after the transfer is billed, so pass --model <repo> here to settle it, or "
+            "set HF_TOKEN:\n" + env_set_command("HF_TOKEN", "hf_..."),
+            status="could-not-verify")
+    try:
+        account = hf.whoami(token, opener=opener)
+    except hf.ModelInfoError as exc:
+        return _result("hugging_face", True, str(exc),
+                       "Hugging Face could not be reached to validate HF_TOKEN.",
+                       status="could-not-verify")
+    if account is None:
+        return _result(
+            "hugging_face", False, "HF_TOKEN is set but Hugging Face rejected it",
+            "The token is revoked, mistyped, or truncated. Create a read token at "
+            "https://huggingface.co/settings/tokens and set it again:\n"
+            + env_set_command("HF_TOKEN", "hf_..."))
+    return _result("hugging_face", True, "HF_TOKEN is valid ({})".format(account))
+
+
 def _client_key(client):
     return getattr(client, "api_key", None) or api.load_api_key()
 
@@ -205,7 +261,8 @@ def check_balance(user, projected_usd, projected_transfer_usd=None):
     return _result("balance", True, detail, status="verified")
 
 
-def run_all(projected_usd=0.0, client=None, projected_transfer_usd=None):
+def run_all(projected_usd=0.0, client=None, projected_transfer_usd=None, model=None,
+            hf_token=None):
     checks = []
 
     for check in (check_interpreter, check_credentials, check_state_dir):
@@ -226,6 +283,11 @@ def run_all(projected_usd=0.0, client=None, projected_transfer_usd=None):
     if not ssh_access["ok"]:
         return {"ok": False, "checks": checks}
 
+    hugging_face = check_hugging_face(model=model, token=hf_token)
+    checks.append(hugging_face)
+    if not hugging_face["ok"]:
+        return {"ok": False, "checks": checks}
+
     balance = check_balance(user, projected_usd, projected_transfer_usd)
     checks.append(balance)
     return {"ok": balance["ok"], "checks": checks}
@@ -240,6 +302,10 @@ def main(argv=None):
                              "(find_offers.py reports it as transfer_usd_once); shown as "
                              "a breakdown, never added on top")
     parser.add_argument("--json", action="store_true", help="emit machine-readable output")
+    parser.add_argument("--model", default=None,
+                        help="Hugging Face repo id the run will serve; checked for "
+                             "readability with the current HF_TOKEN before any GPU is "
+                             "rented")
     parser.add_argument("--offline", action="store_true",
                         help="skip the live auth and balance checks")
     options = parser.parse_args(argv)
@@ -249,7 +315,8 @@ def main(argv=None):
         result = {"ok": all(check["ok"] for check in checks), "checks": checks}
     else:
         result = run_all(options.projected_usd,
-                         projected_transfer_usd=options.projected_transfer_usd)
+                         projected_transfer_usd=options.projected_transfer_usd,
+                         model=options.model)
 
     if options.json:
         console.emit(json.dumps(result, indent=2))

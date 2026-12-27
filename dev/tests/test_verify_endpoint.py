@@ -520,7 +520,7 @@ def test_verify_runs_all_checks_and_reports_measured_values(server):
     result = verify_endpoint.verify(server.base_url, API_KEY, MODEL_ID)
     assert result["ok"] is True
     assert [check["name"] for check in result["checks"]] == [
-        "models", "completion", "context",
+        "models", "completion", "auth", "context",
     ]
     assert result["measured"]["tokens_per_second"] > 0
 
@@ -664,3 +664,43 @@ def test_main_instance_mode_reports_a_real_mismatch_against_the_plan(isolated_st
     assert "4096" in out
     assert "cannot serve the requested context" in out.lower()
     assert "kv-cache" in out.lower()
+
+
+def test_an_endpoint_that_ignores_its_key_fails_verification():
+    """Sending only the right key let an open SGLang server pass every check."""
+    with MockServer(mode="open") as running:
+        result = verify_endpoint.verify(running.base_url, API_KEY, MODEL_ID)
+    auth = result["checks"][2]
+    assert result["ok"] is False
+    assert [check["ok"] for check in result["checks"]] == [True, True, False, True]
+    assert "OPEN" in auth["detail"]
+
+
+def test_an_unclear_answer_to_the_wrong_key_is_not_reported_as_a_pass():
+    for response in (make_http_error(500, {}), http.client.RemoteDisconnected("x"),
+                     urllib.error.URLError("refused")):
+        result = verify_endpoint.check_auth(
+            "http://stub", MODEL_ID, opener=ScriptedOpener([response]))
+        assert result["status"] == "could-not-verify"
+
+
+@pytest.mark.parametrize("field", ["reasoning_content", "reasoning"])
+def test_a_reply_that_is_all_reasoning_is_a_working_endpoint(field):
+    """200 tokens can all go to thinking; that was reported as a failed deployment."""
+    chunk = {"choices": [{"delta": {field: "hm"}, "index": 0}]}
+    lines = [("data: " + json.dumps(chunk) + "\n\n").encode("utf-8")] * 40 + [
+        b'data: {"choices":[{"delta":{},"finish_reason":"length"}],'
+        b'"usage":{"completion_tokens":200}}\n\n',
+        b"data: [DONE]\n\n"]
+    result = verify_endpoint.smoke_completion(
+        "http://stub", API_KEY, MODEL_ID, opener=ScriptedOpener([_StreamResponse(lines)]))
+    assert result["ok"] is True
+    assert result["ttft_ms"] is not None
+    assert "reasoning" in result["detail"]
+
+    probe = {"choices": [{"message": {"content": "\n\n", field: "hm"}}]}
+    context = verify_endpoint.probe_context_limit(
+        "http://stub", API_KEY, MODEL_ID, 1024,
+        opener=ScriptedOpener([FakeResponse({"data": [{"id": MODEL_ID}]}),
+                               FakeResponse(probe)]))
+    assert context["ok"] is True

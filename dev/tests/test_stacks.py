@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from vastlib import stacks
@@ -163,6 +165,7 @@ def test_onstart_always_enables_authentication():
         stack_plan = plan(stack=stack)
         script = stacks.onstart_script(stack_plan)
         assert "--api-key" not in script
+        assert "sk-vast-abc" not in script
         assert "sk-vast-abc" in stacks.env_flags(stack_plan, api_key="sk-vast-abc")
 
 
@@ -253,10 +256,11 @@ def test_kv_unified_is_rejected_because_it_breaks_the_context_arithmetic():
     assert "sized" in message
 
 
-def test_vllm_int8_uses_a_quantization_name_vllm_actually_accepts():
-    """vLLM validates --quantization against a fixed list; a bare "int8" exits at boot."""
+def test_vllm_gets_no_on_the_fly_int8():
+    """int8_per_channel_weight_only leaves linear layers at bf16, so a dense model loaded
+    at twice its planned size. Only a published int8 checkpoint is served as int8."""
     args = stacks.server_args(plan(stack="vllm", quantization="int8"))
-    assert args[args.index("--quantization") + 1] == "int8_per_channel_weight_only"
+    assert "--quantization" not in args
 
 
 def test_sglang_omits_quantization_for_int8_rather_than_inventing_a_name():
@@ -332,27 +336,39 @@ def extended_plan(stack):
     base = plan(stack=stack)
     base["requirements"]["max_context"] = 500_000
     base["context_extension"] = {"native": 262_144, "requested": 500_000,
-                                 "factor": 500_000 / 262_144}
+                                 "factor": 500_000 / 262_144, "rope_theta": 1000000.0}
     return base
 
 
 def test_each_stack_gets_its_own_extension_spelling_and_no_others():
     """A plan-level list reaches every server verbatim; that is what crash-looped a
     billing GPU in bug 1. These are derived per stack instead."""
+    # vLLM gets --hf-overrides, not --rope-scaling: the thin --rope-scaling wrapper was
+    # removed in a later vLLM, and IMAGES pins a floating :latest tag, so the launch
+    # command has to use the spelling that survives the image moving.
     vllm = stacks.server_args(extended_plan("vllm"))
-    assert "--rope-scaling" in vllm
-    payload = vllm[vllm.index("--rope-scaling") + 1]
-    assert '"rope_type"' in payload and "yarn" in payload
-    assert '"original_max_position_embeddings": 262144' in payload.replace("  ", " ")
+    assert "--hf-overrides" in vllm
+    assert "--rope-scaling" not in vllm
+    override = json.loads(vllm[vllm.index("--hf-overrides") + 1])
+    rope = override["rope_parameters"]
+    assert rope["rope_type"] == "yarn"
+    assert rope["original_max_position_embeddings"] == 262144
+    # The override replaces the model's whole block, so a missing theta is a lost theta.
+    assert rope["rope_theta"] == 1000000.0
+    # vLLM checks --max-model-len against this without applying the YaRN factor.
+    assert override["max_position_embeddings"] == 500_000
+    assert rope["factor"] * 262144 >= 500_000
     assert "--yarn-orig-ctx" not in vllm
 
-    sglang = stacks.server_args(extended_plan("sglang"))
-    assert "--rope-scaling" in sglang
-    assert "--yarn-orig-ctx" not in sglang
+    # SGLang has no spelling for it, so it is refused instead of crash-looping.
+    with pytest.raises(ValueError):
+        stacks.server_args(extended_plan("sglang"))
 
     llamacpp = stacks.server_args(extended_plan("llamacpp"))
     assert llamacpp[llamacpp.index("--rope-scaling") + 1] == "yarn"
     assert llamacpp[llamacpp.index("--yarn-orig-ctx") + 1] == "262144"
+    # Without a scale, llama.cpp caps every slot at the trained length and says nothing.
+    assert float(llamacpp[llamacpp.index("--rope-scale") + 1]) >= 500_000 / 262_144
 
 
 def test_a_plan_without_an_extension_is_byte_identical_to_today():
@@ -374,7 +390,7 @@ def test_yarn_orig_ctx_is_foreign_to_the_python_stacks():
 def test_a_hand_written_rope_scaling_on_an_extended_plan_is_refused():
     """vLLM accepts --rope-scaling, so it is not a foreign flag - but a second copy on a
     plan that already emits one is passed twice, and the server takes the wrong one."""
-    for stack in stacks.STACKS:
+    for stack in ("vllm", "llamacpp"):
         bad = extended_plan(stack)
         bad["server_args"] = ["--rope-scaling", "linear"]
         with pytest.raises(ValueError) as excinfo:
@@ -386,3 +402,61 @@ def test_a_hand_written_rope_scaling_without_an_extension_is_still_allowed():
     allowed = plan(stack="vllm")
     allowed["server_args"] = ["--rope-scaling", "linear"]
     stacks.validate_plan(allowed)      # must not raise
+
+
+def test_a_hand_written_hf_overrides_is_refused_next_to_a_context_extension():
+    """The generated --hf-overrides carries the rope config; a second copy is passed to
+    vLLM with no error and no way to tell which one won."""
+    plan = extended_plan("vllm")
+    plan["server_args"] = ["--hf-overrides", '{"rope_scaling": {"factor": 2}}']
+    with pytest.raises(ValueError) as excinfo:
+        stacks.validate_plan(plan)
+    assert "--hf-overrides" in str(excinfo.value)
+
+
+def test_a_hand_written_rope_scaling_is_still_refused_on_vllm():
+    plan = extended_plan("vllm")
+    plan["server_args"] = ["--rope-scaling", "{}"]
+    with pytest.raises(ValueError):
+        stacks.validate_plan(plan)
+
+
+def test_sglang_is_given_its_key_through_a_config_file():
+    """SGLang never reads SGLANG_API_KEY itself; the variable alone left it open."""
+    script = stacks.onstart_script(plan(stack="sglang"))
+    setup = [line for line in script.splitlines() if "umask 077" in line]
+    assert len(setup) == 1
+    assert "api-key" in setup[0] and "${SGLANG_API_KEY:?" in setup[0]
+    assert script.index(setup[0]) < script.index("sglang.launch_server")
+    assert script.count("--config {}".format(stacks.SGLANG_CONFIG_FILE)) == 2
+    with pytest.raises(ValueError):
+        stacks.validate_plan(plan(stack="sglang", server_args=["--config", "x.yaml"]))
+
+
+def test_vllm_is_launched_through_its_supported_command():
+    """vLLM 0.37 deletes the api_server module, and the image tag floats."""
+    script = stacks.onstart_script(plan())
+    assert "vllm serve meta-llama/Llama-3.1-8B-Instruct " in script
+    assert "api_server" not in script
+
+
+def test_a_published_quantization_is_left_to_the_checkpoint():
+    for stack in ("vllm", "sglang"):
+        args = stacks.server_args(plan(stack=stack, checkpoint_quant_method="fp8"))
+        assert "--quantization" not in args
+
+
+def test_a_plan_marked_unlaunchable_is_refused():
+    with pytest.raises(ValueError) as excinfo:
+        stacks.validate_plan(plan(launch_blocker="not published as awq-int4"))
+    assert "not published as awq-int4" in str(excinfo.value)
+
+
+def test_a_bid_price_is_sent_only_when_there_is_one():
+    assert "price" not in stacks.create_body(plan(), "k", None, 60)
+    assert stacks.create_body(plan(), "k", None, 60, bid_price=0.25)["price"] == 0.25
+
+
+def test_rope_scaling_is_foreign_to_sglang():
+    with pytest.raises(ValueError):
+        stacks.validate_plan(plan(stack="sglang", server_args=["--rope-scaling", "{}"]))

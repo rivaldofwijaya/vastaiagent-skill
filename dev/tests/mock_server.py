@@ -17,6 +17,8 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _authorized(self):
+        if self.server.mode == "open":
+            return True
         return self.headers.get("Authorization") == "Bearer {}".format(self.server.api_key)
 
     def _send(self, status, payload, content_type="application/json"):

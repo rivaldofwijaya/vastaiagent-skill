@@ -61,6 +61,9 @@ MIN_DECODE_SAMPLE_TOKENS = 32
 # context window via /v1/models.
 CONTEXT_PROBE_TOKENS = 16
 
+# Deliberately not a key any deployment could have generated.
+WRONG_KEY = "wrong-key-sent-on-purpose"
+
 
 class VerificationError(Exception):
     pass
@@ -116,6 +119,54 @@ def check_models(base_url, api_key, opener=None):
             "detail": "serving: {}".format(_redact(served, api_key))}
 
 
+def check_auth(base_url, model, opener=None):
+    """Prove the endpoint refuses a wrong key, on a public port.
+
+    Every other check sends the right key, and a server that ignores keys passes them all.
+    A completion is asked for rather than /v1/models, which some llama.cpp builds serve
+    without a key on purpose.
+    """
+    url = base_url.rstrip("/") + "/v1/chat/completions"
+    body = {"model": model, "messages": [{"role": "user", "content": PROMPT}],
+            "max_tokens": 1}
+    try:
+        with _request(url, WRONG_KEY, body=body, method="POST", opener=opener):
+            pass
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            return {"ok": True, "status": "verified",
+                    "detail": "a wrong key is refused (HTTP {})".format(exc.code)}
+        return {"ok": True, "status": "could-not-verify",
+                "detail": "a request with a wrong key got HTTP {}, which neither proves nor "
+                          "disproves that the key is enforced".format(exc.code)}
+    except ssl.SSLError:
+        raise
+    except (urllib.error.URLError,) + TRANSIENT_CONNECTION_ERRORS as exc:
+        return {"ok": True, "status": "could-not-verify",
+                "detail": "the wrong-key request got no answer: {}".format(
+                    exc.__class__.__name__)}
+    return {"ok": False, "status": "failed",
+            "detail": "THE ENDPOINT IS OPEN: it answered a request carrying a wrong key, so "
+                      "anyone who finds the port can use it"}
+
+
+def _generated_text(message):
+    """(text, is_reasoning) from a message or a stream delta.
+
+    A reasoning model can spend a whole short reply thinking, and servers put that in
+    `reasoning_content` or `reasoning` with `content` left empty. It is still output.
+    """
+    if not isinstance(message, dict):
+        return "", False
+    for field, is_reasoning in (("content", False), ("reasoning_content", True),
+                                ("reasoning", True)):
+        value = message.get(field)
+        if isinstance(value, str) and value.strip():
+            return value, is_reasoning
+    content = message.get("content")
+    return (content if isinstance(content, str) else ""), False
+
+
 def smoke_completion(base_url, api_key, model, opener=None, clock=None,
                      max_tokens=SMOKE_MAX_TOKENS):
     """Streaming completion, so time-to-first-token is a real measurement.
@@ -136,6 +187,7 @@ def smoke_completion(base_url, api_key, model, opener=None, clock=None,
     started = clock()
     first_token_at = None
     pieces = []
+    answered = False
     reported_tokens = None
     terminated = False
     try:
@@ -159,9 +211,9 @@ def smoke_completion(base_url, api_key, model, opener=None, clock=None,
                 choice = choices[0] if choices and isinstance(choices[0], dict) else {}
                 if choice.get("finish_reason") is not None:
                     terminated = True
-                delta = choice.get("delta") or {}
-                content = delta.get("content")
+                content, is_reasoning = _generated_text(choice.get("delta"))
                 if content:
+                    answered = answered or not is_reasoning
                     if first_token_at is None:
                         first_token_at = clock()
                     pieces.append(content)
@@ -199,6 +251,8 @@ def smoke_completion(base_url, api_key, model, opener=None, clock=None,
         detail = "streamed {} tokens (reported by server)".format(tokens)
     else:
         detail = "approximately {} tokens (counted as streamed chunks)".format(tokens)
+    if pieces and not answered:
+        detail += "; all of it reasoning, the reply itself had not started"
     if not terminated:
         detail += "; stream ended without a completion marker"
     if tokens < MIN_DECODE_SAMPLE_TOKENS:
@@ -319,14 +373,9 @@ def _context_probe_completion(base_url, api_key, model, requested_context=None,
     choice = choices[0]
     content = None
     if isinstance(choice, dict):
-        message = choice.get("message")
-        if isinstance(message, dict):
-            content = message.get("content")
-        if not isinstance(content, str) or not content.strip():
-            delta = choice.get("delta")
-            if isinstance(delta, dict):
-                content = delta.get("content")
-    if not isinstance(content, str) or not content.strip():
+        content = (_generated_text(choice.get("message"))[0].strip()
+                   or _generated_text(choice.get("delta"))[0].strip())
+    if not content:
         detail = "server returned a completion with no content for a {}-token context " \
             "probe".format(CONTEXT_PROBE_TOKENS)
         return {"ok": False, "status": "failed", "accepted_tokens": None,
@@ -427,6 +476,10 @@ def verify(base_url, api_key, model, expected=None, opener=None, clock=None,
     completion = smoke_completion(base_url, api_key, model, opener=opener, clock=clock)
     checks.append({"name": "completion", "ok": completion["ok"],
                    "detail": completion.get("detail", "")})
+
+    auth = check_auth(base_url, model, opener=opener)
+    checks.append({"name": "auth", "ok": auth["ok"], "status": auth["status"],
+                   "detail": auth["detail"]})
 
     context = probe_context_limit(
         base_url, api_key, model, requested_context, opener=opener)

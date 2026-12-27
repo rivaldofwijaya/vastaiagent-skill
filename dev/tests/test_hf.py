@@ -428,3 +428,154 @@ def test_geometry_carries_the_gguf_file_sizes():
     plain = hf.parse_config("x/y", load("hf_llama31_8b_config.json"), None)
     assert plain.file_sizes == ()
     assert plain.file_size("anything") is None
+
+
+def _quantized(config_overrides):
+    config = dict(load("hf_llama31_8b_config.json"))
+    config.update(config_overrides)
+    return hf.parse_config("vendor/quantized", config, load("hf_safetensors_index.json"))
+
+
+def test_fp8_checkpoint_is_not_counted_at_the_compute_dtype():
+    """torch_dtype stays bfloat16 on an fp8 checkpoint; dividing the index by 2 would
+    report half the parameters and under-size the GPU."""
+    info = _quantized({"quantization_config": {"quant_method": "fp8"}})
+    index_bytes = load("hf_safetensors_index.json")["metadata"]["total_size"]
+    assert info.param_count == index_bytes
+    assert "fp8 storage" in info.param_count_source
+    assert info.param_source_is_index()
+
+
+def test_unquantized_checkpoint_still_divides_by_the_compute_dtype():
+    info = hf.parse_config(
+        "meta-llama/Llama-3.1-8B-Instruct",
+        load("hf_llama31_8b_config.json"),
+        load("hf_safetensors_index.json"),
+    )
+    index_bytes = load("hf_safetensors_index.json")["metadata"]["total_size"]
+    assert info.param_count == index_bytes // 2
+    assert info.param_count_source == "safetensors_index"
+
+
+def test_awq_int4_checkpoint_reads_its_bit_width():
+    info = _quantized({"quantization_config": {"quant_method": "awq", "bits": 4}})
+    index_bytes = load("hf_safetensors_index.json")["metadata"]["total_size"]
+    assert info.param_count == index_bytes * 2
+
+
+def test_compressed_tensors_reads_the_narrowest_weight_group():
+    info = _quantized({"quantization_config": {
+        "quant_method": "compressed-tensors",
+        "config_groups": {
+            "group_0": {"weights": {"num_bits": 8}},
+            "group_1": {"weights": {"num_bits": 4}},
+        },
+    }})
+    index_bytes = load("hf_safetensors_index.json")["metadata"]["total_size"]
+    assert info.param_count == index_bytes * 2
+
+
+def test_unreadable_quantization_falls_back_to_the_geometry_estimate():
+    """An unknown quantization must not be silently counted at the compute dtype: that
+    is the miscount, reported as if it were measured."""
+    info = _quantized({"quantization_config": {"quant_method": "some-new-method"}})
+    assert not info.param_source_is_index()
+    assert "unreadable quantization_config" in info.param_count_source
+
+
+def test_checkpoint_bytes_records_the_measured_index_size():
+    info = hf.parse_config(
+        "meta-llama/Llama-3.1-8B-Instruct",
+        load("hf_llama31_8b_config.json"),
+        load("hf_safetensors_index.json"),
+    )
+    assert info.checkpoint_bytes == load("hf_safetensors_index.json")["metadata"]["total_size"]
+    assert hf.parse_config(
+        "meta-llama/Llama-3.1-8B-Instruct",
+        load("hf_llama31_8b_config.json"), None).checkpoint_bytes is None
+
+
+def moe_config(**overrides):
+    config = dict(load("hf_llama31_8b_config.json"), num_local_experts=128)
+    config.update(overrides)
+    return config
+
+
+def test_the_hubs_parameter_count_and_file_sizes_win_over_the_index():
+    """DeepSeek-V3's index declares twice the bytes its files hold."""
+    info = hf.parse_config(
+        "x/y", dict(load("hf_llama31_8b_config.json")),
+        {"metadata": {"total_size": 32_000_000_000}},
+        {"safetensors_params": 8_030_261_248, "safetensors_bytes": 16_060_580_326})
+    assert info.param_count == 8_030_261_248
+    assert info.checkpoint_bytes == 16_060_580_326
+
+
+def test_the_geometry_estimate_is_refused_for_a_mixture_of_experts():
+    """It reported gpt-oss-120b as 3B parameters, on one 24 GiB card."""
+    config = moe_config(quantization_config={"quant_method": "mxfp4"})
+    with pytest.raises(hf.UnsupportedArchitecture) as excinfo:
+        hf.parse_config("x/y", config, load("hf_safetensors_index.json"))
+    assert "num_local_experts" in str(excinfo.value)
+    counted = hf.parse_config("x/y", config, None, {"safetensors_params": 116_829_156_672})
+    assert counted.param_count == 116_829_156_672
+
+
+@pytest.mark.parametrize("quantization_config,expected", [
+    (None, None),
+    ({"quant_method": "fp8"}, "fp8"),
+    ({"quant_method": "awq", "bits": 4}, "awq-int4"),
+    ({"quant_method": "gptq", "bits": 8}, None),
+    ({"quant_method": "mxfp4"}, None),
+    ({"quant_method": "compressed-tensors", "config_groups": {
+        "group_0": {"weights": {"num_bits": 8, "type": "float"}}}}, "fp8"),
+    ({"quant_method": "compressed-tensors", "config_groups": {
+        "group_0": {"weights": {"num_bits": 8, "type": "int"}}}}, "int8"),
+])
+def test_native_quant_names_only_what_it_recognises(quantization_config, expected):
+    assert hf.native_quant(quantization_config) == expected
+
+
+def gguf_with_config_routes(config):
+    return {
+        "vendor/Model-GGUF/resolve/main/config.json": config,
+        "vendor/Base-27B/resolve/main/config.json": load("hf_llama31_8b_config.json"),
+        "api/models/vendor/Model-GGUF": dict(
+            gguf_repo_api_payload_with_sizes(), gguf={"total": 8_030_261_312}),
+    }
+
+
+def test_a_gguf_repo_that_ships_a_config_is_recognised_by_its_files():
+    """Such a repository was planned onto vLLM at bf16: a boot failure while billing."""
+    opener = _RouteOpener(gguf_with_config_routes(load("hf_llama31_8b_config.json")))
+    info = hf.fetch_geometry("vendor/Model-GGUF", opener=opener)
+    assert info.weight_format == "gguf"
+    assert not info.geometry_is_borrowed()
+    assert info.param_count == 8_030_261_312
+    assert info.gguf_files == ("Model-Q4_K_M.gguf", "Model-Q8_0.gguf")
+    assert hf.probe_serving_repo("vendor/Model-GGUF", opener=opener)["is_gguf"] is True
+
+
+def test_a_gguf_repo_with_a_stub_config_uses_its_base_model():
+    opener = _RouteOpener(gguf_with_config_routes({"model_type": "llama"}))
+    info = hf.fetch_geometry("vendor/Model-GGUF", opener=opener)
+    assert info.geometry_repo_id == "vendor/Base-27B"
+    assert info.weight_format == "gguf"
+
+
+@pytest.mark.parametrize("payload,expected", [
+    ({"gated": "manual"}, True), ({"gated": "auto"}, True), ({"private": True}, True),
+    ({"gated": False, "private": False}, False),
+])
+def test_gating_is_read_from_the_metadata_field(payload, expected):
+    """The metadata of a gated repository answers 200 to anyone, so a 200 proves nothing."""
+    opener = _RouteOpener({"api/models/vendor/Model": payload})
+    assert hf.fetch_repo_info("vendor/Model", opener=opener)["gated"] is expected
+
+
+def test_rope_theta_is_none_when_it_cannot_be_overridden_flat():
+    base = load("hf_llama31_8b_config.json")
+    assert hf.parse_config("x/y", dict(base, rope_theta=5e5), None).rope_theta == 5e5
+    assert hf.parse_config("x/y", dict(base, rope_parameters={"rope_theta": 1e6}),
+                           None).rope_theta == 1e6
+    assert hf.parse_config("x/y", {"text_config": dict(base)}, None).rope_theta is None

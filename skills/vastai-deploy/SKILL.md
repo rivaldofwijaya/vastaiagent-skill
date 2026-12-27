@@ -44,6 +44,9 @@ interpreter you will use. A wrong resolution must be visible, not silent.
 
 ## Step 1 — preflight
 
+**Tell the user first that preflight registers their SSH public key with their vast.ai account
+if it is not already there, and get a yes.** `deploy.py --yes` does the same.
+
 Before an operation that could spend money, run:
 
 ```
@@ -73,14 +76,13 @@ exactly as printed — it is already written for the user's platform. Also relay
 the requested context was not exercised. Do not continue in a degraded mode and do not work
 around a TLS failure.
 
-Preflight also checks SSH access: it reads the first public key it finds in `~/.ssh`
-(`id_ed25519.pub`, then `id_rsa.pub`, then `id_ecdsa.pub`) and registers it with the
-vast.ai account if it is not already there. **It fails when there is no local public
-key**, and the remediation is `ssh-keygen -t ed25519`. Do not work around this: every
-instance is created with `runtype: "ssh"`, and without a registered key a container that
-dies at boot leaves no way in and no diagnosis. This bundle never writes to `~/.ssh` and
-never generates key material; the user runs `ssh-keygen` themselves. `deploy.py` repeats
-the same check before it creates anything, so skipping this step does not skip the check.
+The key is the first of `id_ed25519.pub`, `id_rsa.pub` and `id_ecdsa.pub` in `~/.ssh`. **It
+fails when there is no local public key**, and the remediation is `ssh-keygen -t ed25519`. Do
+not work around this: every instance is created with `runtype: "ssh"`, and without a registered
+key a container that dies at boot leaves no way in and no diagnosis. This bundle never writes to
+`~/.ssh` and never generates key material; the user runs `ssh-keygen` themselves. `deploy.py`
+repeats the same check before it creates anything, so skipping this step does not skip the
+check.
 
 ## Step 2 — get a plan
 
@@ -99,7 +101,7 @@ estimates without prices. Do not invent a plan or a price.
 control how many offers the API query may return, `--json` for the ranked result object, or
 `--no-relaxations` to search only the original requirements. Relaxations are enabled by
 default and are tried in this order: halve context, quantize to fp8, then allow interruptible
-instances.
+instances. With `--json`, stdout is the result object alone.
 
 Present the top offers with live $/hr, projected daily and monthly cost, location,
 reliability, and the other fields shown by the script. If an offer was found only after a
@@ -109,6 +111,12 @@ price.
 
 Before seeking approval for a relaxed result, re-run `size_model.py` with the relaxed
 parameters because `deploy.py` will reject offers priced against a different plan.
+
+For an interruptible plan the $/hr shown is each machine's current minimum bid, and that is
+the bid `deploy.py` places. The minimum is also the easiest bid to beat: `--bid-price <usd-hr>`
+places a higher one, and the approval gate then quotes that rate. Say what being outbid means
+before asking for approval: the instance **stops**, the endpoint goes down, and its storage
+keeps billing until it is destroyed.
 
 > `deploy-plan.json` records `gpu.reference_gpus`: the GPU keys sizing considered. It is
 > **not sent to the offer search** — only `gpu.min_vram_gb` and `gpu.tensor_parallel` become
@@ -224,6 +232,10 @@ Show the user what it is, what it has cost so far, and the command the output pr
 A failed verification is a reason to look at the logs, not a standing authorisation to
 tear down: the fix is often a launch argument away, and a destroyed instance takes the
 evidence with it.
+
+Verification also sends one request with a wrong key and fails if it is answered: "THE ENDPOINT
+IS OPEN" means anyone who finds the port can use the GPU, so treat it as urgent and offer the
+destroy command at once. A reply made up entirely of reasoning tokens counts as working.
 
 The verify context probe confirms that a real completion request with the requested
 `max_tokens` is accepted. `accepted_tokens` is taken from the server's `usage` when the

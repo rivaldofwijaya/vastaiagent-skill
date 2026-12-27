@@ -1,8 +1,10 @@
+import dataclasses
 import json
 
 import pytest
 
 import size_model
+
 from fixtures import load
 from vastlib import hf, paths
 
@@ -429,10 +431,18 @@ def test_sizing_never_probes_a_serve_model_equal_to_the_sized_model(monkeypatch)
 
 
 def test_plan_records_the_download_estimate_and_its_basis():
+    """The measured index size is the basis whenever the repository publishes one: what
+    is transferred is the checkpoint as published, not as this plan intends to serve it."""
     plan = size_model.build_plan(geometry(), {"quantization": "int8"})
     artifact = plan["artifact"]
     assert artifact["download_gb"] > 0
-    assert "weights_bytes(int8)" in artifact["download_gb_source"]
+    assert "hf index total_size" in artifact["download_gb_source"]
+
+
+def test_the_download_estimate_falls_back_to_arithmetic_without_an_index():
+    geo = dataclasses.replace(geometry(), checkpoint_bytes=None)
+    plan = size_model.build_plan(geo, {"quantization": "int8"})
+    assert "weights_bytes(int8)" in plan["artifact"]["download_gb_source"]
 
 
 def test_the_download_estimate_is_a_separate_field_from_the_disk_figure():
@@ -520,9 +530,10 @@ def big_geometry():
 
 def test_max_gpus_one_yields_tensor_parallel_one():
     geo = big_geometry()
-    unbounded = size_model.build_plan(geo, {"quantization": "int8"})
+    wanted = {"quantization": "int8", "concurrency": 2}
+    unbounded = size_model.build_plan(geo, wanted)
     assert unbounded["gpu"]["tensor_parallel"] > 1
-    capped = size_model.build_plan(geo, {"quantization": "int8", "max_gpus": 1})
+    capped = size_model.build_plan(geo, dict(wanted, max_gpus=1))
     assert capped["gpu"]["tensor_parallel"] == 1
 
 
@@ -550,7 +561,8 @@ def test_a_max_gpus_ceiling_below_one_is_rejected_rather_than_read_as_a_no_fit(b
 
 def test_max_gpus_none_is_unaffected_by_the_ceiling_guard():
     geo = big_geometry()
-    plan = size_model.build_plan(geo, {"quantization": "int8", "max_gpus": None})
+    plan = size_model.build_plan(
+        geo, {"quantization": "int8", "concurrency": 2, "max_gpus": None})
     assert plan["gpu"]["tensor_parallel"] > 1
 
 
@@ -560,3 +572,151 @@ def test_the_plan_names_reference_gpus_not_candidates():
     plan = size_model.build_plan(geometry(), {"quantization": "int8"})
     assert "candidates" not in plan["gpu"]
     assert plan["gpu"]["reference_gpus"]
+
+
+def published(quantization_config=None, info=None, config=None):
+    """Geometry as fetch_geometry returns it once the Hub metadata has been read."""
+    base = dict(load("hf_llama31_8b_config.json"), **(config or {}))
+    if quantization_config:
+        base["quantization_config"] = quantization_config
+    metadata = {"weight_format": "safetensors", "gated": False,
+                "safetensors_params": 8_030_261_248, "safetensors_bytes": 16_060_580_326}
+    metadata.update(info or {})
+    return hf.parse_config("vendor/Model", base, None, metadata)
+
+
+def gguf_geometry(**sizes):
+    """A GGUF repository that ships its own config.json."""
+    files = {"Model-Q4_K_M.gguf": 5_000_000_000, "Model-Q8_0.gguf": 8_700_000_000}
+    files.update(sizes)
+    return dataclasses.replace(
+        published(info={"weight_format": "gguf", "safetensors_params": None,
+                        "safetensors_bytes": None, "gguf_params": 8_030_261_312}),
+        gguf_files=tuple(sorted(files)), file_sizes=tuple(sorted(files.items())))
+
+
+def test_a_gguf_repo_with_its_own_config_is_still_routed_to_llamacpp():
+    plan = size_model.build_plan(gguf_geometry(), {})
+    assert plan["stack"] == "llamacpp"
+    with pytest.raises(ValueError):
+        size_model.build_plan(gguf_geometry(), {"stack": "vllm"})
+
+
+def test_gguf_weights_are_the_size_of_the_file_that_gets_loaded():
+    """bf16 was the default for a Q4 file: four times its real weight memory."""
+    default = size_model.build_plan(gguf_geometry(), {})
+    assert default["quantization"] == "gguf-q4_k_m"
+    assert default["memory"]["weights_gb"] == pytest.approx(5.0)    # what -hf picks
+    named = size_model.build_plan(gguf_geometry(), {"hf_file": "Model-Q8_0.gguf"})
+    assert named["memory"]["weights_gb"] == pytest.approx(8.7)
+
+
+def test_a_split_gguf_is_charged_for_every_shard():
+    geo = gguf_geometry(**{"M-00001-of-00002.gguf": 40_000_000_000,
+                           "M-00002-of-00002.gguf": 9_000_000_000})
+    plan = size_model.build_plan(geo, {"hf_file": "M-00001-of-00002.gguf"})
+    assert plan["memory"]["weights_gb"] == pytest.approx(49.0)
+    assert plan["artifact"]["download_gb"] == pytest.approx(51.0)
+
+
+def test_an_hf_file_that_is_not_in_the_repository_is_refused():
+    with pytest.raises(ValueError) as excinfo:
+        size_model.build_plan(gguf_geometry(), {"hf_file": "Model-Q5_K_M.gguf"})
+    assert "Model-Q8_0.gguf" in str(excinfo.value)
+
+
+def test_a_prequantized_checkpoint_is_sized_at_its_bytes_on_disk():
+    """gpt-oss ships mxfp4: --quant bf16 would size it at four times what it loads."""
+    from vastlib import stacks
+
+    geo = published({"quant_method": "mxfp4"}, {"safetensors_bytes": 4_500_000_000})
+    plan = size_model.build_plan(geo, {"quantization": "bf16", "stack": "vllm"})
+    assert plan["memory"]["weights_gb"] == pytest.approx(4.5)
+    assert plan["checkpoint_quant_method"] == "mxfp4"
+    assert plan["disk_gb"] < 60
+    assert "--quantization" not in stacks.server_args(plan)
+
+
+def test_a_prequantized_fp8_checkpoint_is_planned_onto_fp8_capable_cards():
+    from vastlib import sizing
+
+    plan = size_model.build_plan(published({"quant_method": "fp8"}), {"stack": "vllm"})
+    assert plan["quantization"] == "fp8"
+    assert all(sizing.GPU_CATALOG[key].supports_fp8
+               for key in plan["gpu"]["reference_gpus"])
+
+
+@pytest.mark.parametrize("quant", ["int8", "awq-int4", "gptq-int4"])
+@pytest.mark.parametrize("stack", ["vllm", "sglang"])
+def test_a_quantization_the_server_cannot_apply_is_sized_but_not_launchable(quant, stack):
+    from vastlib import stacks
+
+    geo = published()
+    wanted = {"quantization": quant, "stack": stack}
+    plan = size_model.build_plan(geo, wanted)
+    assert quant in plan["launch_blocker"]
+    assert "CANNOT BE DEPLOYED" in size_model.render_report(
+        geo, size_model.three_options(geo, wanted), plan)
+    with pytest.raises(ValueError):
+        stacks.validate_plan(plan)
+
+
+def test_a_checkpoint_already_in_that_format_is_launchable():
+    from vastlib import stacks
+
+    geo = published({"quant_method": "awq", "bits": 4}, {"safetensors_bytes": 5_570_000_000})
+    plan = size_model.build_plan(geo, {"quantization": "awq-int4", "stack": "vllm"})
+    assert "launch_blocker" not in plan
+    stacks.validate_plan(plan)
+
+
+def test_safetensors_on_llamacpp_are_not_launchable():
+    plan = size_model.build_plan(published(), {"stack": "llamacpp"})
+    assert "no .gguf file" in plan["launch_blocker"]
+
+
+def test_every_plan_fits_the_share_of_the_card_the_server_may_fill():
+    from vastlib import sizing, stacks
+
+    for concurrency in (1, 2, 4, 8, 16):
+        plan = size_model.build_plan(
+            published(), {"stack": "vllm", "concurrency": concurrency})
+        usable = (plan["gpu"]["min_vram_gb"] * sizing.BYTES_PER_GIB
+                  * plan["gpu"]["tensor_parallel"] * stacks.memory_fraction("vllm"))
+        assert plan["memory"]["total_required_gb"] * 1e9 <= usable * 1.0001
+
+
+def test_an_extended_context_avoids_sglang_and_records_rope_theta():
+    geo = published(config={"rope_theta": 500000.0})
+    wanted = {"max_context": geo.max_position_embeddings * 2, "concurrency": 16,
+              "allow_context_extension": True, "quantization": "fp8"}
+    plan = size_model.build_plan(geo, wanted)
+    assert plan["stack"] == "vllm"      # concurrency 16 would otherwise pick sglang
+    assert plan["context_extension"]["rope_theta"] == 500000.0
+    with pytest.raises(ValueError) as excinfo:
+        size_model.build_plan(geo, dict(wanted, stack="sglang"))
+    assert "--stack vllm" in str(excinfo.value)
+
+
+def test_a_nested_rope_configuration_cannot_be_extended():
+    geo = published(config={"rope_parameters": {"full_attention": {"rope_theta": 1e6}}})
+    with pytest.raises(ValueError) as excinfo:
+        size_model.build_plan(geo, {"max_context": geo.max_position_embeddings * 2,
+                                    "allow_context_extension": True})
+    assert "RoPE" in str(excinfo.value)
+
+
+def test_gating_is_recorded_from_the_repository_metadata(monkeypatch):
+    monkeypatch.setattr(size_model.hf, "fetch_geometry",
+                        lambda *a, **k: published(info={"gated": True}))
+    assert size_model.main(["--model", "vendor/Model", "--label", "gated"]) == 0
+    stored = json.loads(paths.plan_path("gated").read_text(encoding="utf-8"))
+    assert stored["artifact"]["weights_are_gated"] is True
+
+
+def test_json_stdout_is_parseable(monkeypatch, capsys):
+    monkeypatch.setattr(size_model.hf, "fetch_geometry", lambda *a, **k: published())
+    assert size_model.main(["--model", "vendor/Model", "--json", "--label", "j"]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["model"] == "vendor/Model"
+    assert "Deploy plan written to:" in captured.err

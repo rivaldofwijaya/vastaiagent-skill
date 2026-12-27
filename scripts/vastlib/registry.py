@@ -23,6 +23,8 @@ REGISTRY_FIELDS = (
     "missing_count", "destroyed_at",
     "final_cost_usd",
     "plan_ref",
+    # Set only for an interruptible rental. Such an instance can be stopped by a higher bid.
+    "bid_usd_hr",
     # Bandwidth and storage were 37% of one reported run's true cost and appeared in no
     # figure this tool printed. A row written before these fields existed loads unchanged
     # (add() preserves unknown keys and stores missing ones as None) and every accessor
@@ -369,8 +371,8 @@ def _reconcile_unlocked(live_instances, now):
                 drift.append({
                     "instance_id": instance_id,
                     "kind": "gone_remotely",
-                    "detail": "tracked as {} but vast.ai no longer lists it (destroyed or "
-                              "evicted outside this tool)".format(row.get("status")),
+                    "detail": "tracked as {} but vast.ai no longer lists it (destroyed "
+                              "outside this tool)".format(row.get("status")),
                 })
                 previous_missing = _coerce_epoch(row.get("missing_count"))
                 if previous_missing is None or previous_missing < 0:

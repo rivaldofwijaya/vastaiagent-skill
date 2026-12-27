@@ -3,8 +3,7 @@
 Throughout: `BASE_URL` is `http://<public-ip>:<external-port>/v1`, `MODEL` is the Hugging
 Face repo id the server was launched with, and `OPENAI_API_KEY` is the generated endpoint key
 from the protected deployment registry. `status.py connect <id>` checks the base URL and
-served model but never prints the key; load that key from your protected secret store before
-running a client. Replace the example address and model with the values from the deploy report
+served model but never prints the key. Replace the example address and model with the values from the deploy report
 or the connection check.
 
 **Every deployment here is plain HTTP.** The API key controls access; the traffic is not
@@ -12,8 +11,17 @@ encrypted. For confidentiality use the SSH tunnel at the end of this file.
 
 ## Environment variables (all three dialects)
 
-The examples assume your secret manager exposes the endpoint key as
-`VASTAI_ENDPOINT_API_KEY`. Do not replace that reference with a real key in this file.
+The examples read the endpoint key from `VASTAI_ENDPOINT_API_KEY`. Do not replace that
+reference with a real key. `status.py connect <id> --write-env endpoint.env` saves the key, base
+URL and model to a private file; load it in your own terminal, and delete it when done:
+
+```
+POSIX shell:  set -a; . ./endpoint.env; set +a
+PowerShell:   Get-Content endpoint.env | ForEach-Object { $n,$v = $_ -split '=',2; Set-Item "env:$n" $v }
+cmd.exe:      for /f "usebackq tokens=1,* delims==" %a in ("endpoint.env") do set "%a=%b"
+```
+
+A secret manager that sets the same variable works too.
 
 POSIX shell (bash, zsh, Git Bash):
 
@@ -109,22 +117,21 @@ Settings → API Provider → **OpenAI Compatible**:
 
 ## Continue
 
-`~/.continue/config.json`:
+`~/.continue/config.yaml`:
 
-```json
-{
-  "models": [{
-    "title": "vast.ai Llama 3.1 8B",
-    "provider": "openai",
-    "model": "meta-llama/Llama-3.1-8B-Instruct",
-    "apiBase": "http://1.2.3.4:41234/v1",
-    "apiKey": "${OPENAI_API_KEY}"
-  }]
-}
+```yaml
+name: vast.ai
+version: 0.0.1
+schema: v1
+models:
+  - name: vast.ai Llama 3.1 8B
+    provider: openai
+    model: meta-llama/Llama-3.1-8B-Instruct
+    apiBase: http://1.2.3.4:41234/v1
+    apiKey: ${{ secrets.VASTAI_ENDPOINT_API_KEY }}
 ```
 
-Use the editor's environment or secret substitution for `${OPENAI_API_KEY}`; do not commit a
-literal token.
+Continue reads that secret from `~/.continue/.env`; do not commit a literal token.
 
 ## Zed
 
@@ -200,30 +207,24 @@ model_list:
 litellm --config config.yaml --port 4000
 ```
 
-## Anthropic-API clients (important caveat)
+## Anthropic-API clients
 
-Some agent tools speak the **Anthropic Messages API**, not the OpenAI API. Pointing them at a
-vLLM endpoint requires a translation layer — **ANTHROPIC_BASE_URL alone will not work**
-against an OpenAI-compatible server; the request bodies are different shapes.
+Some agent tools speak the **Anthropic Messages API**, not the OpenAI API. Current vLLM, SGLang
+and llama.cpp servers answer `/v1/messages` themselves, so many clients can point straight at
+the endpoint: base URL `http://1.2.3.4:41234` (no `/v1`), the endpoint key as a bearer token,
+and the same model id. On vLLM, tool calls also need `--enable-auto-tool-choice` and the
+model's `--tool-call-parser` in the plan's `server_args`.
 
-LiteLLM in Anthropic-compatible mode is the simplest option:
-
-```yaml
-model_list:
-  - model_name: claude-3-5-sonnet-20241022
-    litellm_params:
-      model: openai/meta-llama/Llama-3.1-8B-Instruct
-      api_base: http://1.2.3.4:41234/v1
-      api_key: os.environ/OPENAI_API_KEY
-```
+Put LiteLLM in between when the client cannot do that. Some coding agents do not accept a
+model name containing `/`, and this bundle serves every model under its repo id. Use the
+`config.yaml` above, whose `model_name` has no slash, and start it:
 
 ```
 litellm --config config.yaml --port 4000
 ```
 
-Then point the Anthropic-API client at `http://localhost:4000` — LiteLLM serves `/v1/messages`
-and translates in both directions. `claude-code-router` is an alternative that does the same
-job.
+Then point the client at `http://localhost:4000` with `llama-3.1-8b` as the model. LiteLLM
+serves `/v1/messages` and translates in both directions.
 
 ## SSH tunnel (for confidentiality)
 
@@ -231,12 +232,14 @@ The mapped public port is plain HTTP and reachable from the internet. To keep tr
 tunnel it instead:
 
 ```
-ssh -N -L 8000:localhost:8000 -p <ssh-port> root@1.2.3.4
+ssh -N -L 8000:localhost:8000 -p <ssh-port> root@<ssh-host>
 ```
 
 The `-N` is intentional: this opens forwarding without a remote shell. Then use
 `http://localhost:8000/v1` as the base URL and keep using the endpoint key through the
-consumer's secret mechanism. The SSH port and host come from the vast.ai instance page.
+consumer's secret mechanism. Copy the exact command from the deployment report. `<ssh-host>` is
+vast.ai's proxy host, not the instance's public IP; both values are also on the instance's page
+in the vast.ai console.
 
 The OpenSSH client ships with Windows 10 (build 1809) and later, so this command works
 unchanged in PowerShell and cmd. On older Windows, install OpenSSH from Settings → Optional

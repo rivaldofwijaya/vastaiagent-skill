@@ -8,11 +8,13 @@ Two invariants:
 
 import argparse
 import json
+import math
 import secrets
 import sys
 import time
 from pathlib import Path
 
+import preflight
 import verify_endpoint
 from vastlib import api, console, paths, registry, sshkeys, stacks
 from vastlib.redaction import redact
@@ -163,8 +165,9 @@ def _warn_uncertain_creation(breadcrumb):
     )
 
 
-def dry_run_payload(plan, offer_id, api_key, hf_token):
-    body = stacks.create_body(plan, api_key, hf_token, plan.get("disk_gb", 40))
+def dry_run_payload(plan, offer_id, api_key, hf_token, bid_price=None):
+    body = stacks.create_body(plan, api_key, hf_token, plan.get("disk_gb", 40),
+                              bid_price=bid_price)
     redacted = dict(body)
     redacted["env"] = body["env"].replace(api_key, "REDACTED")
     if hf_token:
@@ -173,9 +176,19 @@ def dry_run_payload(plan, offer_id, api_key, hf_token):
     return {"method": "PUT", "path": "/api/v0/asks/{}/".format(offer_id), "body": redacted}
 
 
-def create(client, plan, offer, api_key, hf_token, label):
-    """Create and register an instance, retaining a breadcrumb until registration commits."""
-    body = stacks.create_body(plan, api_key, hf_token, plan.get("disk_gb", 40))
+_MISSING_ANSWER = object()
+
+
+def create(client, plan, offer, api_key, hf_token, label, probe=None):
+    """Create and register an instance, retaining a breadcrumb until registration commits.
+
+    `probe` is an optional _CreationProbe. A retained breadcrumb means "a create request
+    was sent and its outcome is unknown"; when the probe can prove the account gained no
+    instance, that uncertainty is gone and the breadcrumb is removed instead of left to
+    train the operator into ignoring breadcrumbs.
+    """
+    body = stacks.create_body(plan, api_key, hf_token, plan.get("disk_gb", 40),
+                              bid_price=offer.get("bid_usd_hr"))
     creation_secrets = (getattr(client, "api_key", None), api_key, hf_token)
     started_at = int(time.time())
     breadcrumb = deploy_attempt_path(label, started_at=started_at)
@@ -191,7 +204,13 @@ def create(client, plan, offer, api_key, hf_token, label):
     try:
         instance_id = client.create_instance(int(offer["id"]), body)
     except Exception:
-        _warn_uncertain_creation(breadcrumb)
+        if probe is not None and probe.nothing_created() is True:
+            try:
+                breadcrumb.unlink()
+            except OSError:
+                _warn_uncertain_creation(breadcrumb)
+        else:
+            _warn_uncertain_creation(breadcrumb)
         raise
     try:
         identified_breadcrumb = dict(breadcrumb_payload)
@@ -229,7 +248,9 @@ def create(client, plan, offer, api_key, hf_token, label):
             "created_at": int(time.time()),
             "status": "creating",
             "last_verified_at": None,
-            "plan_ref": "deploy-plan-{}.json".format(label),
+            # The plan's own label: --label may name this deployment something else.
+            "plan_ref": paths.plan_path(plan.get("label") or label).name,
+            "bid_usd_hr": offer.get("bid_usd_hr"),
             # From the offer the operator was shown, so what gets billed and what was
             # quoted are the same numbers. Absent fields stay None: a $0.00 transfer
             # line would be a claim, and an untrue one.
@@ -265,6 +286,51 @@ def create(client, plan, offer, api_key, hf_token, label):
                 _redact(str(exc), *creation_secrets))
         )
     return instance_id
+
+
+class _CreationProbe:
+    """Answers, once, whether a failed create request left a billing instance behind.
+
+    vast.ai can reject a create request for an offer that has just been rented by someone
+    else, and it can also accept one and then fail to answer. The two are indistinguishable
+    from the exception alone, which is why the bundle has always retained a breadcrumb and
+    told the operator to go and look. Trying the next candidate offer automatically is only
+    safe once that ambiguity is resolved, so this compares the account's instance ids
+    across the attempt.
+
+    True  - the account gained no instance; the request provably did nothing.
+    False - an instance appeared; it is billing and nothing further may be attempted.
+    None  - could not be told (the listing failed, or was never taken).
+    """
+
+    def __init__(self, client, before=None):
+        self._client = client
+        self._before = before
+        self._answer = _MISSING_ANSWER
+
+    @staticmethod
+    def snapshot(client):
+        """Instance ids on the account now, or None when the listing cannot be read."""
+        try:
+            instances = client.list_instances()
+        except (api.ApiError, ValueError):
+            return None
+        ids = set()
+        for instance in instances or []:
+            identifier = instance.get("id")
+            if identifier is not None:
+                ids.add(int(identifier))
+        return ids
+
+    def nothing_created(self):
+        if self._answer is not _MISSING_ANSWER:
+            return self._answer
+        if self._before is None:
+            self._answer = None
+            return None
+        after = self.snapshot(self._client)
+        self._answer = None if after is None else (after <= self._before)
+        return self._answer
 
 
 def _instance_detail(instance, secrets_to_hide=()):
@@ -735,6 +801,45 @@ def _load_cached_offer(label, offer_id, plan):
     }
 
 
+def _priced_for_rental_type(plan, lookup, bid_price):
+    """Settle the bid for an interruptible plan, or refuse. Returns a lookup.
+
+    A create request with no `price` is an on-demand rental whichever search found the
+    offer, so a plan and an offer that disagree about the rental type must not go through:
+    the user would approve one rate and be billed another.
+    """
+    if not lookup["ok"]:
+        return lookup
+    offer = lookup["offer"]
+    interruptible = bool((plan.get("requirements") or {}).get("interruptible"))
+    minimum = registry._coerce_nonnegative_float(offer.get("bid_usd_hr"))
+    if not interruptible:
+        if bid_price is not None:
+            return {"ok": False, "error": "--bid-price applies only to a plan sized with "
+                                          "--interruptible; this one is on-demand."}
+        if minimum is not None:
+            return {"ok": False, "error": (
+                "offer {} was priced as an interruptible bid but the plan is on-demand. "
+                "Re-run find_offers.py for this plan.").format(offer.get("id"))}
+        return lookup
+    if not minimum:
+        return {"ok": False, "error": (
+            "the plan is interruptible but offer {} carries no bid price, so it would be "
+            "rented on demand. Re-run find_offers.py for this plan.").format(
+                offer.get("id"))}
+    if bid_price is None:
+        return lookup
+    if not math.isfinite(bid_price) or bid_price < minimum:
+        return {"ok": False, "error": (
+            "--bid-price {} is below offer {}'s minimum bid of ${:.4f}/hr, so it would "
+            "not start.").format(bid_price, offer.get("id"), minimum)}
+    offer = dict(offer, dph_total=bid_price, bid_usd_hr=bid_price)
+    if offer.get("first_day_usd") is not None:
+        offer["first_day_usd"] = round(
+            offer["first_day_usd"] + (bid_price - minimum) * HOURS_PER_DAY, 2)
+    return dict(lookup, offer=offer)
+
+
 def _format_fetched_at(fetched_at, age_s):
     if not isinstance(fetched_at, (int, float)):
         return "unknown time"
@@ -928,14 +1033,114 @@ def ensure_ssh_key_registered(client, secrets_to_hide=()):
     return True
 
 
+def _create_first_available(client, plan, lookups, api_key, hf_token, label,
+                            secrets_to_hide):
+    """Create on the first candidate offer that is still there. None when none was.
+
+    The loop exists because a create can be refused for an offer that another renter took
+    seconds earlier, and the operator's only recourse today is to run the whole command
+    again by hand. It moves on ONLY when _CreationProbe proves the failed attempt left no
+    instance on the account: an ambiguous failure - the request may have been accepted and
+    the answer lost - stops everything, because the alternative is a second billing
+    instance nobody asked for.
+    """
+    last_position = len(lookups) - 1
+    # A single candidate needs no probe: there is no next offer to move on to, so the
+    # extra listing would buy nothing and the retained-breadcrumb behaviour on an
+    # ambiguous failure stays exactly as it has always been.
+    probing = last_position > 0
+    for position, lookup in enumerate(lookups):
+        offer = lookup["offer"]
+        probe = _CreationProbe(
+            client, _CreationProbe.snapshot(client) if probing else None)
+        try:
+            return create(client, plan, offer, api_key, hf_token, label, probe=probe)
+        except api.ApiError as exc:
+            detail = _redact(str(exc), *secrets_to_hide)
+            verdict = probe.nothing_created()
+            if verdict is not True:
+                console.error(_redact(
+                    "vast.ai create request failed on offer {}: {}".format(
+                        offer.get("id"), detail), *secrets_to_hide))
+                console.emit(
+                    "It could NOT be confirmed that this created nothing, so no other "
+                    "offer was tried: doing so could leave two billing instances. Check "
+                    "the retained deployment breadcrumb, status.py, or the vast.ai "
+                    "console before retrying.")
+                return None
+            if position == last_position:
+                console.error(_redact(
+                    "vast.ai refused every candidate offer; the last was {}: {}".format(
+                        offer.get("id"), detail), *secrets_to_hide))
+                console.emit(
+                    "Nothing was created and nothing is billing. The offers were taken "
+                    "by other renters between the search and now; re-run find_offers.py "
+                    "for a fresh list.")
+                return None
+            console.warn(_redact(
+                "offer {} was refused and provably created nothing: {}".format(
+                    offer.get("id"), detail), *secrets_to_hide))
+            console.emit(_redact(
+                "  trying the next approved candidate: offer {}".format(
+                    lookups[position + 1]["offer"].get("id")), *secrets_to_hide))
+    return None
+
+
+def _parse_offer_ids(raw):
+    """Ranked offer ids from --offer. Order is the operator's preference order."""
+    ids = []
+    for chunk in str(raw).replace(",", " ").split():
+        try:
+            offer_id = int(chunk)
+        except ValueError:
+            raise ValueError(
+                "--offer takes an offer id or a comma-separated list of them; {!r} is "
+                "not a number.".format(chunk))
+        if offer_id not in ids:
+            ids.append(offer_id)
+    if not ids:
+        raise ValueError("--offer named no offer id.")
+    return ids
+
+
+def _gated_without_token(plan, hf_token):
+    """Refuse a gated model with no HF_TOKEN, or return "" when there is nothing to say.
+
+    Checked before creation, and offline: size_model.py already asked Hugging Face what
+    an anonymous reader gets. Without this the download 401s inside the container, which
+    is after the full inbound transfer has been billed and while the GPU rents by the
+    hour - the most expensive way in this bundle to learn that a variable is unset.
+    """
+    if hf_token:
+        return ""
+    if not (plan.get("artifact") or {}).get("weights_are_gated"):
+        return ""
+    return (
+        "{} is gated on Hugging Face and HF_TOKEN is not set, so the container would "
+        "download nothing and crash-loop after the transfer had been billed. Nothing "
+        "was created. Set the token and re-run:\n{}".format(
+            plan.get("model"),
+            preflight.env_set_command("HF_TOKEN", "hf_..."))
+    )
+
+
 def main(argv=None):
     _warn_leftover_attempts()
     import os
 
     parser = argparse.ArgumentParser(description="Deploy a plan to vast.ai.")
     parser.add_argument("--plan", required=True)
-    parser.add_argument("--offer", required=True, type=int)
-    parser.add_argument("--label", default=None)
+    parser.add_argument(
+        "--offer", required=True,
+        help="offer id, or a comma-separated ranked list. Offers on a popular GPU tier "
+             "are routinely rented by someone else between the search and the create, "
+             "so the later ids are tried in order - but only after the failed attempt "
+             "has been proven to have created nothing. At most one instance is created.")
+    parser.add_argument("--label", default=None,
+                        help="name for this deployment; defaults to the plan's own label")
+    parser.add_argument("--bid-price", type=float, default=None,
+                        help="$/hr to bid on an interruptible plan; defaults to the "
+                             "offer's minimum bid. A higher bid is outbid less often")
     parser.add_argument("--dry-run", action="store_true",
                         help="print the exact API call and exit without creating anything")
     parser.add_argument("--yes", action="store_true", help="approve creation and billing")
@@ -944,6 +1149,12 @@ def main(argv=None):
     parser.add_argument("--timeout", type=int, default=DEFAULT_WAIT_S)
     parser.add_argument("--json", action="store_true")
     options = parser.parse_args(argv)
+
+    try:
+        offer_ids = _parse_offer_ids(options.offer)
+    except ValueError as exc:
+        console.error(str(exc))
+        return 1
 
     plan = _load_plan(options.plan)
     if plan is None:
@@ -956,17 +1167,25 @@ def main(argv=None):
         console.error(str(exc))
         return 1
     label = options.label or plan.get("label") or "deployment"
+    # find_offers.py files its results under the plan, whatever this deployment is called.
+    offers_label = plan.get("label") or options.plan
     hf_token = os.environ.get("HF_TOKEN")
+    gate_refusal = _gated_without_token(plan, hf_token)
+    if gate_refusal:
+        console.error(gate_refusal)
+        return 1
     generated_key = generate_api_key()
 
     if options.dry_run:
-        lookup = _load_cached_offer(label, options.offer, plan)
+        lookup = _priced_for_rental_type(
+            plan, _load_cached_offer(offers_label, offer_ids[0], plan), options.bid_price)
         if not lookup["ok"]:
             console.error(lookup["error"])
             return 1
         if lookup["stale_message"]:
             console.warn(lookup["stale_message"])
-        payload = dry_run_payload(plan, options.offer, generated_key, hf_token)
+        payload = dry_run_payload(plan, offer_ids[0], generated_key, hf_token,
+                                  bid_price=lookup["offer"].get("bid_usd_hr"))
         console.emit(console.heading("Dry run - nothing was created"))
         console.emit(json.dumps(payload, indent=2, ensure_ascii=False))
         return 0
@@ -991,12 +1210,20 @@ def main(argv=None):
         return 1
     client = api.VastClient(key)
 
-    lookup = _load_cached_offer(label, options.offer, plan)
-    if not lookup["ok"]:
-        console.error(lookup["error"])
-        return 1
-    if lookup["stale_message"]:
-        console.warn(lookup["stale_message"])
+    # Every candidate is resolved and priced BEFORE approval. A fallback the operator was
+    # never shown a price for is a fallback they did not approve.
+    lookups = []
+    for offer_id in offer_ids:
+        lookup = _priced_for_rental_type(
+            plan, _load_cached_offer(offers_label, offer_id, plan), options.bid_price)
+        if not lookup["ok"]:
+            console.error(lookup["error"])
+            return 1
+        lookups.append(lookup)
+    for lookup in lookups:
+        if lookup["stale_message"]:
+            console.warn(lookup["stale_message"])
+    lookup = lookups[0]
     offer = lookup["offer"]
 
     projection = plan_projection(plan, offer)
@@ -1014,6 +1241,9 @@ def main(argv=None):
             console.money_measured(projection["daily"]),
             console.money_measured(projection["monthly"])),
         *secrets_to_hide))
+    if offer.get("bid_usd_hr") is not None:
+        console.emit("  type  : INTERRUPTIBLE bid at the rate above. Being outbid stops the "
+                     "instance; its storage keeps billing until it is destroyed")
     transfer_value = projection["transfer_usd_once"]
     estimated_word = "estimated " if transfer_value is not None else ""
     console.emit(_redact(
@@ -1030,6 +1260,21 @@ def main(argv=None):
         "prices change hourly.".format(
             _format_fetched_at(lookup["fetched_at"], lookup["age_s"])),
         *secrets_to_hide))
+    if len(lookups) > 1:
+        console.emit(_redact(
+            "\n  Fallbacks, tried IN ORDER and only when the attempt above is refused "
+            "outright with nothing created. AT MOST ONE INSTANCE IS CREATED; approving "
+            "this approves whichever one of these is reached:", *secrets_to_hide))
+        for position, candidate in enumerate(lookups[1:], start=2):
+            candidate_offer = candidate["offer"]
+            candidate_projection = plan_projection(plan, candidate_offer)
+            console.emit(_redact(
+                "    {}. offer {} - {} x{} - {}/hr, {} day 1".format(
+                    position, candidate_offer.get("id"),
+                    candidate_offer.get("gpu_name"), candidate_offer.get("num_gpus"),
+                    console.money_measured(candidate_projection["hourly"], 3),
+                    console.money_estimate(candidate_projection["first_day_usd"])),
+                *secrets_to_hide))
     if not options.yes:
         console.emit("\nNothing was created. Re-run with --yes to approve this cost.")
         return 2
@@ -1048,7 +1293,10 @@ def main(argv=None):
             if not ensure_ssh_key_registered(client, secrets_to_hide):
                 return 1
 
-            instance_id = create(client, plan, offer, generated_key, hf_token, label)
+            instance_id = _create_first_available(
+                client, plan, lookups, generated_key, hf_token, label, secrets_to_hide)
+            if instance_id is None:
+                return 1
     except registry.RegistryLockTimeoutError as exc:
         console.error(_redact(
             "could not acquire the deployment label lock: {}".format(exc),

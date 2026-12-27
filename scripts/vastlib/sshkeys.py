@@ -89,4 +89,5 @@ def ensure_registered(client, key):
     if normalized in registered_fingerprints(client):
         return {"registered": False, "detail": "already registered with vast.ai"}
     client.attach_ssh_key(key)
-    return {"registered": True, "detail": "registered with vast.ai just now"}
+    return {"registered": True,
+            "detail": "newly registered - this check ADDED it to your vast.ai account"}

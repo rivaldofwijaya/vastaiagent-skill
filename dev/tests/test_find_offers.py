@@ -199,7 +199,8 @@ def test_main_writes_relaxation_and_effective_plan_to_cache(monkeypatch, capsys)
     effective = relaxation["plan"]
     assert effective["quantization"] == "fp8"
     assert effective["requirements"]["max_context"] == 32768
-    assert effective["gpu"]["min_vram_gb"] == 22
+    # 19 GB is 17.695 GiB, over the 0.90 of the card vLLM may fill.
+    assert effective["gpu"]["min_vram_gb"] == pytest.approx(19.662)
     assert effective["memory"]["total_required_gb"] == 19.0
 
     assert "Offers written to:" in capsys.readouterr().out
@@ -492,3 +493,40 @@ def test_an_unknown_transfer_still_renders_unknown_not_the_subcent_marker():
     text = find_offers.render(result, plan())
     assert "unknown" in text
     assert "~<$0.01" not in text
+
+
+def bid_plan(**overrides):
+    return plan(requirements={"max_context": 32768, "concurrency": 8,
+                              "budget_usd_hr": 0.60, "interruptible": True}, **overrides)
+
+
+def test_an_interruptible_offer_is_priced_at_its_minimum_bid():
+    """dph_total is what the machine costs on demand; a bid is billed at the bid."""
+    row = find_offers.rank([priced_offer(min_bid=0.25)], bid_plan())[0]
+    assert row["dph_total"] == row["bid_usd_hr"] == 0.25
+    assert row["daily_usd"] == pytest.approx(6.0)
+
+
+def test_an_interruptible_offer_without_a_minimum_bid_is_dropped():
+    client = StubClient([[priced_offer(id=1), priced_offer(id=2, min_bid=0.25)]])
+    result = find_offers.search_with_relaxations(client, bid_plan())
+    assert [row["id"] for row in result["offers"]] == [2]
+    assert result["dropped_unpriced"] == 1
+    assert "INTERRUPTIBLE" in find_offers.render(result, bid_plan())
+
+
+def test_an_on_demand_offer_never_carries_a_bid():
+    row = find_offers.rank([priced_offer(min_bid=0.25)], plan())[0]
+    assert "bid_usd_hr" not in row
+    assert row["dph_total"] == 1.069
+
+
+def test_json_stdout_is_parseable(monkeypatch, capsys):
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    monkeypatch.setattr(find_offers.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(find_offers.api, "VastClient",
+                        lambda *a, **k: StubClient([offers()]))
+    assert find_offers.main(["--plan", "llama31-8b-fp8", "--json"]) == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["offers"][0]["id"] == 111
+    assert "Offers written to:" in captured.err

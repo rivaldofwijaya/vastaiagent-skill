@@ -1,10 +1,12 @@
 """Serving-stack images, launch arguments, and the vast.ai create payload.
 
 All three stacks expose an OpenAI-compatible HTTP API, so the connect recipes are
-uniform. Authentication is always on: there is no unauthenticated mode.
+uniform. Authentication is always on: there is no unauthenticated mode. verify_endpoint.py
+checks that from outside, because a server that ignores its key still answers correctly.
 """
 
 import json
+import math
 import shlex
 import urllib.parse
 
@@ -23,16 +25,21 @@ API_KEY_ENV_VAR = {
     "llamacpp": "LLAMA_API_KEY",
 }
 
+# vLLM and llama.cpp read their key variable themselves. SGLang does not: it takes a key
+# only as --api-key or from a --config file, and with neither it serves everyone. The
+# onstart script writes the variable into this file, which keeps the key off the command line.
+SGLANG_CONFIG_FILE = "/root/sglang-auth.yaml"
+
 CONTAINER_PORT = 8000
 
 # Plan quantization -> the name each server actually accepts. A plan quant absent from a
 # map gets no --quantization flag at all, which lets the server read the checkpoint's own
 # quantization config. vLLM validates this value against a fixed list and exits if it does
-# not match, so a plausible-looking name that is not on the list is a boot crash: there is
-# no bare "int8" method, only the per-channel weight-only spelling below.
+# not match, so a plausible-looking name that is not on the list is a boot crash. int8 is
+# absent on purpose: vLLM's only on-the-fly spelling, int8_per_channel_weight_only, leaves
+# linear layers unquantized, so a dense model loads at twice the size it was planned at.
 VLLM_QUANTIZATION = {
     "fp8": "fp8",
-    "int8": "int8_per_channel_weight_only",
     "awq-int4": "awq",
     "gptq-int4": "gptq",
 }
@@ -43,7 +50,7 @@ SGLANG_QUANTIZATION = {
 }
 
 ENTRYPOINT_NAME = {
-    "vllm": "vllm.entrypoints.openai.api_server",
+    "vllm": "vllm serve",
     "sglang": "sglang.launch_server",
     "llamacpp": "llama-server",
 }
@@ -72,7 +79,7 @@ FOREIGN_FLAGS = {
         _LLAMACPP_ONLY + ("--mem-fraction-static", "--context-length", "--model-path")
     ),
     "sglang": frozenset(
-        _LLAMACPP_ONLY + ("--gpu-memory-utilization", "--max-model-len")
+        _LLAMACPP_ONLY + ("--gpu-memory-utilization", "--max-model-len", "--rope-scaling")
     ),
     "llamacpp": frozenset((
         "--gpu-memory-utilization", "--max-model-len", "--tensor-parallel-size",
@@ -80,6 +87,15 @@ FOREIGN_FLAGS = {
         "--mem-fraction-static", "--context-length", "--model-path", "--tp",
         "--quantization",
     )),
+}
+
+# How each stack spells rope scaling, for the duplicate-emission check in validate_plan.
+# vLLM accepts both spellings on the releases that still have --rope-scaling, so both
+# have to be caught: passing one by hand next to the generated --hf-overrides hands the
+# server two rope configurations with no error and no way to tell which one won.
+_ROPE_FLAGS = {
+    "vllm": ("--hf-overrides", "--rope-scaling"),
+    "llamacpp": ("--rope-scaling", "--rope-scale"),
 }
 
 # Flags a server does accept, but which invalidate an assumption this builder made. The
@@ -91,7 +107,21 @@ INCOMPATIBLE_FLAGS = {
               "would make every slot {concurrency}x larger than the plan was sized for."
         for flag in ("-kvu", "--kv-unified")
     },
+    "sglang": {
+        "--config": "SGLang takes one --config file, and the launch command already uses it "
+                    "to turn authentication on. Pass the setting as its own flag instead."
+    },
 }
+
+
+def memory_fraction(stack):
+    """Share of the card the server will use for weights, KV cache and activations.
+
+    Read from the launch flag itself, so sizing cannot promise memory the server was told
+    not to touch.
+    """
+    tuning = TUNING_ARGS.get(stack, ())
+    return float(tuning[1]) if tuning else 1.0
 
 
 def image_for(stack):
@@ -120,22 +150,33 @@ def context_extension_args(plan, stack):
     verbatim to every stack, so a vLLM-only flag placed there boots llama-server into an
     unrecognised argument and a crash loop on a billing GPU.
 
-    vLLM and SGLang share the JSON --rope-scaling spelling. vLLM's --max-model-len and
-    SGLang's --context-length are already emitted with the extended context by
-    server_args, so neither is repeated here.
+    vLLM is given --hf-overrides rather than --rope-scaling, which later releases removed.
+    The override replaces the model's whole rope_parameters block, so rope_theta has to be
+    in it, and max_position_embeddings has to be raised with it because vLLM does not apply
+    a YaRN factor to that value when it checks --max-model-len.
+
+    llama.cpp needs --rope-scale as well as the method: without it nothing is scaled and
+    every slot is silently capped at the trained length. validate_plan refuses SGLang.
     """
     extension = plan.get("context_extension")
     if not extension:
         return []
     native = int(extension["native"])
+    # Rounded up: a factor rounded down derives a maximum just short of the requested
+    # context, which the server then refuses.
+    factor = math.ceil(float(extension["factor"]) * 10000) / 10000
     if stack == "llamacpp":
-        return ["--rope-scaling", "yarn", "--yarn-orig-ctx", str(native)]
-    payload = json.dumps({
-        "rope_type": "yarn",
-        "factor": round(float(extension["factor"]), 4),
-        "original_max_position_embeddings": native,
-    })
-    return ["--rope-scaling", payload]
+        return ["--rope-scaling", "yarn", "--rope-scale", str(factor),
+                "--yarn-orig-ctx", str(native)]
+    return ["--hf-overrides", json.dumps({
+        "max_position_embeddings": int(extension["requested"]),
+        "rope_parameters": {
+            "rope_type": "yarn",
+            "factor": factor,
+            "original_max_position_embeddings": native,
+            "rope_theta": extension["rope_theta"],
+        },
+    })]
 
 
 def validate_plan(plan):
@@ -151,6 +192,17 @@ def validate_plan(plan):
         )
     if "model" not in plan:
         raise ValueError("plan has no `model`: there is nothing to serve.")
+    if plan.get("launch_blocker"):
+        raise ValueError("this plan cannot be launched: {}".format(plan["launch_blocker"]))
+    extension = plan.get("context_extension")
+    if extension and stack == "sglang":
+        raise ValueError(
+            "context extension is not supported on sglang: it has no --rope-scaling "
+            "argument and would exit at boot. Re-run size_model.py with --stack vllm.")
+    if extension and stack == "vllm" and not extension.get("rope_theta"):
+        raise ValueError(
+            "plan context_extension has no rope_theta, and vLLM would load the model "
+            "without one. Re-run size_model.py to regenerate the plan.")
     foreign = FOREIGN_FLAGS.get(stack, frozenset())
     incompatible = INCOMPATIBLE_FLAGS.get(stack, {})
     concurrency = int(plan.get("requirements", {}).get("concurrency", 4))
@@ -166,21 +218,20 @@ def validate_plan(plan):
             )
         if flag in incompatible:
             raise ValueError(
-                "plan server_args contain {!r}, which conflicts with how this plan was "
-                "sized: {}".format(
+                "plan server_args contain {!r}, which conflicts with the generated launch "
+                "command: {}".format(
                     flag, incompatible[flag].format(concurrency=concurrency))
             )
-        if flag == "--rope-scaling" and plan.get("context_extension"):
-            # Not a foreign flag - vLLM, SGLang, and llama.cpp all accept some spelling of
-            # it. But this plan's context_extension block already emits one, and a second
-            # copy is passed to the server twice with no error and no way to tell which
-            # one won.
+        if (flag in _ROPE_FLAGS.get(stack, ("--rope-scaling",))
+                and plan.get("context_extension")):
+            # Not a foreign flag - vLLM and llama.cpp both accept some spelling of it. But
+            # this plan's context_extension block already emits one, and a second copy is
+            # passed to the server twice with no error and no way to tell which one won.
             raise ValueError(
-                "plan server_args contain '--rope-scaling', but this plan has a "
-                "context_extension block, so the launch command already emits rope "
-                "scaling for it. Remove the hand-written flag, or remove "
-                "context_extension from the plan and take full responsibility for the "
-                "scaling arguments."
+                "plan server_args contain {!r}, but this plan has a context_extension "
+                "block, so the launch command already emits rope scaling for it. Remove "
+                "the hand-written flag, or remove context_extension from the plan and "
+                "take full responsibility for the scaling arguments.".format(flag)
             )
     return plan
 
@@ -196,13 +247,17 @@ def server_args(plan):
     concurrency = str(int(requirements.get("concurrency", 4)))
     tp = str(int(plan.get("gpu", {}).get("tensor_parallel", 1)))
     quant = plan.get("quantization", "bf16")
+    # A pre-quantized checkpoint declares its own method, and both servers exit when
+    # --quantization names a different one, so it is left to speak for itself.
+    published_quantized = bool(plan.get("checkpoint_quant_method"))
     # The artifact that gets served. plan["geometry_model"] is where the sizing geometry
     # was read from, which for a GGUF deployment is a different repository entirely.
     model = plan["model"]
 
     if stack == "vllm":
         args = [
-            "--model", model,
+            # `vllm serve` takes the model as its positional argument.
+            model,
             "--served-model-name", model,
             "--host", "0.0.0.0",
             "--port", str(CONTAINER_PORT),
@@ -211,7 +266,7 @@ def server_args(plan):
             "--max-num-seqs", str(max(int(concurrency) * 2, 8)),
             "--enable-prefix-caching",
         ]
-        if quant in VLLM_QUANTIZATION:
+        if quant in VLLM_QUANTIZATION and not published_quantized:
             args += ["--quantization", VLLM_QUANTIZATION[quant]]
     elif stack == "sglang":
         args = [
@@ -223,7 +278,7 @@ def server_args(plan):
             # more "--tp..." option upstream would make it ambiguous and fail at boot.
             "--tensor-parallel-size", tp,
         ]
-        if quant in SGLANG_QUANTIZATION:
+        if quant in SGLANG_QUANTIZATION and not published_quantized:
             args += ["--quantization", SGLANG_QUANTIZATION[quant]]
     else:
         # llama.cpp's -c is the TOTAL KV context, split evenly across the -np slots:
@@ -278,15 +333,23 @@ def env_flags(plan, api_key, hf_token=None):
 def onstart_script(plan):
     stack = plan.get("stack", "vllm")
     args = " ".join(shlex.quote(arg) for arg in server_args(plan))
+    setup = []
     if stack == "vllm":
-        command = "python3 -m vllm.entrypoints.openai.api_server {}".format(args)
+        command = "vllm serve {}".format(args)
     elif stack == "sglang":
-        command = "python3 -m sglang.launch_server {}".format(args)
+        command = "python3 -m sglang.launch_server --config {} {}".format(
+            SGLANG_CONFIG_FILE, args)
+        # `:?` plus `set -e` stops the boot if the variable is missing: no server is
+        # better than an open one.
+        setup = ["(umask 077; printf 'api-key: \"%s\"\\n' "
+                 "\"${{{}:?no endpoint key}}\" > {})".format(
+                     API_KEY_ENV_VAR["sglang"], SGLANG_CONFIG_FILE)]
     else:
         command = "/app/llama-server {}".format(args)
     return "\n".join([
         "#!/bin/bash",
         "set -euo pipefail",
+    ] + setup + [
         # Piping to tee makes stdout a pipe, so libc switches from line buffering to
         # 4 KB block buffering and a fatal startup error sits invisible in the buffer
         # until the process exits. stdbuf restores line buffering - but it is
@@ -302,8 +365,10 @@ def onstart_script(plan):
     ])
 
 
-def create_body(plan, api_key, hf_token, disk_gb):
-    return {
+def create_body(plan, api_key, hf_token, disk_gb, bid_price=None):
+    """The create request. `bid_price` ($/hr) is what makes the rental interruptible:
+    without it vast.ai rents the offer on demand, whichever search found it."""
+    body = {
         "client_id": "me",
         "image": image_for(plan.get("stack", "vllm")),
         "disk": int(disk_gb),
@@ -311,11 +376,14 @@ def create_body(plan, api_key, hf_token, disk_gb):
         "env": env_flags(plan, api_key, hf_token),
         "onstart": onstart_script(plan),
     }
+    if bid_price is not None:
+        body["price"] = bid_price
+    return body
 
 
 def select_stack(workload):
     """Choose a serving stack from workload shape. See references/stack-selection.md."""
-    quant = workload.get("quantization", "bf16")
+    quant = workload.get("quantization") or "bf16"
     concurrency = int(workload.get("concurrency", 4))
     ratio = float(workload.get("prompt_completion_ratio", 3))
 

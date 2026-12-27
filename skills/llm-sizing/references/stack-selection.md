@@ -22,8 +22,9 @@ regardless of choice.
 
 - **Architecture support.** A brand-new model architecture usually lands in vLLM first. If
   vLLM does not support it, no amount of throughput analysis matters.
-- **Quantization format.** AWQ and GPTQ are best supported in vLLM. fp8 is supported in both
-  vLLM and SGLang on Ada/Hopper/Blackwell.
+- **Quantization format.** AWQ and GPTQ are best supported in vLLM, from a checkpoint already
+  in that format. fp8 is supported in both vLLM and SGLang on Ada/Hopper/Blackwell.
+- **Context extension.** vLLM and llama.cpp only. The script never picks SGLang for one.
 - **Startup time.** llama.cpp starts in seconds; vLLM and SGLang spend minutes on weight
   download and CUDA graph capture. For a short experiment on a small model, that matters.
 - **Memory ceiling.** vLLM's `--gpu-memory-utilization` is set to 0.90 (SGLang's equivalent is

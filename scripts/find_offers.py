@@ -35,8 +35,20 @@ def _rate(offer, field):
     return number if math.isfinite(number) else None
 
 
-def _compute_rate(offer):
+def _compute_rate(offer, plan=None):
+    """$/hr this plan would pay for the offer, or None when it cannot be quoted.
+
+    An interruptible rental is billed at the bid, not at dph_total, so its rate is
+    min_bid: the lowest bid that currently wins the machine.
+    """
+    if plan is not None and _is_interruptible(plan):
+        bid = registry._coerce_nonnegative_float(offer.get("min_bid"))
+        return bid or None
     return registry._coerce_nonnegative_float(offer.get("dph_total"))
+
+
+def _is_interruptible(plan):
+    return bool((plan.get("requirements") or {}).get("interruptible"))
 
 
 def _product(*values):
@@ -62,11 +74,15 @@ def rank(offers, plan):
     disk_gb = plan.get("disk_gb")
     ranked = []
     for offer in offers:
-        dph = _compute_rate(offer)
+        dph = _compute_rate(offer, plan)
         if dph is None:
             continue
         annotated = dict(offer)
         annotated["dph_total"] = dph
+        if _is_interruptible(plan):
+            # deploy.py sends this as the bid. Without one the create call rents the same
+            # machine on demand, at a rate nobody was shown.
+            annotated["bid_usd_hr"] = dph
         # Compute-only, and deliberately so: daily_usd and monthly_usd are RATES, and a
         # one-off download charge is not a rate. The all-in figures are separate fields.
         annotated["daily_usd"] = round(dph * HOURS_PER_DAY, 2)
@@ -134,12 +150,12 @@ def _drop_incapable_offers(offers, plan):
     return capable, dropped
 
 
-def _drop_unpriced_offers(offers):
+def _drop_unpriced_offers(offers, plan):
     """Post-filter offers whose compute price cannot be quoted safely."""
     priced = []
     dropped = 0
     for offer in offers:
-        if _compute_rate(offer) is None:
+        if _compute_rate(offer, plan) is None:
             dropped += 1
         else:
             priced.append(offer)
@@ -154,7 +170,7 @@ def search_with_relaxations(client, plan, limit=20, allow_relaxations=True):
     offers = client.search_offers(query, limit=limit)
     offers, dropped = _drop_incapable_offers(offers, plan)
     dropped_incapable += dropped
-    offers, dropped = _drop_unpriced_offers(offers)
+    offers, dropped = _drop_unpriced_offers(offers, plan)
     dropped_unpriced += dropped
     tried.append({"name": "strict", "count": len(offers)})
     if offers or not allow_relaxations:
@@ -169,7 +185,7 @@ def search_with_relaxations(client, plan, limit=20, allow_relaxations=True):
         offers = client.search_offers(relaxed_query, limit=limit)
         offers, dropped = _drop_incapable_offers(offers, option["plan"])
         dropped_incapable += dropped
-        offers, dropped = _drop_unpriced_offers(offers)
+        offers, dropped = _drop_unpriced_offers(offers, option["plan"])
         dropped_unpriced += dropped
         tried.append({"name": option["name"], "count": len(offers)})
         if offers:
@@ -204,7 +220,8 @@ def render(result, plan):
 
     if result.get("dropped_unpriced"):
         lines.append(
-            "{} offer(s) dropped: compute price unknown (missing or invalid dph_total).".format(
+            "{} offer(s) dropped: compute price unknown (missing or invalid dph_total, or min_bid "
+            "for an interruptible search).".format(
                 result["dropped_unpriced"]))
 
     if not result["offers"]:
@@ -220,6 +237,10 @@ def render(result, plan):
         return "\n".join(lines)
 
     lines.append("Ranked cheapest first ($/hr, live prices from vast.ai).")
+    if any(offer.get("bid_usd_hr") is not None for offer in result["offers"]):
+        lines.append("INTERRUPTIBLE: $/hr is each machine's current minimum bid. A higher "
+                     "bid or an on-demand renter stops the instance, and a stopped instance "
+                     "still bills for storage.")
     rows = []
     for offer in result["offers"][:10]:
         dph = _compute_rate(offer)
@@ -313,7 +334,9 @@ def main(argv=None):
         console.emit(json.dumps(result, indent=2, ensure_ascii=False))
     else:
         console.emit(render(result, plan))
-    console.emit("\nOffers written to: {}".format(offers_file))
+    # stdout stays parseable under --json.
+    console.emit("\nOffers written to: {}".format(offers_file),
+                 stream=sys.stderr if options.json else None)
     return 0 if result["offers"] else 1
 
 
