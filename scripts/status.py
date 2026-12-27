@@ -9,6 +9,7 @@ import datetime
 import json
 import sys
 import time
+from pathlib import Path
 
 import verify_endpoint
 from vastlib import api, console, registry
@@ -18,6 +19,7 @@ from vastlib.redaction import redact
 HOURS_PER_DAY = 24
 DAYS_PER_MONTH = 30
 LIVE_STATES = ("running", "loading", "creating", "starting")
+STOPPED_STATES = ("stopped", "stopping")
 INTEGRITY_DRIFT_KINDS = ("missing_locally", "unidentifiable_live")
 
 
@@ -116,7 +118,7 @@ def format_utc(epoch):
         return "unknown"
     if not epoch:
         return "never"
-    moment = datetime.datetime.utcfromtimestamp(epoch)
+    moment = datetime.datetime.fromtimestamp(epoch, datetime.timezone.utc)
     return moment.strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
@@ -279,8 +281,10 @@ def warnings_for(rows, now, budget_usd_hr=None, idle_seconds=None):
             if status not in ("gone", "evicted"):
                 continue
             if status == "evicted":
-                message = ("instance {} was evicted by vast.ai; its endpoint is gone and "
-                           "it is no longer billing. Nothing in this tool destroyed it."
+                message = ("instance {} was evicted by vast.ai; its endpoint is gone. "
+                           "Nothing in this tool destroyed it. Confirm in the vast.ai "
+                           "console that its storage is gone too: an outbid instance is "
+                           "stopped, not destroyed, and keeps billing for storage."
                            .format(row.get("instance_id")))
             else:
                 message = ("instance {} is no longer listed by vast.ai; its endpoint is "
@@ -293,6 +297,18 @@ def warnings_for(rows, now, budget_usd_hr=None, idle_seconds=None):
                 "message": message,
             })
             continue
+        if str(_status_for_billing(row) or "").strip().lower() in STOPPED_STATES:
+            warnings.append({
+                "instance_id": row.get("instance_id"),
+                "kind": "stopped",
+                "message": "instance {} is stopped, not destroyed: its storage keeps "
+                           "billing. {}Restart it in the vast.ai console, or destroy it. "
+                           "The spend shown here assumes the full hourly rate throughout."
+                           .format(row.get("instance_id"),
+                                   "It was rented as a bid, so it was probably outbid; "
+                                   "raising the bid resumes it. "
+                                   if row.get("bid_usd_hr") is not None else ""),
+            })
         dph = registry.hourly_rate_usd(row)
         if budget_usd_hr is not None and dph is not None and dph > float(budget_usd_hr):
             warnings.append({
@@ -367,6 +383,29 @@ def connect_one(client, instance_id, consumer=None, checker=None):
         "models": health.get("models", []),
         "detail": health.get("detail", ""),
     }
+
+
+def write_env_file(detail, target):
+    """Hand the endpoint key to the user as a private KEY=value file, never on screen.
+
+    Returns an error message, or None. An existing file is left alone: it may be a
+    project's own .env.
+    """
+    if not detail["row"].get("api_key"):
+        return "no endpoint key is recorded for this instance."
+    path = Path(target).expanduser()
+    lines = "VASTAI_ENDPOINT_API_KEY={}\nOPENAI_BASE_URL={}\nMODEL={}\n".format(
+        detail["row"].get("api_key"), detail["base_url"], detail["model"])
+    try:
+        # Private and empty before the key goes in.
+        path.touch(mode=0o600, exist_ok=False)
+        paths.harden(path)
+        path.write_text(lines, encoding="utf-8")
+    except FileExistsError:
+        return "{} already exists and was not touched. Name a new file.".format(path)
+    except OSError as exc:
+        return "could not write {}: {}".format(path, exc)
+    return None
 
 
 def render_list(result, rollup, warnings, now):
@@ -542,6 +581,27 @@ def _resolve_instance(options):
     return (positional if positional is not None else flag), None
 
 
+def _filter_logs(logs, pattern=None, tail=None):
+    """Narrow a container log to what the operator asked for.
+
+    Filtering happens BEFORE the tail: the interesting line in a crash loop is usually
+    buried under the server printing its whole --help, so tailing first would throw away
+    the very lines a pattern was meant to find.
+    """
+    lines = str(logs).splitlines()
+    if pattern:
+        needle = pattern.lower()
+        lines = [line for line in lines if needle in line.lower()]
+        if not lines:
+            return ("(no log line contains {!r}; re-run without --grep to see the "
+                    "whole log)".format(pattern))
+    if tail and tail > 0 and len(lines) > tail:
+        dropped = len(lines) - tail
+        lines = ["... {} earlier lines not shown (--tail {})".format(dropped, tail)] + \
+            lines[-tail:]
+    return "\n".join(lines)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Inspect and cost tracked deployments. Integrity warnings "
@@ -573,11 +633,23 @@ def main(argv=None):
     logs_parser = sub.add_parser("logs", help="container logs for one deployment")
     logs_parser.add_argument("instance", type=int, nargs="?", default=None)
     logs_parser.add_argument("--instance", dest="instance_flag", type=int, default=None)
+    logs_parser.add_argument(
+        "--tail", type=int, default=None, metavar="N",
+        help="print only the last N lines; a crash-loop log is mostly the server's "
+             "own --help output and the reason is at the end")
+    logs_parser.add_argument(
+        "--grep", default=None, metavar="PATTERN",
+        help="print only lines containing PATTERN (case-insensitive, plain substring). "
+             "Applied before --tail")
 
     connect_parser = sub.add_parser("connect", help="describe and check one endpoint")
     connect_parser.add_argument("instance", type=int, nargs="?", default=None)
     connect_parser.add_argument("--instance", dest="instance_flag", type=int, default=None)
     connect_parser.add_argument("--consumer", default=None)
+    connect_parser.add_argument(
+        "--write-env", default=None, metavar="FILE",
+        help="write the endpoint key, base URL and model to a new private KEY=value file; "
+             "the key is still never printed")
 
     options = parser.parse_args(argv)
 
@@ -686,9 +758,18 @@ def main(argv=None):
                                  *secrets_to_hide))
             console.emit(_redact("  health   : {}".format(detail["detail"]),
                                  *secrets_to_hide))
-            console.emit("  API key  : stored in the protected deployment registry")
-            console.emit("  Supply that stored key through your consumer's secret mechanism; "
-                         "it is never printed by this command.")
+            if options.write_env:
+                failure = write_env_file(detail, options.write_env)
+                if failure:
+                    console.error(_redact(failure, *secrets_to_hide))
+                    return 1
+                console.emit("  API key  : written to {} as VASTAI_ENDPOINT_API_KEY, with "
+                             "the base URL and model. Load it into your shell; do not "
+                             "commit it.".format(options.write_env))
+            else:
+                console.emit("  API key  : stored in the protected deployment registry; "
+                             "never printed. --write-env FILE saves it to a private file "
+                             "you can load.")
             return 1 if leftover_attempts else 0
 
         if options.command == "logs":
@@ -699,7 +780,10 @@ def main(argv=None):
                     key))
                 return 1
             logs = client.instance_logs(options.instance)
-            console.emit(_redact(logs, key, row.get("api_key")))
+            console.emit(_redact(
+                _filter_logs(logs, getattr(options, "grep", None),
+                             getattr(options, "tail", None)),
+                key, row.get("api_key")))
             return 1 if leftover_attempts else 0
     except (api.ApiError, registry.RegistryLockTimeoutError) as exc:
         if options.command in ("list", "cost"):

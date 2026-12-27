@@ -1,3 +1,5 @@
+import os
+
 import pytest
 
 import destroy
@@ -561,3 +563,43 @@ def test_format_money_reads_a_genuine_exact_zero_as_free():
 def test_format_money_ordinary_magnitude_is_unchanged():
     assert status._format_money(1.069, 2) == "$1.07"
     assert status._format_money(1.069, 3) == "$1.069"
+
+
+def test_a_stopped_instance_is_reported_as_still_billing_for_storage():
+    """An outbid interruptible instance is stopped, not destroyed."""
+    warnings = status.warnings_for([row(status="stopped", bid_usd_hr=0.2)], NOW)
+    assert [warning["kind"] for warning in warnings] == ["stopped"]
+    assert "storage" in warnings[0]["message"]
+    assert "outbid" in warnings[0]["message"]
+    assert "outbid" not in status.warnings_for([row(status="stopped")], NOW)[0]["message"]
+
+
+def _connect(monkeypatch, tmp_path, target):
+    registry.add(row())
+    monkeypatch.setattr(status.api, "load_api_key", lambda: "vast-key")
+    monkeypatch.setattr(status.api, "VastClient", lambda *a, **k: StubClient([live()]))
+    monkeypatch.setattr(status.verify_endpoint, "check_models",
+                        lambda *a, **k: {"ok": True, "models": ["m"], "detail": "serving: m"})
+    return status.main(["connect", "12345678", "--write-env", str(target)])
+
+
+def test_connect_hands_over_the_key_in_a_private_file_and_never_prints_it(
+        monkeypatch, tmp_path, capsys):
+    target = tmp_path / "endpoint.env"
+    assert _connect(monkeypatch, tmp_path, target) == 0
+    key = row()["api_key"]
+    text = target.read_text(encoding="utf-8")
+    assert "VASTAI_ENDPOINT_API_KEY={}\n".format(key) in text
+    assert "OPENAI_BASE_URL=http://1.2.3.4:41234/v1\n" in text
+    captured = capsys.readouterr()
+    assert key not in captured.out + captured.err
+    if os.name == "posix":
+        assert target.stat().st_mode & 0o777 == 0o600
+
+
+def test_connect_never_overwrites_an_existing_file(monkeypatch, tmp_path, capsys):
+    target = tmp_path / ".env"
+    target.write_text("MINE=1\n", encoding="utf-8")
+    assert _connect(monkeypatch, tmp_path, target) == 1
+    assert target.read_text(encoding="utf-8") == "MINE=1\n"
+    assert "already exists" in capsys.readouterr().err

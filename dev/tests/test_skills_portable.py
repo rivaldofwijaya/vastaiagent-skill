@@ -186,7 +186,9 @@ def test_connect_recipes_document_the_anthropic_api_caveat():
         encoding="utf-8")
     assert "Messages API" in text
     assert "LiteLLM" in text
-    assert "ANTHROPIC_BASE_URL alone will not work" in text
+    # All three servers answer it natively now; what still breaks is the slash in the name.
+    assert "/v1/messages" in text
+    assert "model name containing `/`" in text
 
 
 def test_troubleshooting_reference_covers_the_known_failures():
@@ -402,3 +404,30 @@ def test_sizing_skill_separates_catalog_candidates_from_live_prices():
     assert (
         "Never state a price or an availability figure that did not come from a live API response"
     ) in text
+
+
+def test_sizing_skill_does_not_send_a_consultation_through_preflight():
+    """preflight needs an account and registers an SSH key; sizing needs neither."""
+    text = read_text(SKILLS_DIR / "llm-sizing" / "SKILL.md")
+    assert "scripts/preflight.py" not in text
+
+
+def test_deploy_skill_asks_before_the_ssh_key_is_registered():
+    text = read_text(SKILLS_DIR / "vastai-deploy" / "SKILL.md")
+    step = text[text.index("## Step 1"):text.index("## Step 2")]
+    assert step.index("registers their SSH public key") < step.index("scripts/preflight.py")
+    assert "get a yes" in step
+
+
+def test_no_skill_says_an_outbid_instance_is_gone():
+    for path in skill_text_files():
+        assert "destroyed when outbid" not in read_text(path), path
+    text = read_text(SKILLS_DIR / "vastai-manage" / "SKILL.md")
+    assert "keeps billing for storage" in text
+
+
+def test_the_key_handoff_is_documented_and_the_registry_is_off_limits():
+    text = read_text(SKILLS_DIR / "vastai-manage" / "SKILL.md")
+    assert "--write-env" in text
+    assert "deployments.json" in text
+    assert "Never open, print or search that file" in text

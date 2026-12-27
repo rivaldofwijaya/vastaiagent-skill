@@ -1,8 +1,8 @@
 """Read real model geometry from the Hugging Face Hub.
 
 Sizing must never be based on model recall. Every number used by sizing.py comes
-from this module, which reads the repository's own config.json and, when present,
-sums the safetensors index for a true parameter count.
+from this module, which reads the repository's own config.json and takes the parameter
+count from the Hub's metadata, falling back to the safetensors index.
 """
 
 import json
@@ -23,6 +23,102 @@ DTYPE_BYTES = {
     "float8_e4m3fn": 1, "int8": 1,
 }
 
+# A pre-quantized checkpoint stores its weights in the quantization format, but
+# config.json keeps reporting `torch_dtype` as the COMPUTE dtype - an fp8 checkpoint
+# still says bfloat16. Dividing the safetensors index total_size by the compute width
+# therefore halves (fp8) or quarters (int4) the parameter count, and every VRAM number
+# downstream is derived from it: the error direction is UNDER-provisioning on a billing
+# GPU. The real storage width lives in `quantization_config`, which is what these read.
+# AWQ/GPTQ checkpoints keep embeddings and scales at full width, so the count comes out
+# slightly high - the safe direction, and the one this module already prefers elsewhere.
+QUANT_METHOD_BYTES = {
+    "fp8": 1.0, "fbgemm_fp8": 1.0, "modelopt": 1.0, "quark": 1.0,
+    "torchao": None, "awq": None, "gptq": None, "compressed-tensors": None,
+    "bitsandbytes": None,
+}
+_QUANT_BITS_KEYS = ("bits", "w_bit", "weight_bits", "num_bits")
+
+
+def _quant_bits(quantization_config):
+    """Weight bit-width declared directly on a quantization_config, or None."""
+    for key in _QUANT_BITS_KEYS:
+        value = quantization_config.get(key)
+        if isinstance(value, (int, float)) and value > 0:
+            return float(value)
+    return None
+
+
+def _compressed_tensors_bits(quantization_config):
+    """Smallest weight bit-width across a compressed-tensors config's groups, or None.
+
+    Smallest rather than largest: a lower bit-width yields a HIGHER parameter count for
+    the same file size, and over-counting only costs headroom while under-counting OOMs.
+    """
+    groups = quantization_config.get("config_groups")
+    if not isinstance(groups, dict):
+        return None
+    widths = []
+    for group in groups.values():
+        weights = group.get("weights") if isinstance(group, dict) else None
+        if isinstance(weights, dict):
+            bits = _quant_bits(weights)
+            if bits:
+                widths.append(bits)
+    return min(widths) if widths else None
+
+
+def storage_bytes_per_param(quantization_config):
+    """Bytes per stored weight for a pre-quantized checkpoint.
+
+    None means "this checkpoint is quantized but the format could not be read", which is
+    deliberately different from an unquantized checkpoint: the caller must not fall back
+    to the compute dtype, because that is the miscount this function exists to prevent.
+    """
+    if not isinstance(quantization_config, dict):
+        return None
+    method = str(quantization_config.get("quant_method") or "").strip().lower()
+    known = QUANT_METHOD_BYTES.get(method)
+    if known:
+        return known
+    if method == "compressed-tensors":
+        bits = _compressed_tensors_bits(quantization_config)
+        return bits / 8.0 if bits else None
+    if method == "bitsandbytes":
+        if quantization_config.get("load_in_4bit"):
+            return 0.5
+        if quantization_config.get("load_in_8bit"):
+            return 1.0
+        return None
+    bits = _quant_bits(quantization_config)
+    if bits:
+        return bits / 8.0
+    return None
+
+
+def native_quant(quantization_config):
+    """The plan quantization a pre-quantized checkpoint already is, or None.
+
+    None covers both "not quantized" and "quantized in a format this bundle has no name
+    for" (gpt-oss ships mxfp4); ModelGeometry.quant_method tells those two apart.
+    """
+    if not isinstance(quantization_config, dict):
+        return None
+    method = str(quantization_config.get("quant_method") or "").strip().lower()
+    if method in ("fp8", "fbgemm_fp8"):
+        return "fp8"
+    if method in ("awq", "gptq"):
+        return "{}-int4".format(method) if _quant_bits(quantization_config) == 4 else None
+    if method == "compressed-tensors":
+        groups = quantization_config.get("config_groups")
+        weights = [group.get("weights") for group in groups.values()
+                   if isinstance(group, dict)] if isinstance(groups, dict) else []
+        weights = [entry for entry in weights if isinstance(entry, dict)]
+        if weights and all(_quant_bits(entry) == 8 for entry in weights):
+            kinds = {str(entry.get("type") or "").lower() for entry in weights}
+            return {"float": "fp8", "int": "int8"}.get(kinds.pop()) if len(kinds) == 1 else None
+    return None
+
+
 # Hybrid architectures declare a per-layer `layer_types` list in config.json. Layers of
 # these types keep a fixed-size recurrent state instead of a KV cache that grows with
 # context, so they must not be counted in the KV formula. Matching is exact (plus the two
@@ -35,6 +131,10 @@ NON_CACHING_LAYER_TYPES = frozenset({
     "gated_deltanet", "gdn",
 })
 NON_CACHING_LAYER_PREFIXES = ("mamba", "rwkv")
+
+# Any of these above 1 means mixture-of-experts. The geometry estimate counts one dense MLP
+# per layer, so it reported gpt-oss-120b as 3B parameters and planned it onto one 24 GiB card.
+MOE_CONFIG_KEYS = ("num_local_experts", "num_experts", "n_routed_experts", "moe_num_experts")
 
 
 class ModelInfoError(Exception):
@@ -77,10 +177,30 @@ class ModelGeometry:
     geometry_repo_id: str = ""
     gguf_files: tuple = ()
     mmproj_files: tuple = ()
+    # Total weight bytes on disk, from the Hub's file sizes or else the safetensors index.
+    # This is a MEASURED size, unlike params x bytes-per-param, so it is what the download
+    # estimate should use. None means neither was available.
+    checkpoint_bytes: object = None
+    checkpoint_bytes_source: str = "hf index total_size"
+    # quantization_config's quant_method, and the plan quantization it corresponds to. A
+    # pre-quantized checkpoint is served as published, whatever --quant says.
+    quant_method: str = ""
+    native_quant: object = None
+    # "gguf", "safetensors", "mixed", or "" when the file list was never read.
+    weight_format: str = ""
+    # Whether an anonymous reader is refused the files. None means it was not determined.
+    gated: object = None
+    # Base RoPE frequency, needed to emit a YaRN override. None means the config has no
+    # single flat value (nested text_config, per-layer-type RoPE), so none can be written.
+    rope_theta: object = None
+    # Measured bytes of the exact weights the server will load, when they are known;
+    # sizing falls back to params x bytes-per-param otherwise. Set by size_model.
+    weight_bytes: object = None
+    weight_bytes_source: str = ""
     # (filename, size_bytes) pairs from the repository's blob listing, sorted by name.
     # A tuple rather than a dict because a dataclass cannot take a mutable default, and
-    # because it matches gguf_files/mmproj_files above. Empty means "not looked up" -
-    # a repository with a config.json never needs a blob listing.
+    # because it matches gguf_files/mmproj_files above. Empty means "not a GGUF
+    # repository, or not looked up".
     file_sizes: tuple = ()
 
     def file_size(self, name):
@@ -95,7 +215,7 @@ class ModelGeometry:
         return None
 
     def param_source_is_index(self):
-        return self.param_count_source == "safetensors_index"
+        return self.param_count_source.startswith("safetensors_index")
 
     def geometry_is_borrowed(self):
         return bool(self.geometry_repo_id) and self.geometry_repo_id != self.repo_id
@@ -154,8 +274,28 @@ def count_cache_layers(config, num_layers):
     return num_layers, "all_layers"
 
 
-def parse_config(repo_id, config, index):
-    """Pure: turn a raw config.json (+ optional safetensors index) into ModelGeometry."""
+def _flat_rope_theta(config):
+    """rope_theta when the config has one flat value for the whole model, else None."""
+    if isinstance(config.get("text_config"), dict):
+        return None
+    parameters = config.get("rope_parameters")
+    if isinstance(parameters, dict) and any(
+            isinstance(value, dict) for value in parameters.values()):
+        return None
+    theta = (parameters or {}).get("rope_theta") or config.get("rope_theta")
+    # 10000 is what transformers itself assumes when a config names no value.
+    return float(theta) if theta else 10000.0
+
+
+def parse_config(repo_id, config, index, info=None):
+    """Pure: turn a raw config.json into ModelGeometry.
+
+    `index` is the optional safetensors index and `info` the optional fetch_repo_info
+    result. The Hub's own parameter count and file sizes win over the index: DeepSeek-V3's
+    index declares twice the size of the files it describes.
+    """
+    info = info or {}
+    rope_theta = _flat_rope_theta(config)
     architectures = config.get("architectures") or []
     architecture = architectures[0] if architectures else "unknown"
 
@@ -174,15 +314,49 @@ def parse_config(repo_id, config, index):
     torch_dtype = str(config.get("torch_dtype") or "bfloat16")
     intermediate = int(config.get("intermediate_size") or 4 * hidden_size)
 
+    quantization_config = config.get("quantization_config")
+    checkpoint_bytes = None
+    checkpoint_bytes_source = "hf index total_size"
     param_count = None
     source = "geometry_estimate"
     if index:
         total_size = (index.get("metadata") or {}).get("total_size")
         if total_size:
-            bytes_per_param = DTYPE_BYTES.get(torch_dtype, 2)
-            param_count = int(total_size) // bytes_per_param
-            source = "safetensors_index"
+            checkpoint_bytes = int(total_size)
+            quant_bytes = storage_bytes_per_param(quantization_config)
+            if quant_bytes:
+                param_count = int(checkpoint_bytes / quant_bytes)
+                source = "safetensors_index ({} storage, {} bytes/param)".format(
+                    quantization_config.get("quant_method"), quant_bytes)
+            elif quantization_config:
+                # Quantized, but in a format this module cannot measure. Reading the
+                # index anyway would report the compute-dtype miscount as a measured
+                # fact; the architecture estimate below is at least honest about what
+                # it is.
+                source = "geometry_estimate (unreadable quantization_config)"
+            else:
+                bytes_per_param = DTYPE_BYTES.get(torch_dtype, 2)
+                param_count = checkpoint_bytes // bytes_per_param
+                source = "safetensors_index"
+    if info.get("safetensors_bytes"):
+        checkpoint_bytes = info["safetensors_bytes"]
+        checkpoint_bytes_source = "hf safetensors file sizes"
+    if info.get("safetensors_params"):
+        param_count = info["safetensors_params"]
+        source = "safetensors metadata (Hugging Face API)"
+    elif info.get("gguf_params"):
+        param_count = info["gguf_params"]
+        source = "gguf metadata (Hugging Face API)"
     if param_count is None:
+        experts = [key for key in MOE_CONFIG_KEYS
+                   if isinstance(config.get(key), int) and config[key] > 1]
+        if experts:
+            raise UnsupportedArchitecture(
+                "{}: this is a mixture-of-experts model ({}={}) and its parameter count "
+                "could not be read from the repository. The geometry estimate only "
+                "describes dense models and would under-size it many times over; do not "
+                "guess a value.".format(repo_id, experts[0], config[experts[0]])
+            )
         param_count = _estimate_params(
             num_layers, hidden_size, intermediate, vocab, kv_heads, heads, head_dim
         )
@@ -201,6 +375,14 @@ def parse_config(repo_id, config, index):
         max_position_embeddings=max_positions,
         param_count=param_count,
         param_count_source=source,
+        checkpoint_bytes=checkpoint_bytes,
+        checkpoint_bytes_source=checkpoint_bytes_source,
+        quant_method=str((quantization_config or {}).get("quant_method") or "unnamed")
+        if isinstance(quantization_config, dict) and quantization_config else "",
+        native_quant=native_quant(quantization_config),
+        weight_format=info.get("weight_format", ""),
+        gated=info.get("gated"),
+        rope_theta=rope_theta,
         torch_dtype=torch_dtype,
         num_cache_layers=cache_layers,
         cache_layers_source=cache_layers_source,
@@ -263,11 +445,38 @@ def _blob_size(sibling):
     return None
 
 
-def fetch_repo_info(repo_id, token=None, opener=None):
-    """Repository metadata: the file list, split into GGUF weights and mmproj projectors.
+def _positive_int(value):
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if value > 0 else None
 
-    Used only for repositories that carry no config.json. `base_model` comes from the
-    model card, which is how a GGUF conversion names the repository it was built from.
+
+def _refuses_anonymous(info):
+    """What a container with no HF_TOKEN would meet. `gated` is False, "auto" or "manual";
+    the metadata itself answers 200 to anyone, so the status code says nothing."""
+    return bool(info.get("gated") or info.get("private"))
+
+
+def _weight_format(names, gguf_weights):
+    """Which kind of weights the repository holds: "gguf", "safetensors", "mixed" or "".
+
+    Decided from the files, never from whether config.json exists: many GGUF conversions
+    ship one, and serving those with vLLM is a boot failure on a billing GPU.
+    """
+    framework = any(
+        name.lower().endswith(".safetensors")
+        or (name.rsplit("/", 1)[-1].startswith("pytorch_model") and name.endswith(".bin"))
+        for name in names)
+    if gguf_weights:
+        return "mixed" if framework else "gguf"
+    return "safetensors" if framework else ""
+
+
+def fetch_repo_info(repo_id, token=None, opener=None):
+    """Repository metadata: files and sizes, parameter count, gating, and base model.
+
+    `base_model` comes from the model card, which is how a GGUF conversion names the
+    repository it was built from.
     """
     opener = opener or _default_opener()
     quoted = urllib.parse.quote(repo_id, safe="/")
@@ -302,14 +511,39 @@ def fetch_repo_info(repo_id, token=None, opener=None):
         base_model = base_model[0] if base_model else None
     if not isinstance(base_model, str):
         base_model = None
+    safetensors = info.get("safetensors")
+    safetensors = safetensors if isinstance(safetensors, dict) else {}
+    gguf_metadata = info.get("gguf")
+    gguf_metadata = gguf_metadata if isinstance(gguf_metadata, dict) else {}
     return {
         "repo_id": repo_id,
         "files": tuple(names),
+        "weight_format": _weight_format(names, weights),
+        "safetensors_params": _positive_int(safetensors.get("total")),
+        "safetensors_bytes": _positive_int(safetensors.get("totalFileSize")),
+        "gguf_params": _positive_int(gguf_metadata.get("total")),
+        "gated": _refuses_anonymous(info),
         "gguf_files": tuple(sorted(weights)),
         "mmproj_files": tuple(sorted(mmproj)),
         "base_model": base_model.strip() if base_model and base_model.strip() else None,
         "file_sizes": file_sizes,
     }
+
+
+def whoami(token, opener=None):
+    """Validate an HF token. Returns the account name, or None when the token is bad.
+
+    A token that has been revoked or mistyped is indistinguishable from no token at all
+    until a gated download 401s inside the container - which happens after the inbound
+    transfer has been billed in full.
+    """
+    opener = opener or _default_opener()
+    try:
+        info = _fetch_json(
+            opener, "{}/api/whoami-v2".format(HF_BASE), token, required=True)
+    except GatedModelError:
+        return None
+    return (info or {}).get("name") or (info or {}).get("email") or "(unnamed account)"
 
 
 def probe_serving_repo(repo_id, token=None, opener=None):
@@ -331,15 +565,16 @@ def probe_serving_repo(repo_id, token=None, opener=None):
         "has_config": config is not None,
         "gguf_files": info["gguf_files"],
         "mmproj_files": info["mmproj_files"],
-        # A GGUF distribution: .gguf files and no config.json for a framework to read.
-        "is_gguf": bool(info["gguf_files"]) and config is None,
+        "file_sizes": info["file_sizes"],
+        "gated": info["gated"],
+        "is_gguf": info["weight_format"] == "gguf",
     }
 
 
 def _geometry_from_gguf_repo(repo_id, config_url, token, opener):
     """Size a GGUF-only repository against the base repository its card names.
 
-    A GGUF conversion ships no config.json, so its geometry cannot be read directly. The
+    Used when a GGUF conversion ships no config.json, or a stub without the geometry. The
     base repository has the geometry but none of the files that will actually be served,
     so the two are recorded separately rather than conflated.
     """
@@ -360,7 +595,7 @@ def _geometry_from_gguf_repo(repo_id, config_url, token, opener):
     base_model = info["base_model"]
     if not base_model:
         raise UnsupportedArchitecture(
-            "{} is a GGUF-only repository: it has no config.json, and its model card names "
+            "{} is a GGUF-only repository: it has no usable config.json, and its model card names "
             "no `base_model` to read geometry from. Size against the base repository "
             "explicitly: --model <base-repo> --serve-model {}. Do not guess a "
             "geometry.".format(repo_id, repo_id)
@@ -385,14 +620,27 @@ def _geometry_from_gguf_repo(repo_id, config_url, token, opener):
         base_geometry,
         repo_id=repo_id,
         geometry_repo_id=base_model,
-        gguf_files=info["gguf_files"],
-        mmproj_files=info["mmproj_files"],
-        file_sizes=tuple(sorted(info["file_sizes"].items())),
+        **_gguf_fields(info)
     )
 
 
+def _gguf_fields(info):
+    """What a GGUF repository serves. The base checkpoint's size and quantization are
+    cleared: they describe files this deployment never downloads."""
+    return {
+        "weight_format": "gguf",
+        "gated": info["gated"],
+        "gguf_files": info["gguf_files"],
+        "mmproj_files": info["mmproj_files"],
+        "file_sizes": tuple(sorted(info["file_sizes"].items())),
+        "checkpoint_bytes": None,
+        "quant_method": "",
+        "native_quant": None,
+    }
+
+
 def fetch_geometry(repo_id, token=None, opener=None, follow_gguf_base=True):
-    """Fetch config.json (+ safetensors index if present) and parse it."""
+    """Fetch config.json, the repository metadata, and the safetensors index if present."""
     opener = opener or _default_opener()
     quoted = urllib.parse.quote(repo_id, safe="/")
     config_url = "{}/{}/resolve/main/config.json".format(HF_BASE, quoted)
@@ -402,5 +650,22 @@ def fetch_geometry(repo_id, token=None, opener=None, follow_gguf_base=True):
         # No config.json. The one repository shape where that is recoverable rather than a
         # typo is a GGUF conversion, whose card names the repository to size against.
         return _geometry_from_gguf_repo(repo_id, config_url, token, opener)
+    try:
+        info = fetch_repo_info(repo_id, token=token, opener=opener)
+    except RepoNotFoundError:
+        info = None
+    if info and info["weight_format"] == "gguf":
+        try:
+            return replace(parse_config(repo_id, config, None, info), **_gguf_fields(info))
+        except UnsupportedArchitecture:
+            if not follow_gguf_base:
+                raise
+            return _geometry_from_gguf_repo(repo_id, config_url, token, opener)
     index = _fetch_json(opener, index_url, token, required=False)
-    return parse_config(repo_id, config, index)
+    geometry = parse_config(repo_id, config, index, info)
+    if info and info["weight_format"] == "mixed":
+        # Safetensors are what gets served by default, but --hf-file may name a .gguf.
+        geometry = replace(
+            geometry, gguf_files=info["gguf_files"], mmproj_files=info["mmproj_files"],
+            file_sizes=tuple(sorted(info["file_sizes"].items())))
+    return geometry

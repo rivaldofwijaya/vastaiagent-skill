@@ -82,14 +82,20 @@ and monthly spend, accrued spend, and each deployment's billing basis.
 <PY> <BUNDLE>/scripts/status.py logs <instance-id>
 ```
 
+A crash-looping server prints its whole `--help` before it dies, which is tens of kilobytes
+of output with the one useful line at the end. `--tail <n>` prints only the last n lines and
+`--grep <pattern>` keeps only matching lines (plain substring, case-insensitive, applied
+before the tail). When you are diagnosing an unexpected failure, read the untrimmed log at
+least once: a keyword filter only shows the failures you already predicted.
+
 **Check and describe one endpoint:**
 
 ```
 <PY> <BUNDLE>/scripts/status.py connect <instance-id> --consumer <name>
 ```
 
-`--consumer` is optional. The command checks `/v1/models`, prints the base URL and served
-model, and says that the API key remains in the protected registry; it never prints the key.
+`--consumer` is optional. The command checks `/v1/models` and prints the base URL and served
+model. It never prints the API key; add `--write-env <file>` to hand it over (see Connecting).
 
 **Re-verify an endpoint is still serving:**
 
@@ -106,7 +112,7 @@ sizing estimates.
 - The registry is reconciled against the live API. Drift is reported, never silently swallowed.
   A live instance missing locally is `missing_locally` and is not adopted automatically;
   `unidentifiable_live` means the live response could not be matched to a registry row. Drift
-  can also show an instance evicted, stopped, or destroyed outside this tool; say that plainly.
+  can also show an instance stopped or destroyed outside this tool; say that plainly.
 - A row missing `dph_total` or `created_at` renders the affected cost as `unknown`, never
   `$0.00`, and emits a warning naming the missing or non-numeric field. Do not turn an unknown
   cost into a price claim.
@@ -147,9 +153,10 @@ The deliberate duplicate-label override is:
 - **Warnings only.** Budget and idle conditions are reported to the user. This bundle never
   destroys an instance on its own — a heuristic teardown eventually kills something the user
   cared about.
-- Interruptible (bid) pricing is cheaper and can be evicted at any time with no warning and no
-  recovery. Offer it for experiments, state the risk plainly, and keep on-demand as the
-  default.
+- Interruptible (bid) pricing is cheaper and can be stopped at any time by a higher bid. The
+  endpoint goes down but the disk survives and **keeps billing for storage**; raising the bid
+  in the vast.ai console resumes it, destroying it ends the charge. Offer it for experiments,
+  state the risk plainly, and keep on-demand as the default.
 
 ## Destroy
 
@@ -187,10 +194,19 @@ not treat a stopped machine as safe to forget.
 
 When the user asks how to point a tool at their endpoint, use
 `references/connect-recipes.md` and give the recipe in the shell dialect for their platform.
-The deploy report and `status.py connect <instance-id>` provide the base URL and model; the
-generated endpoint API key remains in the protected deployment registry and is never printed
-by these commands. Every deployment is plain HTTP over a mapped public port — say so, and
-offer the `ssh -L` tunnel when confidentiality matters.
+The deploy report and `status.py connect <instance-id>` provide the base URL and model.
+
+The generated API key lives in `deployments.json` in the state directory (`~/.vastai-llm/`, or
+`$VASTAI_LLM_HOME`). **Never open, print or search that file**: it holds every endpoint's key.
+To give the user theirs, write it to a new private file, then tell them to load it in their own
+shell as the recipes show. Do not read that file either:
+
+```
+<PY> <BUNDLE>/scripts/status.py connect <instance-id> --write-env <file>
+```
+
+It refuses to overwrite an existing file. Every deployment is plain HTTP over a mapped public
+port — say so, and offer the `ssh -L` tunnel when confidentiality matters.
 
 ## Grounding rules
 

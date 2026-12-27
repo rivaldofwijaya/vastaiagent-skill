@@ -4,7 +4,9 @@ Slow-moving hardware facts. **No prices appear in this file by design**: prices 
 live offer search, because they change weekly and a stale number in a reference file is worse
 than no number.
 
-VRAM is GiB (2^30). Bandwidth is the vendor's theoretical peak; real sustained bandwidth is
+VRAM is the nominal GiB (2^30). vast.ai reports a little less for most cards (24564 MiB for an
+RTX 4090, 81559 for an H100 SXM), and the script sizes and searches against the reported figure.
+Bandwidth is the vendor's theoretical peak; real sustained bandwidth is
 roughly 80-90% of it, which is already folded into the throughput efficiency factor.
 
 | Key | Card | VRAM (GiB) | Bandwidth (GB/s) | fp8 | Arch | Notes |

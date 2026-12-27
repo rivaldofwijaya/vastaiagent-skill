@@ -15,6 +15,7 @@ These are the arguments assembled by `scripts/vastlib/stacks.py` for a llama.cpp
 | `--hf-file <name>` | emitted only when the plan sets `hf_file` |
 | `--mmproj-url <url>` | emitted only when the plan sets `mmproj_file` |
 | `--no-mmproj` | emitted only when the plan sets `no_mmproj`; wins over `mmproj_file` |
+| `--rope-scaling yarn --rope-scale <factor> --yarn-orig-ctx <n>` | emitted only for a `context_extension` plan. Without the scale, llama.cpp caps every slot at the trained length |
 
 ## `-c` is total, not per slot
 
@@ -43,15 +44,16 @@ repository ships more than one, set the plan's `mmproj_file` (`size_model.py --m
 <name>`) and the builder names it by URL through `--mmproj-url`. Without that, llama.cpp's
 automatic pick chooses for you.
 
-## GGUF repositories have no geometry
+## GGUF repositories often have no geometry
 
-A GGUF conversion carries no `config.json`, so it cannot be sized. `size_model.py` reads the
-`base_model` its model card names, sizes against that repository, and records the two roles
-separately in the plan: `geometry_model` is what was measured, `model` is what gets served.
-Only `model` reaches `-hf`. If the card names no base model, size against the base repository
+Many GGUF conversions carry no `config.json`, or a stub. `size_model.py` then reads the
+`base_model` the model card names, sizes against that repository, and records the two roles
+separately in the plan: `geometry_model` is what was measured, `model` is what gets served. Only
+`model` reaches `-hf`. If the card names no base model, size against the base repository
 explicitly with `--model <base-repo> --serve-model <gguf-repo>` — the sizing report then warns
-that every number in it was measured from a different repository than the one being launched,
-because `--serve-model` is taken on trust and never fetched.
+that its architecture figures come from a different repository than the one being launched.
+The served repository is checked to exist and to suit the stack; whether it is really a
+conversion of the same model is not.
 
 Because only llama.cpp can load GGUF, sizing forces `--stack llamacpp` for a GGUF plan, and
 refuses outright if `--stack vllm` or `--stack sglang` was asked for explicitly.

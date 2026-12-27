@@ -294,7 +294,7 @@ def test_hybrid_model_fits_a_smaller_gpu_class_than_the_all_layers_formula():
     """The expensive failure: overcounting layers steers the user to a bigger card."""
     info = hybrid_64_layer()
     breakdown = sizing.total_required_bytes(info, "int8", 262144, 4, "vllm")
-    naive_kv = 2 * 64 * 4 * 128 * 1.0 * 262144 * 4
+    naive_kv = 2 * 64 * 4 * 128 * 2.0 * 262144 * 4
     assert breakdown["kv_cache"] < naive_kv / 3
     assert breakdown["total"] < naive_kv
 
@@ -546,3 +546,37 @@ def test_an_unrecognised_name_is_not_annotated():
     """Same posture as gpu_supports_quant: the unclassifiable is not silently labelled."""
     assert sizing.is_legacy_arch("SuperGPU 9000") is False
     assert sizing.is_legacy_arch(None) is False
+
+
+@pytest.mark.parametrize("quant", sorted(sizing.BYTES_PER_PARAM))
+def test_quantizing_the_weights_does_not_shrink_the_kv_cache(quant):
+    """No launch command sets a KV dtype, so every server keeps it at 16 bits."""
+    info = llama_8b()
+    breakdown = sizing.total_required_bytes(info, quant, 32768, 8, "vllm")
+    assert breakdown["kv_cache"] == sizing.kv_cache_bytes(info, 32768, 8)
+
+
+@pytest.mark.parametrize("key", sorted(sizing.GPU_CATALOG))
+def test_every_catalog_card_passes_the_search_made_for_it(key):
+    """A floor at the nominal size excluded every fp8-capable card in the catalog."""
+    from vastlib import api
+
+    gpu = sizing.GPU_CATALOG[key]
+    chosen = {"gpu_key": key, "num_gpus": 1, "vram_bytes_total": gpu.vram_bytes}
+    floor = sizing.min_vram_gib([chosen], chosen)
+    query = api.build_offer_query({"gpu": {"min_vram_gb": floor, "tensor_parallel": 1}})
+    assert query["gpu_ram"]["gte"] <= gpu.reported_mib
+    assert query["gpu_ram"]["gte"] > gpu.reported_mib - 2
+
+
+def test_a_configuration_must_fit_the_servers_share_of_the_card():
+    from vastlib import stacks
+
+    info = llama_8b()
+    for stack in stacks.STACKS:
+        for config in sizing.viable_configs(info, "bf16", 32768, 8, stack):
+            gpu = sizing.GPU_CATALOG[config["gpu_key"]]
+            assert config["required_bytes"] <= (
+                gpu.reported_bytes * config["num_gpus"] * stacks.memory_fraction(stack))
+    assert stacks.memory_fraction("vllm") == 0.90
+    assert stacks.memory_fraction("llamacpp") == 1.0

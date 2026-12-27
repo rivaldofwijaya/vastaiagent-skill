@@ -48,7 +48,8 @@ Check that everything is in place:
 python3 scripts/preflight.py
 ```
 
-Use whatever the Python 3.9+ command is called on your platform if it is not `python3`.
+This also registers the first SSH public key in `~/.ssh` with your vast.ai account if it is not
+there yet. Use whatever the Python 3.9+ command is called on your platform if it is not `python3`.
 
 ## Install matrix
 
@@ -82,7 +83,7 @@ but the environment variable is unambiguous and survives any repackaging.
 
 ### Sizing
 
-Reads the model's real `config.json` and, when it exists, its safetensors index from Hugging
+Reads the model's real `config.json`, published parameter count, and file sizes from Hugging
 Face. It computes weight, KV cache, and overhead memory using `num_key_value_heads`, so
 grouped-query-attention models are not overestimated by 4 to 8 times. It filters GPUs by
 tensor-parallel divisibility and gives you up to three options: cheapest, best value, and one
@@ -171,19 +172,23 @@ fails with remediation instead of downgrading the connection.
 
 The vast.ai account API key is sent in the REST `Authorization` header. The generated endpoint
 API key reaches the container through its stack-specific environment variable (`VLLM_API_KEY`,
-`SGLANG_API_KEY`, or `LLAMA_API_KEY`), never on the server command line. Both the endpoint
+`SGLANG_API_KEY`, or `LLAMA_API_KEY`), never on the server command line. SGLang does not read
+its variable, so the startup script moves the key into a private config file for it.
+Verification sends a wrong key as well and fails if the endpoint answers it. Both the endpoint
 bearer token and the vast.ai API key are redacted from CLI output and JSON, and the endpoint
-bearer key is not printed by reports or management commands.
+bearer key is not printed by reports or management commands; `status.py connect <id> --write-env
+<file>` saves it to a new private file for you to load.
 
 Deployed endpoints are exposed on vast.ai's mapped public port, which is plain HTTP. The
 generated API key controls access, but traffic is unencrypted and the port is reachable from
 the internet unless you tunnel it. For confidentiality, use the tunnel:
 
 ```
-ssh -N -L 8000:localhost:8000 -p <ssh-port> root@<ip>
+ssh -N -L 8000:localhost:8000 -p <ssh-port> root@<ssh-host>
 ```
 
-Then use `http://localhost:8000/v1` as your base URL. This bundle does not provision TLS.
+The deployment report prints this command filled in; the host is vast.ai's proxy, not the
+instance's public IP. Then use `http://localhost:8000/v1` as your base URL. This bundle does not provision TLS.
 
 ## Money and lifecycle
 
@@ -207,6 +212,9 @@ an unidentifiable live instance, or leftover deployment breadcrumbs. Budget and 
 are informational.
 
 A stopped instance is not a destroyed instance. It still exists and may still cost you money.
+That includes an interruptible instance that was outbid: it is stopped, and its storage keeps
+billing. `deploy.py` bids the offer's minimum on an interruptible plan unless you pass
+`--bid-price`.
 
 ## Not in scope
 

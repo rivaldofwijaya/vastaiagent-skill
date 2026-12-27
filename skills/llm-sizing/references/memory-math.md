@@ -14,14 +14,18 @@ weights_bytes = param_count * bytes_per_param(quant)
 |---|---|---|
 | fp32 | 4.0 | rarely used for serving |
 | bf16 / fp16 | 2.0 | default; the dtype most checkpoints ship in |
-| fp8 | 1.0 | needs Ada/Hopper/Blackwell; near-bf16 quality |
-| int8 | 1.0 | wider hardware support than fp8 |
-| awq-int4 / gptq-int4 | 0.5 | measurable quality loss; big savings |
-| gguf-q4_k_m | ~0.55 | llama.cpp format; includes per-block scales |
+| fp8 | 1.0 | needs Ada/Hopper/Blackwell; near-bf16 quality; the one format vLLM and SGLang apply while loading |
+| int8 | 1.0 | only as an already-int8 checkpoint |
+| awq-int4 / gptq-int4 | 0.5 | only as an already-quantized checkpoint; measurable quality loss, big savings |
+| gguf-q4_k_m | ~0.62 | llama.cpp format; includes per-block scales |
 
-`param_count` comes from the repository's `model.safetensors.index.json` (`metadata.total_size`
-divided by the stored dtype width) when present, and from a geometry estimate otherwise. The
-script reports which source it used — a geometry estimate is within roughly 10%.
+When the exact weights are known, their published size replaces this formula: the named GGUF
+file (all shards), or the files of a checkpoint that is already quantized.
+
+`param_count` comes from the Hugging Face metadata, then from `model.safetensors.index.json`
+(`metadata.total_size` divided by the stored dtype width), then from a geometry estimate. The
+script reports which source it used. The estimate is within roughly 10% for a dense model and
+meaningless for a mixture of experts, which is refused instead.
 
 ## KV cache
 
@@ -34,6 +38,10 @@ The leading 2 is K and V. **`n_kv_heads` is `num_key_value_heads`, not
 Llama-3.1-8B has 32 query heads and 8 KV heads, so the cache is 4x smaller than the naive
 formula; Llama-3.1-70B is 64:8, so 8x smaller. Using the wrong head count routinely turns
 "fits on one 24 GiB card" into "needs four".
+
+`dtype_bytes` is 2 at every weight quantization: servers keep the cache at the model's 16-bit
+dtype unless told otherwise, and this bundle does not tell them otherwise. fp8 halves the
+weights and leaves the cache alone.
 
 KV cache scales linearly in both context and concurrency. Doubling either doubles it. This is
 almost always the binding constraint, not the weights.
@@ -71,6 +79,16 @@ overhead_bytes = activations(batch, hidden, layers) + cuda_graph_reserve + frame
 The bundle reserves 1 GiB for CUDA graphs and 2 GiB for vLLM/SGLang fixed allocations
 (1 GiB for llama.cpp). This is deliberately generous: underestimating it produces a startup
 OOM ten minutes into a weight download, which is the most expensive failure mode there is.
+
+## What counts as fitting
+
+```
+weights + kv_cache + recurrent_state + overhead <= reported_vram * memory_fraction
+```
+
+`memory_fraction` is 0.90 for vLLM and SGLang, read from the flag they are launched with, and 1
+for llama.cpp. A plan that needs 95% of the card would leave vLLM short of the promised
+context x concurrency.
 
 ## Tensor parallelism
 

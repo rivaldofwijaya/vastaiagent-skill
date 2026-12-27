@@ -1768,3 +1768,242 @@ def test_gate_still_creates_nothing_and_returns_2_without_yes(monkeypatch, capsy
     assert exit_code == 2
     assert client.created == []
     assert registry.load()["deployments"] == []
+
+
+def test_deploy_refuses_gated_weights_when_no_hf_token_is_set(monkeypatch, capsys):
+    """The 401 would land inside the container, after the transfer is billed."""
+    gated = plan()
+    gated["artifact"] = {"weights_are_gated": True}
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), gated, restrict=False)
+    write_offers_cache()
+    client = StubClient()
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+
+    exit_code = deploy.main(["--plan", "llama31-8b-fp8", "--offer", "111", "--yes"])
+
+    assert exit_code == 1
+    assert client.created == []
+    assert registry.load()["deployments"] == []
+    assert "HF_TOKEN" in capsys.readouterr().err
+
+
+def test_deploy_proceeds_for_gated_weights_once_the_token_is_set(monkeypatch):
+    gated = plan()
+    gated["artifact"] = {"weights_are_gated": True}
+    monkeypatch.setenv("HF_TOKEN", "hf_x")
+    assert deploy._gated_without_token(gated, "hf_x") == ""
+
+
+def test_an_undetermined_gate_does_not_block_a_deployment():
+    """None means "could not be told", and refusing on it would be a guess."""
+    unknown = plan()
+    unknown["artifact"] = {"weights_are_gated": None}
+    assert deploy._gated_without_token(unknown, None) == ""
+
+
+class VolatileClient(StubClient):
+    """Refuses the offers named in `gone`, and tracks the account's instance list.
+
+    Unlike StubClient it does not consume instance_states on list_instances: the whole
+    point of the fallback path is that the listing is read repeatedly to prove that a
+    failed create left nothing behind.
+    """
+
+    def __init__(self, gone=(), created_id=12345678, phantom=False, listing_error=None):
+        super().__init__()
+        self.gone = set(gone)
+        self.created_id = created_id
+        self.phantom = phantom
+        self.listing_error = listing_error
+        self.account = []
+
+    def create_instance(self, offer_id, body):
+        if offer_id in self.gone:
+            if self.phantom:
+                # Accepted, then the answer was lost: the ambiguous case.
+                self.account.append({"id": 999})
+            raise api.ApiError(
+                "PUT /api/v0/asks/{}/ -> HTTP 400: no_such_ask".format(offer_id),
+                status=400)
+        self.created.append((offer_id, body))
+        self.account.append({"id": self.created_id})
+        return self.created_id
+
+    def list_instances(self):
+        if self.listing_error:
+            raise self.listing_error
+        return list(self.account)
+
+
+def _deploy_with_offers(monkeypatch, client, offers):
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    cached = load("offers_search.json")["offers"]
+    template = cached[0]
+    catalog = []
+    for offer_id in (111, 222, 333):
+        candidate = dict(template)
+        candidate["id"] = offer_id
+        catalog.append(candidate)
+    write_offers_cache(offers=catalog)
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "vast-key")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+    monkeypatch.setattr(deploy, "_post_creation", lambda *a, **k: 0)
+    return deploy.main(["--plan", "llama31-8b-fp8", "--offer", offers, "--yes"])
+
+
+def test_a_taken_offer_falls_through_to_the_next_approved_candidate(monkeypatch, capsys):
+    client = VolatileClient(gone={111, 222})
+    exit_code = _deploy_with_offers(monkeypatch, client, "111,222,333")
+    assert exit_code == 0
+    assert [offer_id for offer_id, _body in client.created] == [333]
+    assert "no_such_ask" in capsys.readouterr().err
+
+
+def test_the_fallback_list_is_priced_before_approval(monkeypatch, capsys):
+    client = VolatileClient()
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), plan(), restrict=False)
+    catalog = []
+    for offer_id in (111, 222):
+        candidate = dict(load("offers_search.json")["offers"][0])
+        candidate["id"] = offer_id
+        catalog.append(candidate)
+    write_offers_cache(offers=catalog)
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "vast-key")
+    monkeypatch.setattr(deploy.api, "VastClient", lambda *a, **k: client)
+
+    exit_code = deploy.main(["--plan", "llama31-8b-fp8", "--offer", "111,222"])
+
+    assert exit_code == 2
+    output = capsys.readouterr().out
+    assert "AT MOST ONE INSTANCE IS CREATED" in output
+    assert "222" in output
+    assert client.created == []
+
+
+def test_an_ambiguous_failure_stops_instead_of_trying_the_next_offer(monkeypatch, capsys):
+    """The refused request may have been accepted; a second attempt could double-bill."""
+    client = VolatileClient(gone={111}, phantom=True)
+    exit_code = _deploy_with_offers(monkeypatch, client, "111,222")
+    assert exit_code == 1
+    assert client.created == []
+    assert "could NOT be confirmed" in capsys.readouterr().out
+
+
+def test_an_unreadable_instance_listing_is_treated_as_ambiguous(monkeypatch, capsys):
+    client = VolatileClient(gone={111}, listing_error=api.ApiError("listing down"))
+    exit_code = _deploy_with_offers(monkeypatch, client, "111,222")
+    assert exit_code == 1
+    assert client.created == []
+
+
+def test_every_candidate_taken_reports_that_nothing_is_billing(monkeypatch, capsys):
+    client = VolatileClient(gone={111, 222, 333})
+    exit_code = _deploy_with_offers(monkeypatch, client, "111,222,333")
+    assert exit_code == 1
+    assert client.created == []
+    assert registry.load()["deployments"] == []
+    output = capsys.readouterr()
+    assert "nothing is billing" in (output.out + output.err)
+    assert "find_offers.py" in (output.out + output.err)
+
+
+def test_a_provably_empty_attempt_leaves_no_leftover_breadcrumb(monkeypatch):
+    """A retained breadcrumb means 'outcome unknown'. Keeping one for an attempt proven
+    to have created nothing trains the operator to ignore breadcrumbs."""
+    client = VolatileClient(gone={111})
+    exit_code = _deploy_with_offers(monkeypatch, client, "111,222")
+    assert exit_code == 0
+    assert list(paths.state_dir().glob("deploy-attempt-*.json")) == []
+
+
+def test_offer_ids_are_parsed_as_a_ranked_unique_list():
+    assert deploy._parse_offer_ids("111") == [111]
+    assert deploy._parse_offer_ids("111, 222 333") == [111, 222, 333]
+    assert deploy._parse_offer_ids("111,111,222") == [111, 222]
+    with pytest.raises(ValueError):
+        deploy._parse_offer_ids("111,abc")
+
+
+def _dry_run(monkeypatch, capsys, deploy_plan, offers, *extra):
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), deploy_plan, restrict=False)
+    write_offers_cache(offers=offers)
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    code = deploy.main(["--plan", "llama31-8b-fp8", "--offer", "111", "--dry-run",
+                        *extra])
+    captured = capsys.readouterr()
+    if code:
+        return code, captured.err
+    return code, json.loads(captured.out[captured.out.index("{"):])["body"]
+
+
+def bid_plan():
+    interruptible = plan()
+    interruptible["requirements"]["interruptible"] = True
+    return interruptible
+
+
+def test_an_interruptible_plan_sends_its_bid(monkeypatch, capsys):
+    """Without `price` vast.ai rents the offer on demand, above the approved rate."""
+    code, body = _dry_run(monkeypatch, capsys, bid_plan(),
+                          [dict(offer(), dph_total=0.2, bid_usd_hr=0.2)])
+    assert code == 0
+    assert body["price"] == 0.2
+
+
+def test_an_explicit_bid_is_sent_and_a_losing_one_is_refused(monkeypatch, capsys):
+    offers = [dict(offer(), dph_total=0.2, bid_usd_hr=0.2)]
+    assert _dry_run(monkeypatch, capsys, bid_plan(), offers,
+                    "--bid-price", "0.3")[1]["price"] == 0.3
+    code, error = _dry_run(monkeypatch, capsys, bid_plan(), offers, "--bid-price", "0.1")
+    assert code == 1
+    assert "minimum bid" in error
+
+
+def test_an_on_demand_plan_never_sends_a_price(monkeypatch, capsys):
+    code, body = _dry_run(monkeypatch, capsys, plan(), [offer()])
+    assert code == 0
+    assert "price" not in body
+
+
+@pytest.mark.parametrize("deploy_plan,cached,extra", [
+    (bid_plan(), offer(), ()),
+    (plan(), dict(offer(), bid_usd_hr=0.2), ()),
+    (plan(), offer(), ("--bid-price", "0.3")),
+])
+def test_a_plan_and_offer_of_different_rental_types_are_refused(
+        monkeypatch, capsys, deploy_plan, cached, extra):
+    assert _dry_run(monkeypatch, capsys, deploy_plan, [cached], *extra)[0] == 1
+
+
+def test_the_approval_gate_quotes_the_bid_that_will_be_sent(monkeypatch, capsys):
+    paths.write_json_atomic(paths.plan_path("llama31-8b-fp8"), bid_plan(), restrict=False)
+    write_offers_cache(offers=[dict(offer(), dph_total=0.2, bid_usd_hr=0.2,
+                                    first_day_usd=5.0)])
+    monkeypatch.setattr(deploy.api, "load_api_key", lambda: "k")
+    assert deploy.main(["--plan", "llama31-8b-fp8", "--offer", "111",
+                        "--bid-price", "0.3"]) == 2
+    output = capsys.readouterr().out
+    assert "INTERRUPTIBLE" in output
+    assert "$0.300/hr" in output
+    assert "7.40" in output      # 5.00 plus 24 hours at the extra $0.10
+
+
+def test_the_bid_is_what_gets_registered():
+    client = StubClient()
+    instance_id = deploy.create(client, bid_plan(), dict(offer(), dph_total=0.2,
+                                bid_usd_hr=0.2), "sk-vast-k", None, "x")
+    assert client.created[0][1]["price"] == 0.2
+    assert registry.get(instance_id)["dph_total"] == 0.2
+    assert registry.get(instance_id)["bid_usd_hr"] == 0.2
+
+
+def test_a_label_that_differs_from_the_plans_finds_the_plans_offers(monkeypatch, capsys):
+    """The documented duplicate-label command looked for offers nobody had fetched."""
+    code, _ = _dry_run(monkeypatch, capsys, plan(), [offer()], "--label", "second")
+    assert code == 0
+    instance_id = deploy.create(StubClient(), plan(), offer(), "sk-vast-k", None, "second")
+    stored = registry.get(instance_id)
+    assert stored["label"] == "second"
+    assert stored["plan_ref"] == "deploy-plan-llama31-8b-fp8.json"

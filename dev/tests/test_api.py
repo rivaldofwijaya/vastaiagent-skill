@@ -346,3 +346,89 @@ def test_attach_ssh_key_posts_the_key():
     assert request.get_method() == "POST"
     assert request.get_full_url().endswith("/api/v0/ssh/")
     assert json.loads(request.data.decode("utf-8")) == {"ssh_key": "ssh-ed25519 AAAA x@y"}
+
+
+def _http_error(status, path="/api/v0/users/current", headers=None):
+    return urllib.error.HTTPError(
+        "https://console.vast.ai" + path, status, "Error", headers or {},
+        io.BytesIO(b'{"error": "rate limited"}'),
+    )
+
+
+def test_rate_limited_get_is_retried_until_it_succeeds():
+    opener = FakeOpener([_http_error(429), {"id": 7}])
+    slept = []
+    result = api.VastClient("KEY", opener=opener, sleeper=slept.append).current_user()
+    assert result == {"id": 7}
+    assert len(opener.requests) == 2
+    assert slept == [api.RETRY_BACKOFF_SECONDS]
+
+
+def test_rate_limit_retry_honors_a_retry_after_header():
+    opener = FakeOpener([_http_error(429, headers={"Retry-After": "5"}), {"id": 7}])
+    slept = []
+    api.VastClient("KEY", opener=opener, sleeper=slept.append).current_user()
+    assert slept == [5.0]
+
+
+def test_rate_limit_retry_caps_an_absurd_retry_after():
+    opener = FakeOpener([_http_error(429, headers={"Retry-After": "9000"}), {"id": 7}])
+    slept = []
+    api.VastClient("KEY", opener=opener, sleeper=slept.append).current_user()
+    assert slept == [api.RETRY_AFTER_CAP_SECONDS]
+
+
+def test_rate_limit_retry_is_bounded_and_surfaces_the_original_error():
+    opener = FakeOpener([_http_error(429) for _ in range(api.RETRY_MAX_ATTEMPTS)])
+    with pytest.raises(api.ApiError) as excinfo:
+        api.VastClient("KEY", opener=opener, sleeper=lambda _s: None).current_user()
+    assert excinfo.value.status == 429
+    assert len(opener.requests) == api.RETRY_MAX_ATTEMPTS
+
+
+def test_rate_limited_create_is_retried_because_a_429_was_never_served():
+    opener = FakeOpener([_http_error(429, path="/api/v0/asks/111/"),
+                         load("instance_create.json")])
+    instance_id = api.VastClient(
+        "KEY", opener=opener, sleeper=lambda _s: None).create_instance(111, {"image": "x"})
+    assert instance_id
+    assert len(opener.requests) == 2
+
+
+def test_server_error_on_create_is_never_retried():
+    """A 5xx may have been accepted server-side; retrying could double-bill."""
+    opener = FakeOpener([_http_error(503, path="/api/v0/asks/111/"),
+                         load("instance_create.json")])
+    with pytest.raises(api.ApiError) as excinfo:
+        api.VastClient(
+            "KEY", opener=opener, sleeper=lambda _s: None).create_instance(111, {"image": "x"})
+    assert excinfo.value.status == 503
+    assert len(opener.requests) == 1
+
+
+def test_server_error_on_a_read_is_retried():
+    opener = FakeOpener([_http_error(502), {"id": 7}])
+    result = api.VastClient("KEY", opener=opener, sleeper=lambda _s: None).current_user()
+    assert result == {"id": 7}
+
+
+def test_a_relaxed_floor_does_not_exclude_a_real_24_gib_card():
+    """23 GB over 0.90 of a card is 23.8 GiB. Reading GB as GiB and rounding up to a whole
+    one made it 26, which no 24 GiB card can offer."""
+    plan = {"model": "m", "quantization": "bf16", "stack": "vllm", "disk_gb": 40,
+            "memory": {"weights_gb": 32.0, "kv_cache_gb": 3.0, "overhead_gb": 3.0,
+                       "recurrent_state_gb": 1.0},
+            "gpu": {"min_vram_gb": 47.988, "tensor_parallel": 1},
+            "requirements": {"max_context": 32768, "concurrency": 8}}
+    relaxed = next(option for option in api.relaxations(plan)
+                   if option["name"] == "quantize_fp8")["plan"]
+    assert relaxed["memory"]["total_required_gb"] == pytest.approx(23.0)
+    assert api.build_offer_query(relaxed)["gpu_ram"]["gte"] <= 24564
+
+
+@pytest.mark.parametrize("extra", [{"stack": "llamacpp"},
+                                   {"checkpoint_quant_method": "mxfp4"}])
+def test_fp8_is_not_offered_where_the_server_cannot_apply_it(extra):
+    plan = dict({"model": "m", "quantization": "bf16", "gpu": {}, "requirements": {}},
+                **extra)
+    assert "quantize_fp8" not in [option["name"] for option in api.relaxations(plan)]

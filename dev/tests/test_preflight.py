@@ -1,4 +1,7 @@
+import io
+import json
 import sys
+import urllib.error
 from pathlib import Path
 
 import pytest
@@ -32,9 +35,26 @@ class StubClient:
         return {"success": True}
 
 
+class StubOpener:
+    """Replays canned Hugging Face responses; never touches the network."""
+
+    def __init__(self, responses):
+        self.responses = list(responses)
+        self.urls = []
+
+    def open(self, request, timeout=None):
+        self.urls.append(request.full_url)
+        item = self.responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return io.BytesIO(json.dumps(item).encode("utf-8"))
+
+
 @pytest.fixture(autouse=True)
 def isolated_state(tmp_path, monkeypatch):
     monkeypatch.setenv("VASTAI_LLM_HOME", str(tmp_path / "state"))
+    # A developer with HF_TOKEN exported must not turn the suite into live traffic.
+    monkeypatch.delenv("HF_TOKEN", raising=False)
 
 
 def test_interpreter_check_passes_on_this_interpreter():
@@ -161,7 +181,8 @@ def test_run_all_passes_with_stub_client(monkeypatch):
     result = preflight.run_all(projected_usd=1.0, client=StubClient())
     assert result["ok"] is True
     assert [check["name"] for check in result["checks"]] == [
-        "interpreter", "credentials", "state_dir", "auth", "ssh_access", "balance",
+        "interpreter", "credentials", "state_dir", "auth", "ssh_access",
+        "hugging_face", "balance",
     ]
 
 
@@ -230,7 +251,10 @@ def test_ssh_check_registers_a_missing_key_and_says_so(tmp_path):
     client = StubClient(ssh_keys=[])
     result = preflight.check_ssh_access(client, home=tmp_path)
     assert result["ok"] is True
+    # The check mutates the user's vast.ai account, so the line it prints has to say so
+    # rather than reading as a passive inspection.
     assert "registered" in result["detail"]
+    assert "ADDED" in result["detail"]
     assert client.posted == [ED25519 + " me@here"]
 
 
@@ -323,3 +347,49 @@ def test_cli_accepts_projected_transfer_usd():
     parser_argv = ["--offline", "--projected-usd", "0.62",
                    "--projected-transfer-usd", "0.22"]
     assert preflight.main(parser_argv) in (0, 1)   # parses; offline skips the live checks
+
+
+def test_hf_check_without_a_token_or_model_cannot_verify_and_says_why():
+    result = preflight.check_hugging_face()
+    assert result["ok"] is True
+    assert result["status"] == "could-not-verify"
+    assert "HF_TOKEN" in result["remediation"]
+
+
+def test_hf_check_fails_on_a_gated_repo_before_anything_is_rented():
+    """The failure this exists to prevent bills the full inbound transfer first."""
+    gated = urllib.error.HTTPError(
+        "https://huggingface.co/vendor/gated/resolve/main/config.json", 401,
+        "Unauthorized", {}, io.BytesIO(b"{}"))
+    result = preflight.check_hugging_face(
+        model="vendor/gated", token=None, opener=StubOpener([gated]))
+    assert result["ok"] is False
+    assert "HF_TOKEN" in result["remediation"]
+
+
+def test_hf_check_passes_on_a_readable_repo():
+    opener = StubOpener([
+        load("hf_llama31_8b_config.json"),
+        {"siblings": [{"rfilename": "config.json"}]},
+    ])
+    result = preflight.check_hugging_face(model="meta-llama/Llama-3.1-8B-Instruct",
+                                          token="hf_x", opener=opener)
+    assert result["ok"] is True
+    assert "readable" in result["detail"]
+
+
+def test_hf_check_rejects_a_revoked_token():
+    revoked = urllib.error.HTTPError(
+        "https://huggingface.co/api/whoami-v2", 401, "Unauthorized", {}, io.BytesIO(b"{}"))
+    result = preflight.check_hugging_face(token="hf_dead", opener=StubOpener([revoked]))
+    assert result["ok"] is False
+    assert "rejected" in result["detail"]
+
+
+def test_hf_check_treats_an_unreachable_hub_as_could_not_verify():
+    """Hugging Face being down is not a reason to refuse to deploy."""
+    result = preflight.check_hugging_face(
+        model="vendor/model", token=None,
+        opener=StubOpener([urllib.error.URLError("dns")]))
+    assert result["ok"] is True
+    assert result["status"] == "could-not-verify"

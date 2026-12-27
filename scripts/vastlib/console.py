@@ -53,9 +53,20 @@ def degrade(text, stream=None):
 
 
 def emit(text, stream=None):
-    """Write `text` and a newline, degrading rather than raising."""
+    """Write `text` and a newline, degrading rather than raising.
+
+    Flushed on every line. Python block-buffers stdout when it is a pipe or a file but
+    never buffers stderr, so an unflushed run that is captured (`cmd > log 2>&1`) shows
+    errors interleaved ahead of the output they followed - which reads as though the
+    command carried on after failing.
+    """
     stream = stream if stream is not None else sys.stdout
     stream.write(degrade(str(text), stream) + "\n")
+    try:
+        stream.flush()
+    except (ValueError, OSError):
+        # A closed or broken stream must not turn into a traceback on the way out.
+        pass
 
 
 def heading(text):
